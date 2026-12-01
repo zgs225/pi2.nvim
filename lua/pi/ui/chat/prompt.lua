@@ -293,11 +293,22 @@ end
 
 ---@param cb? fun()
 function Prompt:focus(cb)
-    if not self._win or not vim.api.nvim_win_is_valid(self._win) then
+    local win = self._win
+    if not win or not vim.api.nvim_win_is_valid(win) then
         return
     end
-    vim.api.nvim_set_current_win(self._win)
+    vim.api.nvim_set_current_win(win)
     vim.schedule(function()
+        -- Insert mode is editor-global, not per window, and this `startinsert`
+        -- runs one loop turn after the focus change: if a dialog (the ask float,
+        -- a diff review, an input) took the keyboard in the meantime, entering
+        -- insert here types into ITS buffer — a read-only one, so every key is
+        -- an E21 while the dialog looks focused and normal-mode-only. Focus
+        -- moved ⇒ the dialog owns the keyboard now; it hands insert back when
+        -- it closes (the prompt's `WinEnter` hook re-enters insert).
+        if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_get_current_win() ~= win then
+            return
+        end
         vim.cmd("startinsert")
         if cb then
             cb()
@@ -311,20 +322,26 @@ end
 --- of where it was when the prompt last lost focus.
 ---@param cb? fun()
 function Prompt:focus_end(cb)
-    if not self._win or not vim.api.nvim_win_is_valid(self._win) then
+    local win = self._win
+    if not win or not vim.api.nvim_win_is_valid(win) then
         return
     end
-    vim.api.nvim_set_current_win(self._win)
+    vim.api.nvim_set_current_win(win)
     vim.schedule(function()
         local buf = self._buf
         if not buf or not vim.api.nvim_buf_is_valid(buf) then
+            return
+        end
+        -- Same guard as `focus`: a dialog that took focus in the meantime keeps
+        -- the keyboard, and the cursor must not move in a buffer the user left.
+        if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_get_current_win() ~= win then
             return
         end
         -- startinsert! applies to the cursor's line only, so land on the last
         -- line first; its column (and A's behavior) put insertion past EOL.
         local lnum = vim.api.nvim_buf_line_count(buf)
         local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
-        pcall(vim.api.nvim_win_set_cursor, self._win, { lnum, #line })
+        pcall(vim.api.nvim_win_set_cursor, win, { lnum, #line })
         vim.cmd("startinsert!")
         if cb then
             cb()

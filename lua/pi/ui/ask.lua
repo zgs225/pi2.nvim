@@ -349,9 +349,11 @@ function M.open(req, opts)
     -- `Prompt:focus` defers a `startinsert` for the window it focused; opening
     -- this float steals that focus, so the deferred startinsert lands *here*.
     -- The buffer is read-only and binds normal-mode keys only, which turned
-    -- every keystroke into an E21. Leave insert before opening, and keep the
-    -- float out of it (the guard below beats any startinsert that arrives later,
-    -- whatever the schedule order).
+    -- every keystroke into an E21. Leave insert before opening, keep the float
+    -- out of it (the guard below beats a startinsert that arrives later,
+    -- whatever the schedule order), and re-assert normal mode once the loop
+    -- settles — `Prompt:focus` guards itself now, but a startinsert already in
+    -- flight when the float opened still has to be undone.
     local was_insert = is_insert()
     vim.cmd("stopinsert")
 
@@ -362,7 +364,14 @@ function M.open(req, opts)
     vim.api.nvim_create_autocmd("InsertEnter", {
         buffer = buf,
         callback = function()
+            -- `stopinsert` is deferred while Neovim is still inside the insert
+            -- transition, so ask again on the next tick.
             vim.cmd("stopinsert")
+            vim.schedule(function()
+                if vim.api.nvim_get_mode().mode:match("^i") then
+                    vim.cmd("stopinsert")
+                end
+            end)
         end,
     })
 
@@ -375,6 +384,12 @@ function M.open(req, opts)
         end
         if vim.api.nvim_get_current_win() ~= win then
             pcall(vim.api.nvim_set_current_win, win)
+        end
+        -- Insert mode belongs to the editor, not to a window: a startinsert
+        -- aimed at the prompt can arrive after the float took focus, and this
+        -- buffer is normal-mode only.
+        if vim.api.nvim_get_mode().mode:match("^i") then
+            vim.cmd("stopinsert")
         end
     end)
 
