@@ -163,13 +163,15 @@ local ok_body, err = pcall(function()
     end
 
     --- 1-indexed rows of the user message labels (text oracle, independent of
-    --- the anchor list under test).
+    --- the anchor list under test). The label is not at a fixed column — the
+    --- alignment is configuration (`"right"` by default, `"left"` opt-in) — so
+    --- match it anywhere on the line instead of assuming a left-aligned prefix.
     ---@return integer[]
     local function label_rows()
         local icon = require("pi.config").options.labels.user_message
         local out = {}
         for i, line in ipairs(vim.api.nvim_buf_get_lines(hbuf, 0, -1, false)) do
-            if line:sub(1, #icon) == icon then
+            if line:find(icon, 1, true) then
                 out[#out + 1] = i
             end
         end

@@ -8,7 +8,8 @@
 -- untouched.
 --
 --   1. a real session opened with both flags on has the :PiTasks and :PiTodo
---      windows in the tab, in the chat layout's right column (tasks above todo)
+--      windows in the tab, in the chat layout's right column (todo above tasks,
+--      the shipped `sessions < todo < tasks < compactions` stacking order)
 --   2. the hook never steals the cursor: the chat prompt keeps focus
 --   3. both panels hold their composed empty state (headline + hint)
 --      instead of closing — a chat-opened panel is part of the chat UI
@@ -102,6 +103,12 @@ Config.options.tasks_panel.open_with_chat = true
 Config.options.todo.panel.open_with_chat = true
 Config.options.tasks_panel.mode = "follow"
 Config.options.todo.panel.mode = nil
+-- The panels are a fraction of the editor by default (`0.2` → 16 columns at 80),
+-- which truncates the composed empty state these assertions read. This script is
+-- about `open_with_chat`, not about the width budget, so give both panels a
+-- column count wide enough to hold their empty state in full.
+Config.options.tasks_panel.width = 48
+Config.options.todo.panel.width = 48
 
 local ok_body, err = pcall(function()
     require("pi").show({ layout = "side" })
@@ -144,9 +151,9 @@ local ok_body, err = pcall(function()
             ("tasks col=%d todo col=%d"):format(tpos[2], dpos[2])
         )
         check(
-            "the tasks panel stacks above the todo panel (sidebar ORDER)",
-            tpos[1] < dpos[1],
-            ("tasks row=%d todo row=%d"):format(tpos[1], dpos[1])
+            "the todo panel stacks above the tasks panel (shipped stacking order)",
+            dpos[1] < tpos[1],
+            ("todo row=%d tasks row=%d"):format(dpos[1], tpos[1])
         )
     end
 
