@@ -26,13 +26,15 @@
 ---   * the side column width is owned by the panel that opened it and is
 ---     re-applied on every pass, so an external split shrinks the chat column,
 ---     never a π column;
----   * in split mode the chat column keeps the configured width and the
----     leftover editor window absorbs the rest (historical behaviour, and what
----     `layout.side.position` selects); in full-tab mode the chat column is the
----     flexible one.
+---   * in split mode the chat column keeps the configured width
+---     (`layout.side.width`) and the leftover editor window absorbs the rest;
+---     the chat windows are pinned with `winfixwidth` before a panel claims a
+---     column, so the panel's column comes out of the code window's share. In
+---     full-tab mode the chat column is the flexible one.
 
 local M = {}
 
+local Config = require("pi.config")
 local Frames = require("pi.ui.frames")
 local Sidebar = require("pi.ui.sidebar")
 local Winfix = require("pi.ui.winfix")
@@ -71,6 +73,13 @@ local DEFAULT_COLUMN_WIDTH = 40
 ---@field win integer Window to use for the chat history
 ---@field borrowed boolean The window is the tab's own (restore on release)
 ---@field created boolean Workspace split the window out (close on release)
+
+---@class pi.ResolvedColumns
+---@field left? integer
+---@field right? integer
+---@field flex integer
+---@field min_chat integer
+---@field chat? integer
 
 ---@class pi.WorkspacePanelSpec
 ---@field edge "left"|"right" Side column to place the panel in
@@ -143,13 +152,16 @@ end
 --- Each side column is capped at 40% of the editor; in full-tab mode the chat
 --- column is the only flexible one, so two wide columns are shrunk
 --- proportionally to keep at least `min_chat` columns for the chat. In split
---- mode the leftover editor window is the flexible one, exactly as always.
+--- mode the leftover editor window is the flexible one and the chat column
+--- keeps the configured width (`chat`), but it never takes the code window's
+--- last column, so the arithmetic stays sum + separators == available.
 ---@param left number? width spec of the left column (fraction when < 1)
 ---@param right number? width spec of the right column
 ---@param available integer editor width in columns
 ---@param mode pi.WorkspaceMode
----@return { left?: integer, right?: integer, flex: integer, min_chat: integer }
-function M.resolve_columns(left, right, available, mode)
+---@param width? number chat column width spec (split mode; fraction when < 1)
+---@return pi.ResolvedColumns
+function M.resolve_columns(left, right, available, mode, width)
     local out = { flex = available, min_chat = math.min(MIN_CHAT_WIDTH, available) }
     local ncols = 0
     local cap = math.max(1, math.floor(available * MAX_COLUMN_FRACTION))
@@ -176,25 +188,46 @@ function M.resolve_columns(left, right, available, mode)
         end
         out.flex = available - ncols - (out.left or 0) - (out.right or 0)
     end
+    if mode == "split" and width then
+        -- `flex` is the space the chat column and the code view share. Keep at
+        -- least one column for the code view and the chat floor where it fits.
+        local ceiling = math.max(1, out.flex - 1)
+        local want = resolve_width(width, available)
+        out.chat = math.min(math.max(want, math.min(MIN_CHAT_WIDTH, ceiling)), ceiling)
+    end
     return out
 end
 
---- Width of every open side column in `tab`, clamped to the chat floor.
---- Only `left`/`right` keys are ever present.
+--- Resolved geometry of `tab`: side column widths plus the chat column target
+--- (split mode only; nil when the chat column is the flexible one).
 ---@param tab pi.TabId
 ---@param st pi.WorkspaceState
----@return table<string, integer>
-local function column_widths(tab, st)
-    local resolved =
-        M.resolve_columns(Sidebar.width_spec(tab, "left"), Sidebar.width_spec(tab, "right"), vim.o.columns, st.mode)
-    local out = {}
-    if resolved.left then
-        out.left = resolved.left
+---@return pi.ResolvedColumns
+local function resolved_columns(tab, st)
+    local width = nil
+    if st.mode == "split" then
+        width = Config.resolve_side_layout().width
     end
-    if resolved.right then
-        out.right = resolved.right
+    return M.resolve_columns(
+        Sidebar.width_spec(tab, "left"),
+        Sidebar.width_spec(tab, "right"),
+        vim.o.columns,
+        st.mode,
+        width
+    )
+end
+
+--- Pin the chat column to `width`: `winfixwidth` keeps the panels' own columns
+--- from being carved out of it, and the width itself is the config's spec.
+---@param chat pi.WorkspaceChat
+---@param width integer
+local function set_chat_width(chat, width)
+    for _, win in ipairs({ chat.history, chat.prompt, chat.attachments }) do
+        if win_valid(win) then
+            pcall(vim.api.nvim_set_option_value, "winfixwidth", true, { win = win })
+            Frames.set_width(win, width)
+        end
     end
-    return out
 end
 
 --- Pin the chat column's own windows to the column height: history takes what
@@ -248,10 +281,19 @@ function M.apply(tab)
     if not st or not tab_valid(tab) then
         return
     end
-    local widths = column_widths(tab, st)
-    for edge, width in pairs(widths) do
+    local columns = resolved_columns(tab, st)
+    local chat = st.chat
+    if chat and columns.chat then
+        -- Before the panels claim their columns: with the chat column pinned,
+        -- a panel's `vsplit` comes out of the code window's share, not out of
+        -- the chat column (which is what used to make `layout.side.width`
+        -- meaningless in split mode).
+        set_chat_width(chat, columns.chat)
+    end
+    for _, edge in ipairs({ "left", "right" }) do
+        local width = columns[edge]
         local panels = Sidebar.panels(tab, edge)
-        if #panels > 0 and win_valid(panels[1].win) then
+        if width and #panels > 0 and win_valid(panels[1].win) then
             Frames.set_width(panels[1].win, width)
         end
     end
@@ -260,13 +302,17 @@ function M.apply(tab)
             Sidebar.restack(tab, edge)
         end
     end
-    local chat = st.chat
     if chat then
-        -- In full-tab mode the chat column is flexible; split mode keeps the
-        -- configured width it was opened with.
-        for _, win in ipairs({ chat.history, chat.prompt, chat.attachments }) do
-            if win_valid(win) then
-                pcall(vim.api.nvim_set_option_value, "winfixwidth", st.mode == "split", { win = win })
+        if columns.chat then
+            -- Restacking can nudge an edge's width; re-assert the chat column
+            -- so the code view keeps only the remainder.
+            set_chat_width(chat, columns.chat)
+        else
+            -- In full-tab mode the chat column is the flexible one.
+            for _, win in ipairs({ chat.history, chat.prompt, chat.attachments }) do
+                if win_valid(win) then
+                    pcall(vim.api.nvim_set_option_value, "winfixwidth", false, { win = win })
+                end
             end
         end
     end
@@ -378,14 +424,15 @@ end
 --- Whether a full-tab takeover is allowed for `tab`.
 ---
 --- `layout.side.full_tab`:
----   "never"  (default) — historical split behaviour.
----   "always"           — take over a single-window tab whatever it shows.
+---   "always" (default) — take over a single-window tab whatever it shows.
 ---   "auto"             — take over only a single window showing an untouched
 ---                        scratch buffer (what `:tabnew` leaves behind), so
 ---                        `:PiNewTab` fills the tab without stealing a file
 ---                        view from an ordinary `:Pi`.
+---   "never"            — historical split behaviour.
 --- A tab with several windows is never taken over: destroying the user's
---- split layout is not something a layout pass can undo.
+--- split layout is not something a layout pass can undo (`pi.show` opens its
+--- own tab for "always" instead).
 ---@param tab pi.TabId
 ---@param side_cfg pi.SideLayout
 ---@return pi.WorkspaceMode
@@ -669,6 +716,14 @@ function M.claim_panel(tab, key, buf, spec)
         local anchor = chat_anchor(tab)
         if anchor then
             vim.api.nvim_set_current_win(anchor)
+            -- Pin the chat column before the new column is carved out of it:
+            -- with `winfixwidth` on the chat windows the `vsplit` below takes
+            -- its columns from the code view instead.
+            local st = states[tab]
+            local columns = st and resolved_columns(tab, st)
+            if st and st.chat and columns and columns.chat then
+                set_chat_width(st.chat, columns.chat)
+            end
         end
         win = open_column(edge, spec.width)
     end

@@ -759,8 +759,10 @@ local function find_editor_win()
     return nil
 end
 
---- Open `path` in an editor window (preferring an existing non-π window,
---- mirroring the chat history's gf behavior) and jump to `line`.
+--- Open `path` in an editor window and jump to `line`. Reuses the tab's own
+--- code window when there is one (the split layout), and otherwise opens a new
+--- tab: viewing code must never take width from the agent's column, which is
+--- shared with `History:goto_path_at_cursor` (the chat's `gf`).
 ---@param path string
 ---@param line integer
 local function open_at(path, line)
@@ -768,7 +770,7 @@ local function open_at(path, line)
     if editor_win then
         vim.api.nvim_set_current_win(editor_win)
     else
-        vim.cmd("botright vsplit")
+        vim.cmd("tabnew")
     end
     vim.cmd("edit " .. vim.fn.fnameescape(path))
     if line > 0 then

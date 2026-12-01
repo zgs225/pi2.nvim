@@ -525,10 +525,10 @@ M.check = function()
     local layout_cfg = Config.resolve_side_layout()
     local full_tab = layout_cfg and layout_cfg.full_tab
     if full_tab == nil or full_tab == "never" or full_tab == "auto" or full_tab == "always" then
-        vim.health.ok("`layout.side.full_tab` = `" .. tostring(full_tab or "never") .. "`")
+        vim.health.ok("`layout.side.full_tab` = `" .. tostring(full_tab or "always") .. "`")
     else
         vim.health.warn("Invalid `layout.side.full_tab`: `" .. tostring(full_tab) .. "`", {
-            'Use "never" (split layout), "auto" (take over an untouched `:tabnew` tab) or "always"',
+            'Use "always" (agent owns the tab; the default), "auto" (take over only an untouched `:tabnew` tab) or "never" (split layout)',
         })
     end
     if layout_cfg and layout_cfg.position == "bottom" then
@@ -568,17 +568,9 @@ M.check = function()
     end
 
     local mode = (full_tab == "auto" or full_tab == "always") and "full" or "split"
-    local columns = Workspace.resolve_columns(left_spec, right_spec, vim.o.columns, mode)
-    local chat_width
-    if mode == "full" then
-        chat_width = columns.flex
-    else
-        chat_width = (layout_cfg and layout_cfg.width) or 80
-        if chat_width < 1 then
-            chat_width = math.floor(vim.o.columns * chat_width)
-        end
-        chat_width = math.floor(chat_width)
-    end
+    local chat_spec = mode == "split" and ((layout_cfg and layout_cfg.width) or 80) or nil
+    local columns = Workspace.resolve_columns(left_spec, right_spec, vim.o.columns, mode, chat_spec)
+    local chat_width = columns.chat or columns.flex
     if chat_width < columns.min_chat then
         vim.health.warn(
             string.format("Chat column is only %d columns wide at %d editor columns", chat_width, vim.o.columns),

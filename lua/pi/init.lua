@@ -21,6 +21,10 @@ end
 ---@param opts? pi.Options
 function M.setup(opts)
     Config.setup(opts)
+    -- Global entry points (`<leader>ap` etc). Registered on every setup() call so
+    -- a live re-setup picks up a changed `keymaps` block; cheap by construction
+    -- (no I/O, overwrites the same lhs).
+    require("pi.keymaps").register()
 
     if is_initialized then
         return
@@ -40,6 +44,38 @@ function M.setup(opts)
     end)
 end
 
+--- Number of normal (non-floating) windows in `tab`.
+---@param tab pi.TabId
+---@return integer
+local function frame_window_count(tab)
+    local n = 0
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.api.nvim_win_get_config(win).relative == "" then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+--- The agent owns its tab: with `layout.side.full_tab = "always"` (the
+--- default) a tab that already shows more than one window cannot be taken
+--- over, so give the new session a fresh tab instead of falling back to the
+--- split layout. `"auto"` / `"never"` never open a tab here, and a float
+--- layout does not own the tab at all.
+---@param opts? pi.SessionCreateOpts
+local function ensure_agent_tab(opts)
+    if Config.resolve_side_layout().full_tab ~= "always" then
+        return
+    end
+    local mode = (opts and opts.layout) or Config.resolve_default_layout_mode()
+    if mode ~= "side" then
+        return
+    end
+    if frame_window_count(vim.api.nvim_get_current_tabpage()) > 1 then
+        vim.cmd("tabnew")
+    end
+end
+
 --- Open a fresh session in a new tabpage. Uses `layout.default` from config.
 function M.new_tab()
     require("pi.sessions.manager").new_tab()
@@ -55,6 +91,7 @@ function M.show(opts)
         return
     end
 
+    ensure_agent_tab(opts)
     local session = Sessions.get_or_create(opts)
     if session then
         session.chat:ensure_shown_and_focus_prompt()
@@ -68,6 +105,7 @@ function M.toggle(opts)
     local Sessions = require("pi.sessions.manager")
     local existing = Sessions.get()
     if not existing then
+        ensure_agent_tab(opts)
         local session = Sessions.get_or_create(opts)
         if session then
             session.chat:ensure_shown_and_focus_prompt()

@@ -5404,9 +5404,15 @@ local PI_PANEL_FILETYPES = {
     ["pi-compactions"] = true,
 }
 
---- Open the file referenced on the history line under the cursor in an editor
---- window (never a π panel, so the chat stays visible), jumping to a line when
---- one is indicated. Returns true when a file was opened.
+--- Open the file referenced on the history line under the cursor, jumping to a
+--- line when one is indicated. Returns true when a file was opened.
+---
+--- Viewing code must never cost the agent column width, so this either reuses
+--- the tab's own code window (split layout: `full_tab = "never"`, or a tab
+--- where the chat already shares the screen with a file) or opens the file in
+--- its own new tab. It never splits the chat column to make room. A file opened
+--- in a new tab is closed with `:q`; the agent's tab is one `gt` / `gT` away,
+--- still running.
 ---@return boolean
 function History:goto_path_at_cursor()
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -5436,9 +5442,10 @@ function History:goto_path_at_cursor()
         return false
     end
 
-    -- Prefer an existing non-π window in the current tab. Skip windows with
-    -- 'winfixbuf' enabled (π panels, the sessions list, or anything the user
-    -- or another plugin pinned): :edit would fail there with E1513.
+    -- Reuse an existing non-π window in the current tab when the tab has one;
+    -- skip windows with 'winfixbuf' enabled (π panels, the sessions list, or
+    -- anything the user or another plugin pinned): :edit would fail there with
+    -- E1513. Otherwise open a new tab rather than splitting the chat column.
     local target
     for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
         local b = vim.api.nvim_win_get_buf(w)
@@ -5450,7 +5457,7 @@ function History:goto_path_at_cursor()
     if target then
         vim.api.nvim_set_current_win(target)
     else
-        vim.cmd("botright vsplit")
+        vim.cmd("tabnew")
     end
     vim.cmd("edit " .. vim.fn.fnameescape(abs))
     if lnum and lnum > 0 then

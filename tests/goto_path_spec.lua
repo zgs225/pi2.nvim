@@ -4,7 +4,9 @@
 -- loop filtered π panels by filetype but PI_PANEL_FILETYPES omitted the
 -- sessions list filetype, and the loop never checked 'winfixbuf'. These
 -- specs pin the window-selection contract: never target a π panel or any
--- winfixbuf-pinned window; fall back to a fresh split otherwise.
+-- winfixbuf-pinned window; reuse the tab's own code window when it has one,
+-- and otherwise open the file in a NEW TAB (never a split — viewing code must
+-- not take width from the agent column).
 
 local Config = require("pi.config")
 local Ft = require("pi.filetypes")
@@ -69,6 +71,9 @@ describe("goto_path_at_cursor window selection (issue #62)", function()
 
     after_each(function()
         Config.options.agent_dir = saved_agent_dir
+        -- goto_path_at_cursor opens a tab when the tab has no code window;
+        -- drop the extra tab pages before the next test.
+        pcall(vim.cmd, "tabonly")
         pcall(SessionList.close)
         SessionList._reset()
 
@@ -84,7 +89,7 @@ describe("goto_path_at_cursor window selection (issue #62)", function()
         Sidebar._reset()
     end)
 
-    it("skips the sessions list window and opens a new split (no E1513)", function()
+    it("skips the sessions list window and opens a new tab (no E1513)", function()
         local h = make_history(target)
         local hist_win = open_history_win(h)
 
@@ -107,11 +112,15 @@ describe("goto_path_at_cursor window selection (issue #62)", function()
         assert.is_true(vim.wo[sessions_win].winfixbuf)
         local sessions_buf = vim.api.nvim_win_get_buf(sessions_win)
 
+        local tabs_before = vim.api.nvim_list_tabpages()
+
         local ok, opened = goto_first_line(h, hist_win)
         assert.is_true(ok, "goto_path_at_cursor must not raise E1513")
         assert.is_true(opened)
 
-        -- The file opened in a fresh window, not in the sessions list.
+        -- The file opened in its own tab, not in a split of the chat column.
+        assert.equals(#tabs_before + 1, #vim.api.nvim_list_tabpages())
+        assert.equals(1, #vim.api.nvim_tabpage_list_wins(0))
         assert.is_not_equal(sessions_win, vim.api.nvim_get_current_win())
         assert.equals(target, vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()))
         -- Sessions window untouched.
@@ -144,7 +153,7 @@ describe("goto_path_at_cursor window selection (issue #62)", function()
         assert.equals(target, vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()))
     end)
 
-    it("skips winfixbuf-pinned user windows and opens a new split", function()
+    it("skips winfixbuf-pinned user windows and opens a new tab", function()
         local h = make_history(target)
         local hist_win = open_history_win(h)
 
@@ -160,10 +169,13 @@ describe("goto_path_at_cursor window selection (issue #62)", function()
         local pinned_buf = vim.api.nvim_get_current_buf()
         vim.wo[pinned_win].winfixbuf = true
 
+        local tabs_before = vim.api.nvim_list_tabpages()
+
         local ok, opened = goto_first_line(h, hist_win)
         assert.is_true(ok, "goto_path_at_cursor must not raise E1513")
         assert.is_true(opened)
 
+        assert.equals(#tabs_before + 1, #vim.api.nvim_list_tabpages())
         assert.is_not_equal(pinned_win, vim.api.nvim_get_current_win())
         assert.equals(target, vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()))
         -- Pinned window untouched.
