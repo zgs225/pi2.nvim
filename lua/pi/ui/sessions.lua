@@ -33,6 +33,9 @@ local show_hidden_children = false
 ---@field depth? integer 0 = parent tab row, 1 = sub-session, nil = worktree group header
 ---@field status pi.SessionsListStatus
 ---@field attention integer pending attention request count
+---@field ask integer pending `ask` (questionnaire) requests, a subset of `attention`:
+---   the model is blocked until it is answered, so the row shows its own glyph
+---   instead of the blinking busy dot
 ---@field done boolean last turn finished while the user was elsewhere
 ---@field error boolean last turn failed and the user hasn't seen it yet
 ---@field name? string display name (nil while still fetching)
@@ -155,6 +158,12 @@ function M.dot_hl(row, tick)
     end
     if row.error then
         return tick % 2 == 0 and "PiSessionsListError" or "PiSessionsListDotDim"
+    end
+    -- A questionnaire blocks the model outright: the row is waiting for the
+    -- reader, not working, so it gets a steady marker and never the busy blink
+    -- (the blink says "in progress", which is exactly what this is not).
+    if (row.ask or 0) > 0 then
+        return "PiSessionsListAsk"
     end
     if row.attention > 0 then
         return "PiStatusLineAttention"
@@ -413,6 +422,7 @@ local function group_by_worktree(flat)
             group_id = root,
             status = "idle",
             attention = 0,
+            ask = 0,
             done = false,
             error = false,
             worktree = info.name,
@@ -467,6 +477,26 @@ function M.format_group_line(row)
     return line, chunks
 end
 
+--- Status glyph of a row. `◌` marks a session whose process is gone, `󰆆` a
+--- session blocked on the `ask` tool (the same icon the ask block carries in
+--- the chat history), and `●` every other state — the highlight colours are what
+--- tell busy / compacting / attention / done / error apart.
+local GLYPH_IDLE = "●"
+local GLYPH_DORMANT = "◌"
+local GLYPH_ASK = "󰆆"
+
+--- @param row pi.SessionsListRow
+--- @return string
+function M.status_glyph(row)
+    if row.dormant then
+        return GLYPH_DORMANT
+    end
+    if (row.ask or 0) > 0 then
+        return GLYPH_ASK
+    end
+    return GLYPH_IDLE
+end
+
 --- Format a row: the status dot at the left edge, the name right after it.
 --- While the backend generates a title the pending placeholder is animated.
 --- Chunks are byte ranges: { col_start, col_end, hl_group }.
@@ -478,7 +508,7 @@ function M.format_line(row, tick)
     if row.is_group then
         return M.format_group_line(row)
     end
-    local dot = row.dormant and "◌" or "●"
+    local dot = M.status_glyph(row)
     local name = row.name or "…"
     local pending = row.name == nil
     local extra = {}
@@ -608,6 +638,9 @@ local function append_child_row(out, entry, tab, opts)
         depth = 1,
         status = dormant and "exited" or (child and M.status_of(child) or "idle"),
         attention = 0,
+        -- The `ask` tool is injected into parent sessions only, so a child row
+        -- can never be blocked on a questionnaire.
+        ask = 0,
         -- Sub-session rows never use the parent-style green "done" blink; completion is
         -- surfaced in the parent chat instead. `child_completion_seen` only controls list visibility.
         done = false,
@@ -854,20 +887,36 @@ local function forked_from_label(session)
     return nil
 end
 
+--- Normalize a pending-request reading for one session.
+--- `build_rows` takes a `pending_of` function; a plain number still means "the
+--- attention count only" (a caller that knows nothing about kinds, as older
+--- call sites and specs do), a table may carry `ask` for the marker.
+---@param value integer|{ count: integer, ask: integer }|nil
+---@return integer count
+---@return integer ask
+local function normalize_pending(value)
+    if type(value) == "table" then
+        return math.max(tonumber(value.count) or 0, 0), math.max(tonumber(value.ask) or 0, 0)
+    end
+    return math.max(tonumber(value) or 0, 0), 0
+end
+
 --- Build a parent (depth 0) row for a live session process.
 ---@param out pi.SessionsListRow[]
 ---@param session pi.Session
 ---@param tab? pi.TabId
 ---@param opts { is_current_view?: boolean, is_tree_parent?: boolean, name?: string?, has_children?: boolean, collapsed?: boolean, child_count?: integer }
-local function append_parent_row(out, session, tab, opts, attention_count, name_of, flags_of, generating_of)
+local function append_parent_row(out, session, tab, opts, pending_of, name_of, flags_of, generating_of)
     local sid = session.id
     local f = flags_of and flags_of(session) or nil
+    local attention, ask = normalize_pending(pending_of and pending_of(session) or nil)
     out[#out + 1] = {
         tab = tab,
         session_id = sid,
         depth = 0,
         status = M.status_of(session),
-        attention = attention_count(session.tab or 0) or 0,
+        attention = attention,
+        ask = ask,
         done = f ~= nil and f.done == true,
         error = f ~= nil and f.error == true,
         name = opts.name or name_of(session),
@@ -904,12 +953,16 @@ end
 
 --- Build display rows from live sessions.
 ---@param sessions pi.Session[]
----@param attention_count fun(tab: pi.TabId): integer
+---@param pending_of fun(session: pi.Session): integer|{ count: integer, ask: integer }
+---   The session's own pending attention requests: a plain number (the count)
+---   or `{ count, ask }` when the caller also knows how many of them are `ask`
+---   questionnaires. Read per SESSION, not per tab: a detached parent keeps its
+---   count, and a row never shows a request that belongs to another session.
 ---@param name_of fun(session: pi.Session): string?
 ---@param flags_of? fun(session: pi.Session): { done: boolean, error: boolean }
 ---@param generating_of? fun(session: pi.Session): boolean
 ---@return pi.SessionsListRow[]
-function M.build_rows(sessions, attention_count, name_of, flags_of, generating_of)
+function M.build_rows(sessions, pending_of, name_of, flags_of, generating_of)
     local Sessions = require("pi.sessions.manager")
     local Manifest = require("pi.subsessions.manifest")
 
@@ -974,7 +1027,7 @@ function M.build_rows(sessions, attention_count, name_of, flags_of, generating_o
                 has_children = has_children,
                 collapsed = collapsed,
                 child_count = child_count,
-            }, attention_count, name_of, flags_of, generating_of)
+            }, pending_of, name_of, flags_of, generating_of)
         else
             collapsed = has_children and is_parent_collapsed(root, false) or false
             append_parent_row(out, root, tab, {
@@ -982,7 +1035,7 @@ function M.build_rows(sessions, attention_count, name_of, flags_of, generating_o
                 has_children = has_children,
                 collapsed = collapsed,
                 child_count = child_count,
-            }, attention_count, name_of, flags_of, generating_of)
+            }, pending_of, name_of, flags_of, generating_of)
         end
         if not collapsed then
             for _, item in ipairs(pending) do
@@ -1313,8 +1366,9 @@ function M._render()
     local Attention = require("pi.attention")
     local sessions = Sessions.list()
 
-    rows = M.build_rows(sessions, function(tab)
-        return Attention.count(tab)
+    rows = M.build_rows(sessions, function(session)
+        -- Per session, never per tab: see Attention.session_kinds.
+        return Attention.session_kinds(session)
     end, function(session)
         local name = resolve_name(session)
         -- A dead process will never answer the name fetch; stop showing the

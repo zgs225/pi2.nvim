@@ -335,7 +335,7 @@ Everything below is present in `pi2.nvim` and **not** in upstream `alex35mil/pi.
 
 **Agent control**
 
-- [The model can ask you (`ask`)](doc/ask.md) — one tool call asks up to four multiple-choice questions (multi-select and free text included) in a vim-keyed float, so a decision only you can make comes back as an answer instead of a guess; `ask.enabled = false` turns it off.
+- [The model can ask you (`ask`)](doc/ask.md) — one tool call asks up to four multiple-choice questions (multi-select and free text included) in a vim-keyed float, so a decision only you can make comes back as an answer instead of a guess; `ask.enabled = false` turns it off. A session waiting on an answer is unmistakable in `:PiSessions` — its row swaps the status dot for `󰆆` instead of blinking like a working one.
 
 - [Double-`<Esc>` abort](doc/usage.md#aborting-with-double-esc) — a second `<Esc>` within a timeout aborts the running turn — and, since the same gesture stays live during an auto-retry, cancels a "Retrying…" backoff too — with a persistent statusline hint.
 - [Session todo list (`todo_write` + `:PiTodo`)](doc/usage.md#todo-list) — for multi-step work the agent maintains a session todo list with a full-replacement todo tool (exactly one item in progress, stale-list reminders, list survives compaction and branch switches); tool blocks render the ✓/◐/○ checklist and `:PiTodo` toggles a live side panel (stacked in the `:PiSessions` column, with auto-open / hide-when-empty knobs); the read-only sub-session viewer surfaces a child's todos too — footer summary chunk plus a `T`-toggled list panel.

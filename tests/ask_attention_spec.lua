@@ -245,6 +245,96 @@ describe("attention ask request", function()
         assert.equals(1, #calls.open)
     end)
 
+    it("keeps reporting the session as blocked while the ask float is on screen", function()
+        -- The float is shown, so the request is out of the queue — but the model
+        -- is still waiting on it. Without this the :PiSessions row fell back to
+        -- the busy blink the moment the user looked at another tab.
+        local session = make_session({ id = "sess-ask-shown" })
+        session.tab = vim.api.nvim_get_current_tabpage()
+        Sessions._register_for_test(session)
+
+        assert.is_true(Attention.present(session, ask_event(ask_body())))
+        assert.equals(1, #calls.open)
+        assert.equals(0, #session.attention.pending)
+        assert.are.same({ count = 1, ask = 1 }, Attention.session_kinds(session))
+
+        -- Answering ends the blocked state.
+        calls.open[1].opts.on_done({ v = 1, answers = {} })
+        assert.are.same({ count = 0, ask = 0 }, Attention.session_kinds(session))
+        assert.is_nil(session.attention.active)
+    end)
+
+    it("counts a hidden ask once, from the queue", function()
+        local session = make_session({ id = "sess-ask-shown-hidden" })
+        session.tab = vim.api.nvim_get_current_tabpage()
+        Sessions._register_for_test(session)
+
+        assert.is_true(Attention.present(session, ask_event(ask_body())))
+        calls.open[1].opts.on_hide()
+
+        -- Back in the queue: one request, not the shown one plus the queued one.
+        assert.equals(1, #session.attention.pending)
+        assert.is_nil(session.attention.active)
+        assert.are.same({ count = 1, ask = 1 }, Attention.session_kinds(session))
+    end)
+
+    it("shows a queued ask when its own tab comes back on screen", function()
+        -- The request arrived while the user was in another tab, so it queued;
+        -- coming back must not need :PiAttention (a restored window that is not
+        -- the prompt never fired the prompt-focus path).
+        Attention.setup_autocmds()
+        local home = vim.api.nvim_get_current_tabpage()
+        vim.cmd("tabnew")
+        local elsewhere = vim.api.nvim_get_current_tabpage()
+
+        local session = make_session({ id = "sess-ask-return" })
+        session.tab = home
+        Sessions._register_for_test(session)
+
+        assert.is_true(Attention.present(session, ask_event(ask_body())))
+        assert.equals(0, #calls.open)
+        assert.equals(1, #session.attention.pending)
+
+        vim.api.nvim_set_current_tabpage(home)
+        assert.equals(1, #calls.open)
+        assert.equals(0, #session.attention.pending)
+        assert.are.same({ count = 1, ask = 1 }, Attention.session_kinds(session))
+
+        vim.api.nvim_set_current_tabpage(elsewhere)
+        vim.cmd("tabclose")
+    end)
+
+    it("does not reopen a dismissed ask when its tab comes back", function()
+        Attention.setup_autocmds()
+        local home = vim.api.nvim_get_current_tabpage()
+        vim.cmd("tabnew")
+        local elsewhere = vim.api.nvim_get_current_tabpage()
+
+        local session = make_session({ id = "sess-ask-return-hidden" })
+        session.tab = home
+        Sessions._register_for_test(session)
+
+        assert.is_true(Attention.present(session, ask_event(ask_body())))
+        -- Opened while its tab was not current? No: the assignment above says
+        -- this tab is home, and home is not current here — the request queued.
+        assert.equals(0, #calls.open)
+        -- Simulate the user dismissing a float that did open earlier.
+        calls.open[1] = nil
+        session.attention.pending[1].hidden = true
+
+        vim.api.nvim_set_current_tabpage(home)
+        assert.equals(0, #calls.open)
+        assert.equals(1, #session.attention.pending)
+
+        -- :PiAttention still brings it back: hidden means "not on its own",
+        -- not "dropped" (the explicit opener does not skip hidden entries).
+        assert.is_true(Attention.open_next())
+        assert.equals(1, #calls.open)
+
+        vim.api.nvim_set_current_tabpage(elsewhere)
+        vim.cmd("tabclose")
+    end)
+
     it("still queues a plain select for the same unfocused prompt", function()
         -- Only the blocking kind bypasses the gate; a diff/select popping up
         -- over the window the user is typing in is what the queue exists for.

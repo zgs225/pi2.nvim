@@ -9,6 +9,10 @@ When a request arrives, pi2.nvim decides between showing it immediately and queu
 - **Immediate** — a blocking [`ask`](ask.md) request for the current tab is dispatched right away, even if you are in another window or have draft text: the model is stalled until it is answered. Every other kind needs the current tab's π prompt focused _and_ draft-free, and is dispatched right away when that holds. This is the common case while you're actively working with the agent: confirmations, selects, and diffs just pop up as soon as they're needed.
 - **Queued** — otherwise (you're editing another file, you have draft text in the prompt, you're in a different tab, or the session is running detached in the background while viewing a sub-session), the request is added to a per-session queue, an attention indicator lights up in the statusline, and a notification appears so you don't lose track of it. The agent stays blocked on that request regardless. Requests for detached background sessions survive tab detachment as long as their backend process is running.
 
+A queued `ask` does not wait for you to find the prompt: it opens as soon as its own tab is the one on screen — **including when you come back** to a tab that was blocked while you were in another one. The other kinds keep the prompt-focus gate described below, so a diff or a select never pops over a window you are typing in.
+
+Questionnaires are per tabpage: a float showing in one tab does not stop another tab's request from opening, and `:PiAttention` in a tab that already shows one brings that float forward instead of stacking a second one. An open questionnaire also **keeps the keyboard**: the session switch that focuses the prompt right after the tab was entered (`:PiSessions` `<CR>`, `:PiSubSwitch`) no longer pulls the cursor out of an unanswered float — it would have been visible and unable to receive keys at the same time.
+
 Queued requests can be opened on demand with:
 
 - `:PiAttention` — open the oldest queued request across all tabs, switching to its tab if attached.

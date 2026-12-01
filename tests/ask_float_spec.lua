@@ -269,6 +269,30 @@ describe("ask float", function()
         assert.is_false(second)
     end)
 
+    it("opens a questionnaire in another tab without asking the first one to close", function()
+        -- A float belongs to one tabpage: a questionnaire showing in tab 1 is
+        -- not on tab 2's screen, and refusing there left the request queued
+        -- behind something the reader could not even see.
+        assert.is_true(Ask.open({ questions = single }, { on_done = function() end }))
+        vim.cmd("tabnew")
+        local opened = Ask.open({ questions = single }, { on_done = function() end })
+        vim.cmd("tabclose")
+        assert.is_true(opened)
+    end)
+
+    it("focuses the questionnaire already showing on this screen, and only there", function()
+        assert.is_true(Ask.open({ questions = single }, { on_done = function() end }))
+        assert.is_true(Ask.focus_current())
+        local home = vim.api.nvim_get_current_tabpage()
+        vim.cmd("tabnew")
+        local elsewhere = vim.api.nvim_get_current_tabpage()
+        assert.is_false(Ask.focus_current())
+        vim.api.nvim_set_current_tabpage(home)
+        assert.is_true(Ask.focus_current())
+        vim.api.nvim_set_current_tabpage(elsewhere)
+        vim.cmd("tabclose")
+    end)
+
     it("encodes the reply as JSON arrays for selected/labels", function()
         Dialog.input = function(_, callback)
             callback("typed")

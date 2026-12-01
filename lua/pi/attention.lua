@@ -32,6 +32,9 @@ local Notify = require("pi.notify")
 local uv = vim.uv or vim.loop
 local redraw_scheduled = false
 local autocmds_set = false
+-- True while an explicit opener (:PiAttention) is switching tabs itself: the
+-- TabEnter hook must not race it and open a second request on the same screen.
+local switching_tab = false
 local prune_timer = nil ---@type uv.uv_timer_t?
 local next_seq = 0
 
@@ -160,6 +163,35 @@ local function is_visible(session, entry, now)
     end
     local transition_seq = session.attention and session.attention.transition_seq or nil
     return transition_seq == nil or entry.seq > transition_seq
+end
+
+--- Record that a request is currently *shown* (its dialog is on screen).
+---
+--- A shown request is not in the queue any more, but the backend is just as
+--- blocked, and an `ask` for the current tab opens immediately — so without
+--- this the blocked session reverted to the plain busy glyph the moment the
+--- user looked at another tab. Cleared when the dialog answers, is hidden or
+--- times out (a hidden request re-enters the queue and counts from there).
+---@param session pi.Session
+---@param id string
+---@param kind pi.AttentionKind
+local function mark_active(session, id, kind)
+    if not session.attention then
+        session.attention = { pending = {} }
+    end
+    session.attention.active = { id = id, kind = kind }
+    request_redraw()
+end
+
+---@param session pi.Session
+---@param id? string only clear when this is still the shown request
+local function clear_active(session, id)
+    local active = session.attention and session.attention.active
+    if active == nil or (id ~= nil and active.id ~= id) then
+        return
+    end
+    session.attention.active = nil
+    request_redraw()
 end
 
 ---@param current_tab? pi.TabId|0
@@ -344,9 +376,12 @@ local function build_entry(session, msg)
                     -- entry, a failed buffer call) would otherwise leave this
                     -- entry dropped and the backend blocked forever, so the
                     -- failure is reported like an undecodable payload.
+                    local finished = false
                     local ok, opened, reason = pcall(Ask.open, req, {
                         timeout = timeout,
                         on_done = function(result)
+                            finished = true
+                            clear_active(session, id)
                             send_response(session, {
                                 type = "extension_ui_response",
                                 id = id,
@@ -358,6 +393,8 @@ local function build_entry(session, msg)
                         -- so :PiAttention can reopen it, and the backend keeps
                         -- waiting exactly as it did before.
                         on_hide = function()
+                            finished = true
+                            clear_active(session, id)
                             M.present(session, msg, { force_queue = true, hidden = true })
                         end,
                     })
@@ -369,10 +406,22 @@ local function build_entry(session, msg)
                         })
                         return true
                     end
+                    -- The float is up: record it so the sessions list keeps
+                    -- saying "blocked" while the user is in another tab. A
+                    -- callback that already ran (a zero timeout) leaves nothing
+                    -- to mark.
+                    if opened and not finished then
+                        mark_active(session, id, "ask")
+                    end
                     if not opened and (reason == nil or reason == "busy") then
-                        -- Another ask float is already showing: queue this one so
-                        -- the backend keeps waiting instead of being dropped.
-                        M.present(session, msg, { force_queue = true })
+                        -- Another questionnaire already owns this tab's screen:
+                        -- bring it forward — a float the reader cannot find is
+                        -- worse than one in plain sight — and keep this request
+                        -- queued so the backend stays blocked instead of being
+                        -- dropped.
+                        local AskModule = require("pi.ui.ask")
+                        local focused = AskModule.focus_current ~= nil and AskModule.focus_current()
+                        M.present(session, msg, { force_queue = true, quiet = focused })
                     elseif not opened then
                         -- Nothing to show (no questions): answer so the extension
                         -- degrades instead of re-queueing forever.
@@ -619,10 +668,13 @@ M._prune_stale_queue = prune_stale_queue
 --- while the π prompt has focus and no draft. Anything else is queued.
 ---@param session pi.Session
 ---@param msg pi.RpcEvent
----@param opts? { force_queue?: boolean, hidden?: boolean } When `force_queue` is
---- set the request is queued even if the prompt is focused, so a float the user
---- just dismissed does not immediately reopen. `hidden` additionally keeps it out
---- of the auto-open-on-prompt-focus path: only :PiAttention reopens it.
+---@param opts? { force_queue?: boolean, hidden?: boolean, quiet?: boolean } When
+--- `force_queue` is set the request is queued even if the prompt is focused, so
+--- a float the user just dismissed does not immediately reopen. `hidden`
+--- additionally keeps it out of the auto-open-on-prompt-focus path: only
+--- :PiAttention reopens it. `quiet` skips the in-editor notice — used when the
+--- request is re-queued behind a questionnaire that is already on screen, where a
+--- second toast would only repeat what the reader can see.
 ---@return boolean handled
 function M.present(session, msg, opts)
     local entry = build_entry(session, msg)
@@ -656,7 +708,9 @@ function M.present(session, msg, opts)
     pending[#pending + 1] = entry
     reschedule_timer()
     request_redraw()
-    notify_pending(session, entry)
+    if not (type(opts) == "table" and opts.quiet == true) then
+        notify_pending(session, entry)
+    end
     emit_requested(session, entry)
     return true
 end
@@ -681,10 +735,12 @@ local function find_oldest_visible_entry()
 end
 
 --- Hidden entries are skipped here on purpose: this is the auto-open path
---- (prompt focus), and a request the user dismissed must not pop straight back.
+--- (prompt focus, a returned tab), and a request the user dismissed must not
+--- pop straight back.
 ---@param tab pi.TabId
+---@param kind? pi.AttentionKind only this request kind (nil = any)
 ---@return pi.Session?, integer?, pi.AttentionEntry?
-local function find_oldest_visible_entry_for_tab(tab)
+local function find_oldest_visible_entry_for_tab(tab, kind)
     local best_session = nil ---@type pi.Session?
     local best_index = nil ---@type integer?
     local best_entry = nil ---@type pi.AttentionEntry?
@@ -695,6 +751,7 @@ local function find_oldest_visible_entry_for_tab(tab)
                 if
                     not entry.hidden
                     and is_visible(session, entry)
+                    and (kind == nil or entry.kind == kind)
                     and (not best_entry or entry.seq < best_entry.seq)
                 then
                     best_session = session
@@ -727,7 +784,9 @@ local function open_pending_entry(session, index, entry, opts)
 
     if opts and opts.switch_tab and session.tab and session.tab ~= vim.api.nvim_get_current_tabpage() then
         if vim.api.nvim_tabpage_is_valid(session.tab) then
+            switching_tab = true
             vim.api.nvim_set_current_tabpage(session.tab)
+            switching_tab = false
         end
     end
 
@@ -763,6 +822,36 @@ function M.open_next_for_tab(tab)
     end
 end
 
+--- Show a queued `ask` as soon as its own tab is on screen again.
+---
+--- An `ask` is the one request that does not wait for the prompt: the model is
+--- stalled until it is answered, which is why it already opens on arrival while
+--- its tab is showing. The same has to hold when you come *back* to a tab whose
+--- request was queued while you were elsewhere — and a restored window that is
+--- not the prompt never fired the prompt-focus path, so the questionnaire stayed
+--- invisible while the row said "blocked". Every other kind keeps that gate: a
+--- diff review or a select must not pop over a window you are typing in.
+---@param tab? pi.TabId|0
+---@return boolean opened
+function M.open_ask_for_tab(tab)
+    local target_tab = resolve_tab(tab)
+    if target_tab ~= vim.api.nvim_get_current_tabpage() then
+        return false
+    end
+    prune_stale_queue()
+
+    while true do
+        local session, index, entry = find_oldest_visible_entry_for_tab(target_tab, "ask")
+        if not session or not index or not entry then
+            return false
+        end
+        if open_pending_entry(session, index, entry) then
+            M.dismiss_notification(target_tab)
+            return true
+        end
+    end
+end
+
 --- Open the oldest queued attention request, switching to its tab if needed.
 ---@return boolean opened
 function M.open_next()
@@ -792,6 +881,7 @@ end
 --- Remove all queued requests for a session.
 ---@param session pi.Session
 function M.clear_session(session)
+    clear_active(session)
     local pending = pending_entries(session)
     local removed = #pending
     if removed == 0 then
@@ -822,6 +912,41 @@ function M.total_count()
     return build_state().total_count
 end
 
+--- Pending requests of ONE session, counted by kind.
+---
+--- A `:PiSessions` row carries one status glyph per session, so the row must
+--- read that session's own queue rather than its tab's: a detached parent (the
+--- tab is gone while a sub-session is being viewed) keeps its counting, and two
+--- sessions that share a tab — the parent row plus the row of a tab viewing one
+--- of its children — never lend each other their requests. Hiding a request
+--- (`:q` on the ask float) does not answer it, so it still counts: the backend
+--- is still blocked. A request that is currently *shown* counts too — it is out
+--- of the queue, but the model is waiting on it just the same.
+---@param session pi.Session
+---@return { count: integer, ask: integer } kinds `count` is every visible
+---   pending request (what the tab counter would have reported for an attached
+---   session), `ask` the subset that blocks the model on a questionnaire.
+function M.session_kinds(session)
+    local count, ask = 0, 0
+    local now = now_ms()
+    for _, entry in ipairs(pending_entries(session)) do
+        if is_visible(session, entry, now) then
+            count = count + 1
+            if entry.kind == "ask" then
+                ask = ask + 1
+            end
+        end
+    end
+    local active = session.attention and session.attention.active
+    if active and not is_stale(session, active, now) then
+        count = count + 1
+        if active.kind == "ask" then
+            ask = ask + 1
+        end
+    end
+    return { count = count, ask = ask }
+end
+
 ---@param tab? pi.TabId|0
 ---@return boolean
 function M.has_attention(tab)
@@ -850,6 +975,13 @@ function M.setup_autocmds()
     vim.api.nvim_create_autocmd("TabEnter", {
         callback = function()
             request_redraw()
+            -- Coming back to a tab that is blocked on a questionnaire shows it
+            -- at once (the rule that opens an ask on arrival applies to the
+            -- return too), whatever window the tab restores. An explicit
+            -- :PiAttention is switching tabs itself and opens its own request.
+            if not switching_tab then
+                M.open_ask_for_tab(vim.api.nvim_get_current_tabpage())
+            end
         end,
     })
 

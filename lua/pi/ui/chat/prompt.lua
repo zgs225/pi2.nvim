@@ -291,10 +291,27 @@ function Prompt:win()
     return nil
 end
 
+--- Whether a blocking questionnaire owns the keyboard on this screen.
+---
+--- The ask float takes the keyboard when it opens, and it can open at a moment no
+--- caller of `focus` expects: an ask for a tab that is blocked opens as soon as
+--- that tab comes back on screen (the `TabEnter` hook). Focusing the prompt then
+--- — the usual next step of the session switch that just landed here — pulled the
+--- cursor out of the questionnaire while it was still unanswered, leaving the
+--- float visible and unable to receive keys at the same time.
+---@return boolean
+local function ask_owns_keyboard()
+    local Ask = require("pi.ui.ask")
+    return type(Ask.is_showing) == "function" and Ask.is_showing()
+end
+
 ---@param cb? fun()
 function Prompt:focus(cb)
     local win = self._win
     if not win or not vim.api.nvim_win_is_valid(win) then
+        return
+    end
+    if ask_owns_keyboard() then
         return
     end
     vim.api.nvim_set_current_win(win)
@@ -324,6 +341,9 @@ end
 function Prompt:focus_end(cb)
     local win = self._win
     if not win or not vim.api.nvim_win_is_valid(win) then
+        return
+    end
+    if ask_owns_keyboard() then
         return
     end
     vim.api.nvim_set_current_win(win)

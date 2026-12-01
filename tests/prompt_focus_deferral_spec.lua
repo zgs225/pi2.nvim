@@ -123,4 +123,34 @@ describe("prompt focus deferral", function()
         assert.is_true(called(calls, "^startinsert!"))
         assert.are.same({ 2, #"second line" }, vim.api.nvim_win_get_cursor(prompt_win))
     end)
+
+    it("does not take the keyboard from an open ask float", function()
+        -- A queued ask for a tab opens the moment that tab comes back on screen
+        -- (the `TabEnter` hook) — and the session switch that landed there
+        -- focuses the prompt right after. The float must keep the keyboard:
+        -- visible but unable to receive keys is the worst of both.
+        local Ask = require("pi.ui.ask")
+        assert.is_true(Ask.open({
+            questions = {
+                {
+                    id = "q1",
+                    header = "Q",
+                    question = "Which?",
+                    options = { { label = "a" }, { label = "b" } },
+                },
+            },
+        }, { on_done = function() end }))
+        local float_win = vim.api.nvim_get_current_win()
+        assert.are.equal("pi-ask", vim.bo[vim.api.nvim_win_get_buf(float_win)].filetype)
+
+        prompt:focus()
+        -- Asserted before draining too: the float re-asserts focus on the next
+        -- tick, so a drained check would pass even while the cursor had been
+        -- pulled into the prompt for a moment.
+        assert.are.equal(float_win, vim.api.nvim_get_current_win())
+        drain()
+
+        assert.are.equal(float_win, vim.api.nvim_get_current_win())
+        assert.is_false(called(calls, "^startinsert"))
+    end)
 end)
