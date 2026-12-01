@@ -98,11 +98,36 @@ local function panel_then_reopen(chat, position, width)
     return panel
 end
 
+--- The shipped defaults auto-open the sessions / plan / task panels with the
+--- chat. This spec drives the chat column against hand-made panel windows, so
+--- the automatic ones are pinned off and restored afterwards.
+---@return table<string, boolean> saved
+local function pin_panels_closed()
+    local saved = {
+        sessions = Config.options.sessions_list.auto_open,
+        todo = Config.options.todo.panel.open_with_chat,
+        tasks = Config.options.tasks_panel.open_with_chat,
+    }
+    Config.options.sessions_list.auto_open = false
+    Config.options.todo.panel.open_with_chat = false
+    Config.options.tasks_panel.open_with_chat = false
+    return saved
+end
+
+---@param saved table<string, boolean>
+local function restore_panels(saved)
+    Config.options.sessions_list.auto_open = saved.sessions
+    Config.options.todo.panel.open_with_chat = saved.todo
+    Config.options.tasks_panel.open_with_chat = saved.tasks
+end
+
 describe("side layout opening with a panel column already open", function()
     local chat
+    local saved_panels
 
     before_each(function()
         saved_side = vim.deepcopy(Config.options.layout.side)
+        saved_panels = pin_panels_closed()
         set_side("left", 0.4)
         chat = setup_chat()
     end)
@@ -112,6 +137,7 @@ describe("side layout opening with a panel column already open", function()
         if saved_side then
             Config.options.layout.side = saved_side
         end
+        restore_panels(saved_panels)
     end)
 
     it("opens the chat column inside a left panel column", function()

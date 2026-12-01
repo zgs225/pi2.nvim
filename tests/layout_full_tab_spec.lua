@@ -11,6 +11,8 @@ local Workspace = require("pi.ui.workspace")
 
 local saved_side
 local saved_sessions
+local saved_todo_panel
+local saved_tasks_panel
 
 --- Full side-layout config (a table value is used verbatim, so a partial one
 --- would drop `panels`).
@@ -109,6 +111,14 @@ describe("side layout full-tab takeover", function()
     before_each(function()
         saved_side = vim.deepcopy(Config.options.layout.side)
         saved_sessions = vim.deepcopy(Config.options.sessions_list)
+        saved_todo_panel = vim.deepcopy(Config.options.todo.panel)
+        saved_tasks_panel = vim.deepcopy(Config.options.tasks_panel)
+        -- The shipped defaults auto-open the sessions / plan / task panels with
+        -- the chat. This spec counts the chat's own frame windows, so the auto
+        -- panels are pinned off.
+        Config.options.sessions_list.auto_open = false
+        Config.options.todo.panel.open_with_chat = false
+        Config.options.tasks_panel.open_with_chat = false
         Workspace._reset()
         Sidebar._reset()
         reset_tab_window()
@@ -117,6 +127,8 @@ describe("side layout full-tab takeover", function()
     after_each(function()
         Config.options.layout.side = saved_side
         Config.options.sessions_list = saved_sessions
+        Config.options.todo.panel = saved_todo_panel
+        Config.options.tasks_panel = saved_tasks_panel
         Workspace._reset()
         Sidebar._reset()
         reset_tab_window()

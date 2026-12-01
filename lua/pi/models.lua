@@ -168,52 +168,121 @@ function M.ambiguity_suffix(current, all_models)
     return "[" .. provider .. "]"
 end
 
---- Send set_model RPC and notify on result.
---- A successful manual switch updates the tab's model pin, so subsequent
---- `:PiNewSession` in this tab keep this model.
+--- Send `set_model` and keep the session's model pin in sync with it.
+--- A successful switch (manual or startup) updates the tab's model pin, so
+--- subsequent `:PiNewSession` in this tab keep this model; a failure only
+--- warns, so a caller on the session-start path is never aborted by it.
+--- `on_done` runs exactly once, whether the request answered or could not be
+--- sent at all.
 ---@param session pi.Session
----@param model table backend model object with .provider and .id
-function M.set(session, model)
+---@param model pi.ModelRef
+---@param on_done? fun(ok: boolean)
+local function set_model_ref(session, model, on_done)
     local Sessions = require("pi.sessions.manager")
-    session.rpc:send({ type = "set_model", provider = model.provider, modelId = model.id }, function(res)
+    local sent = session.rpc:send({ type = "set_model", provider = model.provider, modelId = model.id }, function(res)
         vim.schedule(function()
             if res.success then
-                require("pi.sessions.manager").update_pinned_config(session, {
+                Sessions.update_pinned_config(session, {
                     model = { provider = model.provider, id = model.id },
                 })
                 Sessions.refresh_state(session)
             else
                 Notify.warn(res.error or "Failed to set model")
             end
+            if on_done then
+                on_done(res.success == true)
+            end
         end)
     end)
+    if not sent and on_done then
+        on_done(false)
+    end
+end
+
+--- Send set_model RPC and notify on result.
+--- A successful manual switch updates the tab's model pin, so subsequent
+--- `:PiNewSession` in this tab keep this model.
+---@param session pi.Session
+---@param model table backend model object with .provider and .id
+function M.set(session, model)
+    set_model_ref(session, model)
+end
+
+--- Apply `models.default` to a session that is starting fresh.
+--- The canonical `provider/modelId` form is sent as-is (no
+--- `get_available_models` round trip); a bare model id is resolved against the
+--- engine's own model list first. `on_done` always runs exactly once, so the
+--- caller can apply the thinking level afterwards — the levels a model offers
+--- depend on the model, so that request has to wait for this one. A miss or a
+--- failure warns once and leaves the engine's own model alone.
+---@param session pi.Session
+---@param spec string configured `models.default`
+---@param on_done fun() Called once the apply settled (applied or not)
+function M.apply_default(session, spec, on_done)
+    local settled = false
+    local function finish()
+        if settled then
+            return
+        end
+        settled = true
+        on_done()
+    end
+
+    local provider, id = spec:match("^([^/]+)/(.+)$")
+    if provider and id then
+        set_model_ref(session, { provider = provider, id = id }, finish)
+        return
+    end
+
+    M.with_available(session, function(all_models)
+        local resolved = M.resolve_entries({ spec }, all_models)
+        if not resolved[1] then
+            -- resolve_entries already warned ("Configured model not found: <spec>").
+            finish()
+            return
+        end
+        set_model_ref(session, resolved[1], finish)
+    end, finish)
 end
 
 --- Fetch available models from the backend, then call fn with them.
 ---@param session pi.Session
 ---@param fn fun(models: table[])
-function M.with_available(session, fn)
-    session.rpc:send({ type = "get_available_models" }, function(res)
+---@param on_failure? fun() Called instead of `fn` when the list cannot be fetched (already warned)
+function M.with_available(session, fn, on_failure)
+    local function fail()
+        if on_failure then
+            on_failure()
+        end
+    end
+    local sent = session.rpc:send({ type = "get_available_models" }, function(res)
         vim.schedule(function()
             if not res.success then
                 Notify.warn(res.error or "Failed to fetch models")
+                fail()
                 return
             end
             local models = (res.data or {}).models or {}
             if #models == 0 then
                 Notify.warn("No models available")
+                fail()
                 return
             end
             fn(models)
         end)
     end)
+    if not sent then
+        fail()
+    end
 end
 
 --- Cycle to the next model.
---- If `models` is configured, cycles within the resolved subset.
+--- If `models.cycle` is configured, cycles within the resolved subset.
 ---@param session pi.Session
 function M.cycle(session)
-    local entries = Config.options.models
+    -- `models` is normalised to `pi.ModelsConfig` by config.setup(); a nil or
+    -- empty `cycle` list means "use the engine's own list".
+    local entries = Config.options.models and Config.options.models.cycle
     if not entries or #entries == 0 then
         -- No config — use backend's built-in cycle
         session.rpc:send({ type = "cycle_model" }, function(res)
@@ -274,7 +343,7 @@ end
 --- Entries that match nothing already produced a Notify.warn inside
 --- resolve_entries; a zero-match entry list falls through to the next layer
 --- instead of dead-ending the picker.
----@param entries pi.ModelEntry[]? config.models; nil/empty skips layer 1
+---@param entries pi.ModelEntry[]? config.models.cycle; nil/empty skips layer 1
 ---@param scope { provider: string, id: string }[]? backend scope; nil/empty skips layer 2
 ---@param all_models table[] models from get_available_models
 ---@return table[] candidates non-empty unless all_models is empty
@@ -298,7 +367,7 @@ end
 function M.select(session)
     local Dialog = require("pi.ui.dialog")
     M.with_available(session, function(all_models)
-        local entries = Config.options.models
+        local entries = Config.options.models and Config.options.models.cycle
         local scope = ScopedModels.read(ScopedModels.state_path(session.tab))
         local models = M.resolve_select_candidates(entries, scope, all_models)
         ---@type string[]

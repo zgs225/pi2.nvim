@@ -1,6 +1,7 @@
 -- Unit coverage for the `open_with_chat` contract (tasks_panel + todo.panel):
 --
---   * both flags ship false in the defaults (a plain chat is untouched)
+--   * both flags ship TRUE in the defaults (the plan and the task list are on
+--     screen the moment the chat opens; a plain chat is no longer quiet)
 --   * `pi.ui.chat.layout`'s `_open_with_chat_panels()` — the function the
 --     `Layout:show()` hook calls — opens only the panels whose flag is set and
 --     reports whether it asked for anything (idempotent: `open()` only focuses
@@ -68,6 +69,8 @@ local function seed_finished_task()
 end
 
 describe("open_with_chat", function()
+    local saved_width
+
     before_each(function()
         Tasks._reset()
         Panel._reset()
@@ -75,6 +78,11 @@ describe("open_with_chat", function()
         Todo._reset()
         Sidebar._reset()
         set_flags(false, false)
+        -- The composed todo empty state is wrapped against the panel width and
+        -- the line assertions below depend on where it breaks; the shipped
+        -- `todo.panel.width` is a fraction (0.2), so pin a 40-column panel.
+        saved_width = Config.options.todo.panel.width
+        Config.options.todo.panel.width = 40
     end)
 
     after_each(function()
@@ -83,11 +91,12 @@ describe("open_with_chat", function()
         Tasks._reset()
         Sidebar._reset()
         set_flags(false, false)
+        Config.options.todo.panel.width = saved_width
     end)
 
-    it("defaults both flags to false", function()
-        assert.is_false(shipped.tasks)
-        assert.is_false(shipped.todo)
+    it("ships both flags on", function()
+        assert.is_true(shipped.tasks)
+        assert.is_true(shipped.todo)
     end)
 
     it("opens nothing when both flags are off", function()

@@ -317,6 +317,14 @@ describe("statusline", function()
     end)
 
     describe("thinking component", function()
+        before_each(function()
+            -- The shipped default is `colored = false` (one less layer of colour
+            -- noise); the per-level cases below pin the colours they assert.
+            Config.options.statusline = vim.tbl_deep_extend("force", {}, saved_statusline_cfg, {
+                components = { thinking = { colored = true } },
+            })
+        end)
+
         it("hides when the model does not support reasoning", function()
             sl:update_state({
                 model = { provider = "anthropic", id = "claude-haiku", reasoning = false },

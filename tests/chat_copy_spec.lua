@@ -24,6 +24,22 @@ local Manager = require("pi.sessions.manager")
 
 local TAB = 1341
 
+-- This spec asserts exact buffer rows, including the two-space body indent that
+-- marks a rendered row as "not the source". The shipped default is
+-- `user_message_align = "right"`, which pads the row to the right edge instead,
+-- so the alignment is pinned to the left form the expectations were written
+-- against and restored afterwards.
+local orig_align
+
+local function pin_left_align()
+    orig_align = Config.options.user_message_align
+    Config.options.user_message_align = "left"
+end
+
+local function restore_align()
+    Config.options.user_message_align = orig_align
+end
+
 local function pump(ms)
     vim.wait(ms or 60)
 end
@@ -96,12 +112,14 @@ describe("copy: source text under the cursor", function()
         -- teardown (the builtin engine draws tables the same way).
         orig_render = Config.options.render
         Config.options.render = { engine = "builtin" }
+        pin_left_align()
         history, win = setup_history()
     end)
 
     after_each(function()
         teardown_history(history, win)
         Config.options.render = orig_render
+        restore_align()
     end)
 
     it("returns the authored user message, not the indented buffer row", function()
@@ -192,12 +210,14 @@ describe("copy: :PiCopy range", function()
     before_each(function()
         orig_render = Config.options.render
         Config.options.render = { engine = "builtin" }
+        pin_left_align()
         history, win = setup_history()
     end)
 
     after_each(function()
         teardown_history(history, win)
         Config.options.render = orig_render
+        restore_align()
     end)
 
     it("returns source text when the range is exactly whole messages", function()

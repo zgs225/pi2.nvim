@@ -60,6 +60,7 @@
 ---@field _compaction_rebuilding? boolean True while compacted messages are being fetched/replayed.
 ---@field _view_rebuilding? boolean True while the tab UI is being rebound to this live session (no switch_session).
 ---@field _models_cache? { fetched_at: integer, list: table[] } Cached get_available_models result for provider-ambiguity detection (TTL-bounded).
+---@field _startup_config_applied? boolean True once the fresh-session `models.default`/`models.thinking` apply was attempted (see `apply_startup_config`), so a second `get_state` never reapplies it.
 ---@field _compaction_event_queue? pi.RpcEvent[] Events received while compacted messages are being fetched/replayed.
 ---@field _view_event_queue? pi.RpcEvent[] Events received while a live view-switch is fetching/replaying messages.
 
@@ -1373,15 +1374,79 @@ local function capture_config_pin(session, state)
     end
 end
 
+--- Apply the configured startup model / thinking level (`models.default`,
+--- `models.thinking`) to a session that is starting fresh.
+---
+--- Only a fresh conversation is touched. A resumed session recorded its file
+--- (`load_session`) before this first `get_state` and keeps the model stored in
+--- it; a parent sub-session may already have pinned a model this session must
+--- inherit; and `cli.args` can hand the engine `--continue`/`--resume`, which
+--- starts on an existing conversation (its messages are already there).
+---
+--- The model goes first because the levels a model offers depend on it. Both
+--- requests are fire-and-forget: a session start never waits for a config apply
+--- and is never aborted by one; success is silent, a failure warns once.
+---@param session pi.Session
+---@param state table? get_state response data
+local function apply_startup_config(session, state)
+    if session._startup_config_applied then
+        return
+    end
+    local models_cfg = Config.options.models or {}
+    local default = models_cfg.default
+    local thinking = models_cfg.thinking
+    if type(default) ~= "string" or default == "" then
+        default = nil
+    end
+    if type(thinking) ~= "string" or thinking == "" then
+        thinking = nil
+    end
+    if (not default and not thinking) or (session.pinned_config and session.pinned_config.model) then
+        return
+    end
+    -- A resumed session knows its file before its first get_state.
+    if type(session.session_file) == "string" and session.session_file ~= "" then
+        return
+    end
+    -- `--continue` / `--resume` in `cli.args`: the engine starts on a
+    -- conversation that already has messages.
+    if type(state) == "table" and type(state.messageCount) == "number" and state.messageCount > 0 then
+        return
+    end
+
+    session._startup_config_applied = true
+    local Thinking = require("pi.thinking")
+    local function apply_thinking()
+        if thinking then
+            Thinking.apply_config(session, thinking)
+        end
+    end
+    if not default then
+        apply_thinking()
+        return
+    end
+    require("pi.models").apply_default(session, default, apply_thinking)
+end
+
 --- Fetch current state, update the status line, and (re)capture the config pin.
 --- Used where the backend's model is authoritative for this tab: session
 --- creation (core resolves it from global settings) and session resume
 --- (core restores it from the session file).
+--- `opts.startup_config = false` marks a session whose model belongs to its
+--- spawner instead of `models.default` (detached sub-sessions: the spawner's
+--- `set_model` is already in flight when this get_state lands).
 ---@param session pi.Session
-local function refresh_state_and_pin(session)
+---@param opts? { startup_config?: boolean }
+local function refresh_state_and_pin(session, opts)
+    opts = opts or {}
     session.rpc:send({ type = "get_state" }, function(res)
         if res.success and res.data then
             vim.schedule(function()
+                -- Before the captures below: they are what tells this first
+                -- fresh get_state apart from a later one.
+                if opts.startup_config ~= false then
+                    apply_startup_config(session, res.data)
+                end
                 capture_config_pin(session, res.data)
                 capture_session_id(session, res.data)
                 capture_session_file(session, res.data)
@@ -2186,7 +2251,9 @@ function M.create_detached(tab, opts)
         M.handle_event(session, msg)
     end)
 
-    refresh_state_and_pin(session)
+    -- A detached child's model belongs to its spawner (sub-session pin or
+    -- manifest config, sent right after this call): never `models.default`.
+    refresh_state_and_pin(session, { startup_config = false })
     require("pi.ui.sessions").request_refresh()
     return session
 end

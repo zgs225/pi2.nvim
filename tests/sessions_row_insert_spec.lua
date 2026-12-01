@@ -6,6 +6,30 @@
 local SessionList = require("pi.ui.sessions")
 local Sidebar = require("pi.ui.sidebar")
 local Chat = require("pi.ui.chat")
+local Config = require("pi.config")
+
+--- The shipped defaults auto-open the sessions / plan / task panels with the
+--- chat. These cases drive the list's a/i jump against a real chat, so the
+--- panels are pinned off: the list under test must be the only panel.
+---@return table<string, boolean> saved
+local function pin_panels_closed()
+    local saved = {
+        sessions = Config.options.sessions_list.auto_open,
+        todo = Config.options.todo.panel.open_with_chat,
+        tasks = Config.options.tasks_panel.open_with_chat,
+    }
+    Config.options.sessions_list.auto_open = false
+    Config.options.todo.panel.open_with_chat = false
+    Config.options.tasks_panel.open_with_chat = false
+    return saved
+end
+
+---@param saved table<string, boolean>
+local function restore_panels(saved)
+    Config.options.sessions_list.auto_open = saved.sessions
+    Config.options.todo.panel.open_with_chat = saved.todo
+    Config.options.tasks_panel.open_with_chat = saved.tasks
+end
 
 --- Build a session whose chat counts calls to the two focus variants, with
 --- just enough surface for status derivation and the name fetch.
@@ -201,9 +225,11 @@ end)
 
 describe("sessions list a/i end state with a real chat (#94)", function()
     local chat
+    local saved_panels
 
     before_each(function()
         SessionList._reset()
+        saved_panels = pin_panels_closed()
     end)
 
     after_each(function()
@@ -212,6 +238,7 @@ describe("sessions list a/i end state with a real chat (#94)", function()
         pcall(SessionList.close)
         SessionList._reset()
         Sidebar._reset()
+        restore_panels(saved_panels)
     end)
 
     it("a lands the prompt cursor past the last character of a multi-line draft", function()

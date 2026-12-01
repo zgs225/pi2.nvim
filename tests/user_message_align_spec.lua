@@ -1,7 +1,9 @@
 -- User message alignment (`user_message_align`, `user_message_max_width`).
 --
--- The default is "left" and must stay byte-identical to the rendering that
--- existed before the option: body lines indented two spaces, no padding, no
+-- The shipped default is "right": an agent conversation reads as a right-
+-- aligned block, the way the assistant's own turns read left-aligned. "left"
+-- is the opt-out and must stay byte-identical to the rendering that existed
+-- before the option: body lines indented two spaces, no padding, no
 -- bookkeeping. "right" renders a message as a BLOCK: the widest line (the
 -- label included) sets the block width, capped by `user_message_max_width`,
 -- and every line is padded by the SAME amount — the text is left-aligned
@@ -209,10 +211,12 @@ describe("user message alignment", function()
         require("pi.ui.render")._reset()
     end)
 
-    describe("left (default)", function()
-        it("is the shipped default", function()
-            -- `make test` runs with the shipped defaults, not a user config.
-            assert.are.equal("left", Config.options.user_message_align)
+    describe("left", function()
+        -- The shipped default is "right" (pinned in tests/config_defaults_spec.lua);
+        -- these cases pin the opt-out and assert it is byte-identical to the
+        -- pre-option rendering.
+        before_each(function()
+            Config.options.user_message_align = "left"
         end)
 
         it("indents the body two spaces and pads nothing", function()

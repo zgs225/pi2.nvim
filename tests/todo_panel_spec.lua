@@ -215,11 +215,12 @@ describe("todo panel", function()
             assert.are.equal(1, #ps)
             assert.are.equal("todo", ps[1].key)
             assert.are.equal(Todo.win(vim.api.nvim_get_current_tabpage()), ps[1].win)
-            -- height 0.5 (default) maps to weight 1 (f/(1-f), the even
-            -- split); "right" falls through to the ORDER map entry
-            -- (sessions 1, tasks 2, todo 3).
+            -- The spec clears `Config.options.todo`, so the panel runs on its
+            -- defensive config fallback (width 40) while the stacking order
+            -- still comes from the sidebar ORDER map (sessions 1, todo 2,
+            -- tasks 3, compactions 4).
             assert.are.equal(1, ps[1].weight)
-            assert.are.equal(3, ps[1].order)
+            assert.are.equal(2, ps[1].order)
             assert.are.equal(40, ps[1].width, "opens the column with todo.panel.width")
             assert.are.equal(0, #panels("left"), "nothing on the left edge")
         end)

@@ -62,13 +62,15 @@ describe("turn navigation on the history buffer", function()
     local h
     local win
 
-    --- 1-indexed rows of the user message labels in the buffer.
+    --- 1-indexed rows of the user message labels in the buffer. The label is
+    --- searched, not prefix-matched: a right-aligned user message (the shipped
+    --- default) pads the label row to the right edge.
     ---@return integer[]
     local function label_rows()
         local icon = Config.options.labels.user_message
         local out = {}
         for i, line in ipairs(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false)) do
-            if line:sub(1, #icon) == icon then
+            if line:find(icon, 1, true) then
                 out[#out + 1] = i
             end
         end

@@ -16,17 +16,28 @@ end
 --- Send set_thinking_level RPC and refresh state on success.
 ---@param session pi.Session
 ---@param level string
-function M.set(session, level)
+---@param pin? boolean Keep `pinned_config.thinking_level` in sync, so a later `:PiNewSession` starts on the same level
+local function set_level(session, level, pin)
     local Sessions = require("pi.sessions.manager")
     session.rpc:send({ type = "set_thinking_level", level = level }, function(res)
         vim.schedule(function()
             if res.success then
+                if pin then
+                    Sessions.update_pinned_config(session, { thinking_level = level })
+                end
                 Sessions.refresh_state(session)
             else
                 Notify.warn("Current model does not support thinking")
             end
         end)
     end)
+end
+
+--- Send set_thinking_level RPC and refresh state on success.
+---@param session pi.Session
+---@param level string
+function M.set(session, level)
+    set_level(session, level)
 end
 
 --- Cycle to the next thinking level.
@@ -65,6 +76,23 @@ function M.with_available(session, fn)
             end
             fn(levels)
         end)
+    end)
+end
+
+--- Apply `models.thinking` to a session that is starting fresh.
+--- The level is validated against what the current model actually offers
+--- first: an unknown level warns once with the real choices and leaves the
+--- engine's default in place instead of sending a request the engine would
+--- reject. Silent on success; the level is pinned so `:PiNewSession` keeps it.
+---@param session pi.Session
+---@param level string configured `models.thinking`
+function M.apply_config(session, level)
+    M.with_available(session, function(levels)
+        if not vim.tbl_contains(levels, level) then
+            Notify.warn(string.format("Unknown thinking level %q (available: %s)", level, table.concat(levels, ", ")))
+            return
+        end
+        set_level(session, level, true)
     end)
 end
 

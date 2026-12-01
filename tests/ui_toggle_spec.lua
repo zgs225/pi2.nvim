@@ -5,6 +5,7 @@
 -- not resurrect a panel the user had already closed).
 
 local Chat = require("pi.ui.chat")
+local Config = require("pi.config")
 local Sessions = require("pi.ui.sessions")
 local Sidebar = require("pi.ui.sidebar")
 local Tasks = require("pi.ui.tasks")
@@ -57,10 +58,28 @@ end
 
 describe("pi.ui.chat unified UI toggle", function()
     local chat
+    local saved_panels
+
+    before_each(function()
+        -- The shipped defaults auto-open the sessions / plan / task panels with
+        -- the chat; this spec drives the toggle against the panels it opens by
+        -- hand, so the automatic ones are pinned off.
+        saved_panels = {
+            sessions = Config.options.sessions_list.auto_open,
+            todo_panel = vim.deepcopy(Config.options.todo.panel),
+            tasks_panel = vim.deepcopy(Config.options.tasks_panel),
+        }
+        Config.options.sessions_list.auto_open = false
+        Config.options.todo.panel.open_with_chat = false
+        Config.options.tasks_panel.open_with_chat = false
+    end)
 
     after_each(function()
         teardown_chat(chat)
         chat = nil
+        Config.options.sessions_list.auto_open = saved_panels.sessions
+        Config.options.todo.panel = saved_panels.todo_panel
+        Config.options.tasks_panel = saved_panels.tasks_panel
     end)
 
     it("hides and restores the chat together with the open side panels", function()

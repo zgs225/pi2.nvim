@@ -17,14 +17,14 @@
 ---@field attachments pi.SidePanelOpts
 
 ---@class pi.SideLayout
----@field position "left"|"right" Split-mode side: the edge the chat column is carved out of (ignored in full-tab mode, where the chat column is the middle of the tab)
----@field width integer Chat column width in split mode (ignored in full-tab mode, where the chat column absorbs the space the side columns leave)
----@field full_tab? "auto"|"always"|"never" Tab takeover: "auto" (default) takes over a single-window tab whose buffer is unnamed and unmodified (a `:tabnew` window or a plugin start screen such as NvChad's nvdash); "always" takes over any single-window tab; "never" keeps the historical split layout
+---@field position "left"|"right" Split-mode side: the edge the chat column is carved out of (ignored in full-tab mode, where the chat column is the middle of the tab; default "left")
+---@field width number Chat column width in split mode: columns (>= 1) or a fraction of the editor width (< 1, default 0.55 — the default leaves ~5% for separators and winbars on a narrow screen; ignored in full-tab mode, where the chat column absorbs the space the side columns leave)
+---@field full_tab? "auto"|"always"|"never" Tab takeover: "always" (default) borrows the tab's single window so the agent owns the tab and the code view comes back when the agent hides; "auto" only takes over an unnamed, unmodified single window (a `:tabnew` window or a plugin start screen); "never" keeps the historical split layout
 ---@field panels pi.SidePanels
 
 ---@class pi.FloatLayout
----@field width number width in columns (>=1) or fraction of screen (<1)
----@field height number height in lines (>=1) or fraction of screen (<1)
+---@field width number width in columns (>=1) or fraction of screen (<1, default: 120)
+---@field height number height in lines (>=1) or fraction of screen (<1, default: 0.85)
 ---@field border string|string[]
 ---@field win? vim.api.keyset.win_config Extra options passed to nvim_open_win
 
@@ -145,7 +145,7 @@
 
 ---@class pi.StatusLineCompactionConfig The auto-compaction marker, optionally followed by the distance to pi's automatic compaction threshold
 ---@field icon? string|false Prefix icon rendered before the marker. Use false to disable.
----@field countdown? boolean|"near" Append the distance to pi's automatic compaction threshold ("󰏗 37k"), resolved from the effective pi settings: false (default) = marker only, true = always, "near" = only once the context reaches `near` percent of the threshold. Unusable settings still show "!" (keep ≥ budget) or "?" (invalid value).
+---@field countdown? boolean|"near" Append the distance to pi's automatic compaction threshold ("󰏗 37k"), resolved from the effective pi settings: false = marker only, true = always, "near" (default) = only once the context reaches `near` percent of the threshold. Unusable settings still show "!" (keep ≥ budget) or "?" (invalid value).
 ---@field near? number Percentage of the auto-compaction threshold at which `countdown = "near"` starts showing the distance (default 80)
 
 ---@class pi.StatusLineCostConfig
@@ -168,7 +168,7 @@
 
 ---@class pi.StatusLineThinkingConfig
 ---@field icon? string|false Default/fallback prefix icon. Use false to disable.
----@field colored? boolean Colorize thinking indicator per level (default true).
+---@field colored? boolean Colorize thinking indicator per level (default false).
 ---@field levels? table<string, pi.StatusLineThinkingLevelConfig> Level-specific icon/text/hl mappings.
 
 ---@class pi.StatusLineComponents
@@ -220,11 +220,12 @@
 ---@field enabled boolean Inject the bundled search-tools extension: search discipline in the system prompt plus a bash description that stops advertising grep/find (default: true)
 
 ---@class pi.TodoPanelConfig
----@field auto_open? boolean Open the todo side panel automatically when a session has unfinished items (default false)
----@field open_with_chat? boolean Open the panel together with the chat, so it is on screen the moment the session opens and survives a layout switch (default false). The panel then behaves like a manual open: it keeps the `no todos` placeholder instead of closing when the list empties
+---@field auto_open? boolean Open the todo side panel automatically when a session has unfinished items (default true)
+---@field open_with_chat? boolean Open the panel together with the chat, so it is on screen the moment the session opens and survives a layout switch (default true). The panel then behaves like a manual open: it keeps the `no todos` placeholder instead of closing when the list empties
 ---@field height? number Stacked panel height: fraction of the shared column when < 1 (default 0.5, an even split), absolute lines when >= 1
 ---@field position? "left"|"right"|"above"|"below" Side column (left/right) the panel lives in (default "right"); the legacy "above"/"below" stack it around the :PiSessions panel instead
----@field width? number Column width when the panel opens a side column on its own: columns (>=1) or a fraction of the editor width (<1, default 40)
+---@field width? number Column width when the panel opens a side column on its own: columns (>=1) or a fraction of the editor width (<1, default 0.2)
+---@field order? number Stacking order inside the shared side column, lower sorts first (default 2, so the plan sits above the tasks panel)
 ---@field hide_when_empty? boolean Hide the panel while the todo list is empty (default true)
 
 ---@class pi.TodoConfig
@@ -240,10 +241,11 @@
 
 ---@class pi.SessionsListConfig
 ---@field mode? "follow"|"side"|"float" How the list window opens: "side" or "float" explicitly, or "follow" the current tab's chat layout (default "follow")
----@field auto_open? boolean Open the list together with the chat (default false)
+---@field auto_open? boolean Open the list together with the chat (default true)
 ---@field collapse_subsessions? boolean Collapse sub-sessions under parent rows by default (default false)
 ---@field position? "left"|"right"|"top"|"bottom" Window placement in the side layout (default "left")
----@field width? integer Window width for left/right placement in the side layout (default 40)
+---@field width? number Window width for left/right placement in the side layout: columns (>= 1) or a fraction of the editor width (< 1, default 0.2)
+---@field order? number Stacking order inside the shared side column, lower sorts first (default 1)
 ---@field height? integer Window height for top/bottom placement in the side layout (default 12)
 ---@field float pi.SessionsListFloatConfig Float window sizing when the current tab uses the float layout
 ---@field confirm_close_child? boolean Ask before `x` on a sub-session row closes that child's RPC process (default true)
@@ -253,10 +255,11 @@
 ---@class pi.TasksPanelConfig
 ---@field mode "follow"|"side"|"float" How the panel opens: "side" or "float" explicitly, or "follow" the current tab's chat layout (default "follow")
 ---@field position "left"|"right"|"top"|"bottom" Side column (left/right) the panel lives in; "top"/"bottom" keep the legacy horizontal row (default "right")
----@field width integer Window width for left/right placement in the side layout (default 40)
+---@field width number Window width for left/right placement in the side layout: columns (>= 1) or a fraction of the editor width (< 1, default 0.2)
 ---@field height integer Window height for top/bottom placement in the side layout (default 12)
----@field auto_open? boolean Open the tasks panel when a background task starts in the current tab (default false)
----@field open_with_chat? boolean Open the panel together with the chat, so it is on screen the moment the session opens and survives a layout switch (default false). The all-tasks-finished auto-close is disabled then: the panel belongs to the chat UI, not to one task
+---@field auto_open? boolean Open the tasks panel when a background task starts in the current tab (default true)
+---@field open_with_chat? boolean Open the panel together with the chat, so it is on screen the moment the session opens and survives a layout switch (default true). The all-tasks-finished auto-close is disabled then: the panel belongs to the chat UI, not to one task
+---@field order? number Stacking order inside the shared side column, lower sorts first (default 3)
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
 ---@field enabled? boolean Bound the file lists before pi summarises (default true)
@@ -297,6 +300,7 @@
 ---@field mode? "float"|"side" Open as a float or in the tab's side column (default "float")
 ---@field width? integer Window width in columns (float) or side width (default 100 / 50)
 ---@field height? integer Window height in rows (default 22)
+---@field order? number Stacking order inside the shared side column, lower sorts first (default 4)
 
 ---@class pi.CompactionConfig Compaction observability and the bundled compaction extensions
 ---@field panel? pi.CompactionPanelConfig :PiCompactions timeline panel
@@ -337,6 +341,18 @@
 ---@field confirm? pi.KeySpecs
 ---@field cancel? pi.KeySpecs
 
+--- Global entry points registered by `setup()`. `false` on an entry disables
+--- that mapping; `global = false` disables the whole block (bind `:Pi*`
+--- commands or `require("pi")` calls yourself instead).
+---@class pi.KeymapsConfig
+---@field global? boolean Register the global entry points at setup() time (default: true)
+---@field toggle? string|false Open the agent in the side layout and focus the prompt; false disables (default: "<leader>ap")
+---@field new_tab? string|false Open a session in a new tab (default: "<leader>aP")
+---@field model? string|false Select a model from the configured/backend list (default: "<leader>am")
+---@field model_all? string|false Select from every available model (default: "<leader>aM")
+---@field sessions? string|false Open the session list (default: "<leader>as")
+---@field tasks? string|false Open the background-task panel (default: "<leader>at")
+
 --- A preferred model entry for cycling/selection.
 --- String: exact model ID, or canonical "provider/modelId" reference.
 --- Table: substring match with optional latest resolution.
@@ -346,6 +362,14 @@
 ---@field match string Substring to match against model IDs (case-insensitive), or exact ID when `exact` is true
 ---@field exact? boolean If true, `match` is treated as an exact model ID or "provider/modelId" (case-sensitive) instead of a substring
 ---@field latest? boolean If true, pick the model whose ID sorts last among matches
+
+--- Model and thinking preferences applied when a session starts. `models` also
+--- accepts the pre-named-domain shorthands `{ "a", "b" }` (array) and `"a"`
+--- (string), both normalised by `setup()` into `{ cycle = <that value> }`.
+---@class pi.ModelsConfig
+---@field cycle? pi.ModelEntry[] Models cycled by :PiCycleModel and listed by the model picker (default: nil = the engine's own list)
+---@field default? string Model applied to new sessions, as "provider/modelId" or a bare model id (default: nil = whatever the engine defaults to)
+---@field thinking? string Thinking level applied to new sessions: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max" (default: nil = engine default)
 
 ---@class pi.DialogConfig
 ---@field border string|string[]
@@ -449,16 +473,17 @@
 ---@field rpc pi.RpcConfig
 ---@field agent_dir? string Override the π agent directory (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
 ---@field debug boolean Enable RPC debug logging to stdpath("log")/pi/<session>/rpc.log
----@field models? pi.ModelEntry[] Preferred models for cycling and :PiSelectModel
+---@field models pi.ModelsConfig|pi.ModelEntry[]|string Preferred models for cycling and :PiSelectModel. The array and bare-string shorthands (`{ "a", "b" }` / `"a"`) are normalised to `{ cycle = <value> }` by `setup()`
+---@field keymaps pi.KeymapsConfig Global entry points registered by setup() (default: registered under `<leader>a`)
 ---@field spinner pi.SpinnerPreset|string[]|{ refresh_rate?: integer, frames: string[] } preset name or custom
 ---@field show_thinking boolean
 ---@field turn_separator? boolean Extra blank line between conversation turns (default: true)
 ---@field turn_stats? boolean Append the run's generation speed (output tokens per second) to the turn's completion marker in the history (default: true)
----@field user_message_align "left"|"right" Horizontal alignment of user message blocks in the history: "left" (default) keeps the label and body flush left, "right" pushes both to the window's right edge (default: "left")
----@field user_message_max_width number Widest a right-aligned user message box may get: a fraction of the history text width (<= 1, so `1` is the whole column) or a column count (> 1); 0 = no cap. A fraction is the useful form: prose reads best at 45-75 characters per line, and 0.75 lands at ~58 columns in the shipped 80-column side layout (default: 0.75). Only read when `user_message_align = "right"`
+---@field user_message_align "left"|"right" Horizontal alignment of user message blocks in the history: "left" keeps the label and body flush left, "right" (default) pushes both to the window's right edge (default: "right")
+---@field user_message_max_width number Widest a right-aligned user message box may get: a fraction of the history text width (<= 1, so `1` is the whole column) or a column count (> 1); 0 = no cap. A fraction is the useful form: prose reads best at 45-75 characters per line, and 0.75 lands at ~58 columns in an 80-column chat column (default: 0.75). Only read when `user_message_align = "right"`
 ---@field user_message_min_width number Narrowest a right-aligned user message box may get, in columns — a very short message still renders as a box of this width, and it lifts a cap that falls below it; 0 = let the content decide (default: 24). Only read when `user_message_align = "right"`
----@field expand_startup_details boolean Default expand/collapse state for the startup block (skills, extensions, startup announcements). Always rendered; Tab on the block or API call toggles.
----@field timestamp_format string Format string passed to os.date for chat message timestamps. Defaults to a non-padded day format using the platform-specific os.date flag.
+---@field expand_startup_details boolean Default expand/collapse state for the startup block (skills, extensions, startup announcements). Always rendered; Tab on the block or API call toggles (default: false — the startup block starts collapsed and one Tab opens it).
+---@field timestamp_format string Format string passed to os.date for chat message timestamps. Shipped default is `"%b %-d, %H:%M"` (`"%b %#d, %H:%M"` on Windows — same non-padded day, platform-specific os.date flag): locale month, day and time, with no year. The year is dropped on purpose: a chat turn is seconds old, so the year is noise, and the session file already carries full timestamps.
 ---@field panels pi.Panels
 ---@field labels pi.Labels
 ---@field layout pi.LayoutConfig
@@ -510,21 +535,40 @@ local defaults = {
     },
     agent_dir = nil,
     debug = false,
-    models = nil,
+    -- Model / thinking preferences. `cycle` may also be written as the
+    -- top-level shorthand `models = { "a", "b" }` or `models = "a"`; setup()
+    -- normalises both to `{ cycle = <value> }`.
+    models = {
+        cycle = nil,
+        default = nil,
+        thinking = nil,
+    },
+    -- Global entry points registered at setup() time (false = disabled).
+    keymaps = {
+        global = true,
+        toggle = "<leader>ap",
+        new_tab = "<leader>aP",
+        model = "<leader>am",
+        model_all = "<leader>aM",
+        sessions = "<leader>as",
+        tasks = "<leader>at",
+    },
     spinner = "robot",
     show_thinking = true,
     turn_separator = true,
     -- Append the generation speed (`58 tok/s`) to the turn's completion marker.
     turn_stats = true,
-    -- "left" (default) or "right" alignment of user message blocks.
-    user_message_align = "left",
+    -- "left" or "right" (default) alignment of user message blocks.
+    user_message_align = "right",
     -- Width bounds of a right-aligned box: `user_message_max_width` is a
     -- fraction of the history width (<= 1) or a column count (> 1), 0 = no cap;
     -- `user_message_min_width` is a column floor, 0 = the content decides.
     user_message_max_width = 0.75,
     user_message_min_width = 24,
-    expand_startup_details = true,
-    timestamp_format = Os.is_windows() and "%b %#d %Y, %H:%M" or "%b %-d %Y, %H:%M",
+    expand_startup_details = false,
+    -- Locale month, non-padded day and time — the year is omitted: the chat
+    -- turn is recent enough that the year is noise (`%#d` on Windows).
+    timestamp_format = Os.is_windows() and "%b %#d, %H:%M" or "%b %-d, %H:%M",
     panels = {
         history = { title = "π" },
         prompt = { title = "prompt", bash_title = "bash" },
@@ -549,9 +593,9 @@ local defaults = {
     layout = {
         default = "side",
         side = {
-            position = "right",
-            width = 80,
-            full_tab = "auto",
+            position = "left",
+            width = 0.55,
+            full_tab = "always",
             panels = {
                 history = { winbar = true },
                 prompt = { winbar = true },
@@ -559,8 +603,8 @@ local defaults = {
             },
         },
         float = {
-            width = 0.6,
-            height = 0.8,
+            width = 120,
+            height = 0.85,
             border = "rounded",
         },
     },
@@ -574,13 +618,13 @@ local defaults = {
             tokens = { icon = "" },
             cache = { icon = "󰆼" },
             cost = { icon = "" },
-            compaction = { icon = false, countdown = false, near = 80 },
+            compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
             attention = { icon = "󰵚", counter = false },
             model = { icon = "󰚩", provider = "ambiguous" },
             thinking = {
                 icon = "󰌵",
-                colored = true,
+                colored = false,
                 levels = {
                     off = { icon = "󰹏", text = "" },
                     minimal = { text = "MIN" },
@@ -700,21 +744,23 @@ local defaults = {
         remind_after_turns = 3,
         max_items = 20,
         panel = {
-            auto_open = false,
-            open_with_chat = false,
+            auto_open = true,
+            open_with_chat = true,
             height = 0.5,
             position = "right",
-            width = 40,
+            width = 0.2,
+            order = 2,
             hide_when_empty = true,
         },
     },
     sessions_list = {
         mode = "follow",
-        auto_open = false,
+        auto_open = true,
         collapse_subsessions = false,
         position = "left",
-        width = 40,
+        width = 0.2,
         height = 12,
+        order = 1,
         float = {
             width = 0.5,
             height = 0.4,
@@ -727,10 +773,11 @@ local defaults = {
     tasks_panel = {
         mode = "follow",
         position = "right",
-        width = 40,
+        width = 0.2,
         height = 12,
-        auto_open = false,
-        open_with_chat = false,
+        order = 3,
+        auto_open = true,
+        open_with_chat = true,
     },
     background_tasks = {
         wake_on_completion = "never",
@@ -742,6 +789,7 @@ local defaults = {
             mode = "float",
             width = 100,
             height = 22,
+            order = 4,
         },
         extension = {
             enabled = true,
@@ -855,14 +903,12 @@ local defaults = {
             { "Racking up debt", "Racked up debt" },
             { "Mining bitcoins", "Mined ₿" },
             { "Stacking overflow", "Stacked overflow" },
-            { "Opening kournikova.jpg", "Opened kournikova.jpg" },
             { "Deploying on Friday", "Deployed on Friday" },
             { "Jiggling wiggling", "Jiggled wiggled" },
             { "Rewriting in Rust", "Rewrote in Rust" },
             { "Git blaming", "Git blamed" },
             { "Tail-recursing", "Stack overflowed" },
             { "Making no mistakes", "Made no mistakes" },
-            { "Making your codebase great again", "Made your codebase great again" },
             { "Dangerously skipping permissions", "Dangerously skipped permissions" },
             { "Agently replacing you", "Agently replaced you" },
         },
@@ -873,6 +919,31 @@ local defaults = {
 
 ---@type pi.Options
 M.options = vim.deepcopy(defaults)
+
+--- Normalise the accepted `models` shorthands into the named-domain shape.
+--- Older configs wrote the cycle list as `models = { "a", "b" }` (array) or
+--- plain `models = "a"`; both mean `models = { cycle = <that value> }`. The
+--- conversion lives here, once, so every reader only ever sees
+--- `pi.ModelsConfig` and no call site has to know two shapes.
+---@param models pi.ModelsConfig|pi.ModelEntry[]|string|nil
+---@return pi.ModelsConfig|nil
+local function normalize_models(models)
+    if type(models) == "string" then
+        return { cycle = { models } }
+    end
+    if type(models) ~= "table" then
+        return models
+    end
+    if vim.islist(models) then
+        return { cycle = models }
+    end
+    -- `models = { cycle = "a" }` (a single entry written without the array)
+    -- is lifted to a one-element list so `#cycle` and the resolvers agree.
+    if type(models.cycle) == "string" or type(models.cycle) == "table" and not vim.islist(models.cycle) then
+        models.cycle = { models.cycle }
+    end
+    return models
+end
 
 ---@param opts? pi.Options
 function M.setup(opts)
@@ -886,6 +957,7 @@ function M.setup(opts)
     if opts then
         opts = vim.deepcopy(opts)
         opts.verbs = nil
+        opts.models = normalize_models(opts.models)
     end
 
     -- Deepcopy `defaults` into the merge: tbl_deep_extend keeps a *reference*

@@ -153,8 +153,9 @@ describe("pi.ui.workspace", function()
 
         it("stacks a panel at its ORDER position whatever the open order", function()
             local tab = current_tab()
-            -- Todo (order 3) opens the column first, tasks (order 2) joins it:
-            -- the new window must land above the todo panel, not below it.
+            -- Todo (order 2) opens the column first, tasks (order 3) joins it:
+            -- the new window must land below the todo panel, not above it —
+            -- the plan sits on top by default.
             local todo = assert(Workspace.claim_panel(tab, "todo", scratch_buf(), {
                 edge = "right",
                 width = 40,
@@ -166,9 +167,9 @@ describe("pi.ui.workspace", function()
             }))
             local panels = Sidebar.panels(tab, "right")
             assert.are.equal(2, #panels)
-            assert.are.equal("tasks", panels[1].key)
-            assert.are.equal("todo", panels[2].key)
-            assert.is_true(row(tasks) < row(todo), "tasks stacked above todo")
+            assert.are.equal("todo", panels[1].key)
+            assert.are.equal("tasks", panels[2].key)
+            assert.is_true(row(todo) < row(tasks), "todo stacked above tasks")
             assert.are.equal(
                 vim.api.nvim_win_get_width(todo),
                 vim.api.nvim_win_get_width(tasks),

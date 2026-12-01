@@ -303,6 +303,20 @@ describe("tasks panel UI", function()
     end)
 
     describe("render and lookup", function()
+        local saved_width
+
+        before_each(function()
+            -- The empty state is painted against the panel width and the line
+            -- indices below depend on where it wraps; the shipped
+            -- `tasks_panel.width` is a fraction (0.2), so pin a 40-column panel.
+            saved_width = Config.options.tasks_panel.width
+            Config.options.tasks_panel.width = 40
+        end)
+
+        after_each(function()
+            Config.options.tasks_panel.width = saved_width
+        end)
+
         it("renders running tasks first, then newest terminal tasks", function()
             local base = now_ms()
             seed({ id = "old_done", status = "completed", start_time = base - 500000, end_time = base - 400000 })
@@ -631,6 +645,21 @@ describe("tasks panel UI", function()
     end)
 
     describe("auto_close", function()
+        local saved_open_with_chat
+
+        before_each(function()
+            -- The shipped default is `open_with_chat = true`, which disables the
+            -- all-tasks-finished auto-close (the panel then belongs to the chat
+            -- UI, not to one task). These cases pin it off so the auto-close
+            -- policy itself is exercised.
+            saved_open_with_chat = Config.options.tasks_panel.open_with_chat
+            Config.options.tasks_panel.open_with_chat = false
+        end)
+
+        after_each(function()
+            Config.options.tasks_panel.open_with_chat = saved_open_with_chat
+        end)
+
         --- Feed a bg-task lifecycle event through the session manager's real
         --- event path for a fake session attached to `tab`.
         ---@param tab pi.TabId
@@ -863,8 +892,12 @@ describe("tasks panel UI", function()
             })
         end
 
-        it("defaults to false in the config", function()
-            assert.is_false(Config.options.tasks_panel.auto_open)
+        it("defaults to true in the config", function()
+            -- The panel is part of the default UI: `Config.setup({})` restores
+            -- the shipped defaults, which this spec's after_each has mutated.
+            Config.setup({})
+            assert.is_true(Config.options.tasks_panel.auto_open)
+            Config.options.tasks_panel.auto_open = false
         end)
 
         it("opens the panel when a task starts in the current tab", function()
