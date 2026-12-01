@@ -1,9 +1,9 @@
 /**
- * pi.nvim vision fallback.
+ * pi2.nvim vision fallback.
  *
  * When the main model cannot see images, attached images are described by a
  * configured vision-capable model and the description replaces the images in
- * the user message. Loaded unconditionally by pi.nvim via
+ * the user message. Loaded unconditionally by pi2.nvim via
  * `--extension <plugin>/extensions/vision.ts`; it stays a no-op unless a
  * vision model is published. The model reference arrives via the
  * PI_NVIM_VISION_FILE runtime file, re-read on every input event so live
@@ -29,7 +29,7 @@
  * Usage accounting: both LLM calls bypass the agent loop, so on their own
  * they leave no usage in the session. After a successful describe, the input
  * hook persists a custom entry (`pi.appendEntry("pi-vision-usage", …)`) that
- * pi.nvim's :PiSessionStats aggregates into an "Extensions" section; the
+ * pi2.nvim's :PiSessionStats aggregates into an "Extensions" section; the
  * tool_result hook instead returns the combined usage on the tool result,
  * which pi itself persists and counts in footer, /session and session totals
  * (0.81.0+).
@@ -37,7 +37,7 @@
  * Any failure fast-fails: the extension notifies `[pi-vision] <reason>` and
  * returns `{ action: "handled" }`, aborting the submission entirely (throwing
  * would not abort — pi's runner catches handler errors and continues with the
- * original input). pi.nvim restores the prompt on the prefixed notification.
+ * original input). pi2.nvim restores the prompt on the prefixed notification.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -52,7 +52,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { readFileSync } from "node:fs";
 /**
- * Runtime file published by pi.nvim's config.setup(): the process env is
+ * Runtime file published by pi2.nvim's config.setup(): the process env is
  * frozen at spawn, but this file is re-read on every input event so live
  * setup() calls apply to already-running RPC processes.
  */
@@ -357,7 +357,7 @@ export default function visionFallback(pi: ExtensionAPI): void {
 		}
 
 		// 3) Record the usage: input-hook LLM calls bypass the agent loop, so
-		// persist a custom entry for pi.nvim's :PiSessionStats ("Extensions"
+		// persist a custom entry for pi2.nvim's :PiSessionStats ("Extensions"
 		// section; never sent to the LLM, not part of pi's own totals).
 		if (usage) {
 			pi.appendEntry(USAGE_CUSTOM_TYPE, { model: modelRef, usage, images: event.images.length });
@@ -426,7 +426,7 @@ export default function visionFallback(pi: ExtensionAPI): void {
 				// with any usage an earlier handler recorded — handlers chain,
 				// and returning `usage` replaces rather than merges.
 				usage: mergeUsage(event.usage, result.usage),
-				// Marks the usage as the vision model's so pi.nvim can
+				// Marks the usage as the vision model's so pi2.nvim can
 				// attribute it to vision/<model> instead of Tools/summaries.
 				details: { ...event.details, piVision: { model: modelRef, images: images.length } },
 			};

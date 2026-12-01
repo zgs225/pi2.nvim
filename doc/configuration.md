@@ -1,35 +1,18 @@
 # Configuration
 
-All options are optional — `require("pi").setup()` with no arguments gives you the defaults below. This page is the full reference; the [README](../README.md) has a shorter overview of the most common knobs.
+Every option is optional: `require("pi").setup()` with no arguments gives the defaults below, and `require("pi").setup({})` is a complete, working setup. This page is the option index — the canonical `setup()` example first, then one section per block of it.
+
+Options split by how often you have to touch them. **Stable options** — interface, keymaps, behaviour — describe π² itself and rarely change between releases. **Volatile options** follow your pi engine version and provider setup, so expect to edit them when you upgrade pi or add a provider (see [Volatile options](#volatile-options)).
+
+Interface pieces have their own page: [Interface](ui.md). Every key and how to bind your own: [Keymaps](keymaps.md). The volatile side: [Models & providers](models.md).
+
+## The full setup() example
 
 ```lua
 ---@type pi.Options
 require("pi").setup({
-    -- pi CLI invocation. Extra args are inserted before `--mode rpc`.
-    -- Args that conflict with RPC mode (`--mode`, `--print`, `--help`, etc.)
-    -- are dropped with a one-time warning.
-    cli = {
-        bin = "pi",
-        args = {},
-    },
-    -- Optional protocol adapter hooks for non-upstream-compatible RPC backends.
-    -- See doc/extensions.md, "Adapting non-upstream RPC backends".
-    rpc = {
-        map_command = nil, -- fun(cmd, ctx): cmd|nil
-        map_event = nil, -- fun(msg, ctx): msg|nil
-    },
-    -- Enable RPC debug logging to `stdpath("log")/pi/<session>/rpc.log`.
-    debug = false,
-    -- Override the π agent directory used for session lookup.
-    -- Defaults to $PI_CODING_AGENT_DIR or ~/.pi/agent.
-    agent_dir = nil,
-    -- Preferred models for cycling and the :PiSelectModel picker.
-    -- Each entry is either a string (exact ID or "provider/modelId") or a table:
-    --   { match = "opus", latest = true }
-    --   { match = "gpt-5.3-codex", exact = true } or just "gpt-5.3-codex"
-    -- When unset, :PiSelectModel mirrors pi's own model scope
-    -- (--models / enabledModels) before falling back to all models.
-    models = nil,
+    -- Interface (rarely changes)
+
     -- Spinner shown while the agent is working.
     -- Preset name ("classic"|"robot"), array of frames (strings), or
     -- { refresh_rate = ms, frames = { ... } }.
@@ -42,8 +25,8 @@ require("pi").setup({
     -- marker in the history; false keeps the duration only.
     turn_stats = true,
     -- Horizontal alignment of user message blocks in the history:
-    -- "left" (default) or "right" (see doc/usage.md#user-message-alignment).
-    user_message_align = "left",
+    -- "right" (default) or "left". See doc/usage.md#user-message-alignment.
+    user_message_align = "right",
     -- Width bounds of a right-aligned user message box:
     -- `user_message_max_width` is a fraction of the history width (<= 1) or a
     -- column count (> 1), 0 = no cap; `user_message_min_width` is a column
@@ -52,9 +35,10 @@ require("pi").setup({
     user_message_min_width = 24,
     -- Default expand/collapse state for the startup block
     -- (skills, extensions, startup announcements).
-    expand_startup_details = true,
+    expand_startup_details = false,
     -- Format string passed to os.date for chat message timestamps.
-    timestamp_format = Os.is_windows() and "%b %#d %Y, %H:%M" or "%b %-d %Y, %H:%M",
+    -- Locale month, non-padded day and time; the year is omitted.
+    timestamp_format = Os.is_windows() and "%b %#d, %H:%M" or "%b %-d, %H:%M",
 
     -- Chat panels
     panels = {
@@ -88,14 +72,18 @@ require("pi").setup({
         -- Default layout when opening the chat: "side" or "float".
         default = "side",
         side = {
-            -- Split mode only: the edge the chat column is carved out of.
-            position = "right",
-            -- Split mode only: the chat column width in columns.
-            width = 80,
-            -- Tab takeover: "auto" (a tab whose single window shows an unnamed,
-            -- unmodified buffer: a :tabnew window or a start screen such as
-            -- NvChad's nvdash), "always", "never".
-            full_tab = "auto",
+            -- The edge the chat column is carved out of (ignored in full-tab
+            -- mode, where the chat column is the middle of the tab).
+            position = "left",
+            -- Chat column width: share of the editor width (< 1) or columns (>= 1).
+            width = 0.55,
+            -- Tab takeover: "always" (the default) takes over any single-window
+            -- tab, so the agent owns the tab and your buffer comes back when it
+            -- hides; "auto" only takes over a tab whose single window shows an
+            -- unnamed, unmodified buffer (a :tabnew window or a start screen
+            -- such as NvChad's nvdash); "never" always opens beside your code
+            -- (split layout). A tab with several windows is never taken over.
+            full_tab = "always",
             panels = {
                 -- Show winbars on each panel in side layout.
                 history = { winbar = true },
@@ -105,8 +93,8 @@ require("pi").setup({
         },
         float = {
             -- Width/height: fraction (<1) or columns/lines (>=1).
-            width = 0.6,
-            height = 0.8,
+            width = 120,
+            height = 0.85,
             border = "rounded",
         },
     },
@@ -126,7 +114,7 @@ require("pi").setup({
             tokens = { icon = "" },
             cache = { icon = "󰆼" },
             cost = { icon = "" },
-            compaction = { icon = false, countdown = false, near = 80 },
+            compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
             attention = { icon = "󰵚", counter = false },
             -- provider: "ambiguous" (default) appends a [provider] suffix
@@ -135,7 +123,7 @@ require("pi").setup({
             model = { icon = "󰚩", provider = "ambiguous" },
             thinking = {
                 icon = "󰌵",
-                colored = true,
+                colored = false,
                 levels = {
                     off = { icon = "󰹏", text = "" },
                     minimal = { text = "MIN" },
@@ -150,7 +138,72 @@ require("pi").setup({
         },
     },
 
-    -- Diff review
+    -- Sessions overview (:PiSessions): a live list of all active sessions
+    -- (one per tab) — a status dot whose color/animation encodes the state
+    -- (busy/compacting/attention/done/error/idle/exited) plus the session
+    -- name. See doc/sessions.md.
+    sessions_list = {
+        -- How the window opens: "side" | "float" explicitly, or "follow" the
+        -- current tab's chat layout (default).
+        mode = "follow",
+        -- Open the list together with the chat (:Pi etc.).
+        auto_open = true,
+        -- Stacking order inside the side column (lower = higher up).
+        order = 1,
+        -- Collapse sub-sessions under parent rows by default.
+        collapse_subsessions = false,
+        -- Side column: "left" | "right" ("top"/"bottom" keep the legacy horizontal row).
+        position = "left",
+        -- Column width for left/right placement (columns, or a share of the editor width when < 1).
+        width = 0.2,
+        -- Window height for top/bottom placement (legacy rows).
+        height = 12,
+        -- Float sizing when the current tab uses the float layout.
+        float = {
+            width = 0.5, -- fraction (<1) of editor width, or columns (>=1)
+            height = 0.4, -- fraction (<1) of editor height, or lines (>=1)
+            border = "rounded",
+        },
+        -- `x` in the list asks before closing, per scope: a sub-session's RPC
+        -- process (child row), a session's π tab — process stopped and tabpage
+        -- closed (session row), every π tab of a checkout (worktree group
+        -- header). All default to true; false closes without the prompt.
+        confirm_close_child = true,
+        confirm_close_session = true,
+        confirm_close_group = true,
+    },
+
+    -- Background tasks panel (:PiTasks): a live list of the background bash
+    -- tasks reported by the bg-tasks extension (running first, then newest
+    -- terminal), with status dots, spinners, and durations. See
+    -- doc/usage.md#background-tasks.
+    tasks_panel = {
+        -- How the window opens: "side" | "float" explicitly, or "follow" the
+        -- current tab's chat layout (default).
+        mode = "follow",
+        -- Open the panel automatically when a background task starts in the
+        -- current tab.
+        auto_open = true,
+        -- Open the panel together with the chat — on screen the moment the
+        -- session opens, and again after a layout switch — instead of waiting
+        -- for a task. While it is on, the all-tasks-finished auto-close is
+        -- disabled: the panel belongs to the chat UI.
+        open_with_chat = true,
+        -- Stacking order inside the side column (lower = higher up).
+        order = 3,
+        -- Side column: "left" | "right" ("top"/"bottom" keep the legacy horizontal row).
+        position = "right",
+        -- Column width for left/right placement (columns, or a share of the editor width when < 1).
+        width = 0.2,
+        -- Window height for top/bottom placement (legacy rows).
+        height = 12,
+        -- Note: the float layout is fixed (editor-centered at 0.5 x 0.4 with a
+        -- rounded border); width/height/position apply to the side layout only.
+    },
+
+    -- Diff review (:PiDiff): inline review of what the agent is about to do,
+    -- with notes, context control, and accept/reject keys. See
+    -- doc/diff-review.md.
     diff = {
         icons = {
             -- Icon/sign used for diff review notes. Set to false to omit it.
@@ -180,6 +233,66 @@ require("pi").setup({
             shrink_context = "<Leader>ds",
         },
     },
+
+    -- Session diff review (:PiDiff): one floating panel — an outer border
+    -- framing the file list and the diff of the selected file — showing
+    -- the `git diff` of every file the current session changed. See
+    -- doc/diff-review.md.
+    diff_review = {
+        width = 0.8, -- panel width: fraction (<1) of editor width, or columns (>=1)
+        height = 0.8, -- panel height: fraction (<1) of editor height, or lines (>=1)
+        border = "rounded",
+        list = {
+            position = "left", -- file list inside the panel: "left" | "right"
+            width = 30, -- file list width in columns
+        },
+    },
+
+    -- Select/confirm pickers render through vim.ui.select; this styles the
+    -- input/info dialog floats.
+    dialog = {
+        border = "rounded",
+        -- Max size: fraction (<1) or columns/lines (>=1).
+        max_width = 0.8,
+        max_height = 0.8,
+        keys = {
+            -- Optional dialog keymaps; nil leaves built-in defaults in place.
+            confirm = nil,
+            cancel = nil,
+        },
+    },
+
+    -- Markdown rendering of the chat history.
+    render = {
+        -- "render-markdown" (default, delegates to render-markdown.nvim)
+        -- or "builtin" (treesitter + custom drawing).
+        engine = "render-markdown",
+    },
+
+    -- Keymaps (rarely changes)
+
+    -- Global entry points, registered when setup() runs. `false` on one entry
+    -- disables that mapping; `global = false` disables all of them. Each one
+    -- wraps the command named in its comment.
+    keymaps = {
+        global = true,
+        toggle = "<leader>ap", -- open in the side layout and focus the prompt
+        new_tab = "<leader>aP", -- :PiNewTab
+        model = "<leader>am", -- :PiSelectModel
+        model_all = "<leader>aM", -- :PiSelectModelAll
+        sessions = "<leader>as", -- :PiSessions
+        tasks = "<leader>at", -- :PiTasks
+    },
+
+    -- Copy the message or block under the cursor as source text in the
+    -- history buffer. `yy` is deliberately NOT remapped — it stays vim's
+    -- yank — so this is a key of its own. `false` binds nothing; a key spec
+    -- (`{ "gy", modes = "n" }`) or a list of them is accepted.
+    copy = {
+        key = "gy",
+    },
+
+    -- Behaviour (rarely changes)
 
     -- Attention queue for user-input requests (confirms, selects, etc.)
     attention = {
@@ -227,6 +340,19 @@ require("pi").setup({
         enabled = true,
     },
 
+    -- Search-tool steering: the bundled search-tools extension rewrites the
+    -- bash tool snippet/description so it stops advertising grep/find, and adds
+    -- grep/find/ls guidelines that point the model at the dedicated tools
+    -- (whose output is capped and says how to widen a search).
+    search_tools = {
+        -- Inject the extension into every RPC process (default true). Read at
+        -- spawn time, so a change applies to the next session. The extension
+        -- also adds the grep output/exclude/max_per_file/word and find
+        -- sort/rooted parameters; it only reaches pi2.nvim's own RPC sessions,
+        -- never a CLI `pi` run.
+        enabled = true,
+    },
+
     -- Git worktree isolation (`pi.worktree_*`; no :Pi command). A worktree
     -- session runs its pi process with a linked checkout
     -- under <repo>/.worktrees/<name> (detached HEAD) as cwd. See
@@ -266,9 +392,9 @@ require("pi").setup({
         -- `git worktree add` checkout is never touched. See
         -- doc/worktrees.md#locking-and-retention.
         retention = {
-            enabled = true,     -- run the sweep after a create
-            max_count = 25,     -- keep the newest N π-managed checkouts per repository
-            max_age_days = 14,  -- … prune ones whose checkout directory (top-level mtime, so a deep edit may not count) has not changed for this many days
+            enabled = true, -- run the sweep after a create
+            max_count = 25, -- keep the newest N π-managed checkouts per repository
+            max_age_days = 14, -- … prune ones whose checkout directory has not changed for this many days
             snapshot_days = 30, -- keep the snapshots of a removed checkout this many days
             sweep_locks = true, -- release stale π locks before pruning
         },
@@ -280,9 +406,16 @@ require("pi").setup({
     -- Children run as detached background processes with their own session files.
     subagent = {
         enabled = true,
-        max_children = 5,           -- max live child processes per parent lineage (auto-closes oldest settled child to make room; dead don't count)
+        max_children = 5, -- max live child processes per parent lineage (auto-closes oldest settled child to make room; dead don't count)
         report_mode = "last_message", -- completion report uses child's last assistant output
-        default_config = "inherit",   -- "inherit" parent model/thinking, or "default"
+        default_config = "inherit", -- "inherit" parent model/thinking, or "default"
+        -- tools = { "read", "grep", "find", "ls" }, -- child tool allowlist: replaces the whole selection (nil = inherit every tool)
+        max_batch_size = 5, -- max items per dispatch_subagents batch
+        batch_timeout_ms = 300000, -- default wait_subagents timeout (5 min)
+        batch_ttl_hours = 24, -- retain completed batch records (hours)
+        reap_after_minutes = 30, -- minutes a settled child process idles before it is auto-closed (0 disables event-driven reaping)
+        reap_sweep_minutes = 10, -- minutes between periodic idle sweeps of settled children (0 disables the sweep)
+        show_full_ids = false, -- show full UUIDs in sub-agent tool rows (default: truncated …suffix)
         -- Child checkouts created by a dispatch item's `worktree.create`.
         worktree = {
             -- Run worktree.setup_cmd in a freshly created child checkout
@@ -291,78 +424,35 @@ require("pi").setup({
             -- dispatch item's `create.setup` overrides it.
             setup = false,
         },
-        -- tools = { "read", "grep", "find", "ls" }, -- child tool allowlist: replaces the whole selection (nil = inherit every tool)
-        max_batch_size = 5,           -- max items per dispatch_subagents batch
-        batch_timeout_ms = 300000,    -- default wait_subagents timeout (5 min)
-        batch_ttl_hours = 24,         -- retain completed batch records (hours)
-        reap_after_minutes = 30,     -- minutes a settled child process idles before it is auto-closed (0 disables event-driven reaping)
-        reap_sweep_minutes = 10,      -- minutes between periodic idle sweeps of settled children (0 disables the sweep)
-        show_full_ids = false,        -- show full UUIDs in sub-agent tool rows (default: truncated …suffix)
         sessions_list = {
-            collapse_children = false, -- collapse sub-sessions by default (alias: collapsed, sessions_list.collapse_subsessions)
-            show_dormant = false,     -- show closed children in :PiSessions (default: use :PiSubSwitch)
+            collapse_children = false, -- collapse sub-sessions by default (alias: collapsed)
+            show_dormant = false, -- show closed children in :PiSessions (default: use :PiSubSwitch)
             show_completed = "unread", -- "all" | "unread" | "none" — unread hides agent workers + acknowledged user completions
-            show_failed = "unread",   -- "all" | "unread" | "none"
+            show_failed = "unread", -- "all" | "unread" | "none"
         },
         viewer = {
-            width = 0.7,              -- columns (>=1) or fraction of editor width (<1, default 0.7)
-            height = 0.75,            -- lines (>=1) or fraction of editor height (<1, default 0.75)
-            border = "rounded",       -- float border style (default "rounded")
-            statusline = true,        -- show statusline in float footer (context, model, thinking level)
-            worktree = true,          -- show which checkout the viewed session ran in as a `󰙅 <name>` footer badge (linked worktrees only; `statusline = false` hides it too)
+            width = 0.7, -- columns (>=1) or fraction of editor width (<1, default 0.7)
+            height = 0.75, -- lines (>=1) or fraction of editor height (<1, default 0.75)
+            border = "rounded", -- float border style (default "rounded")
+            statusline = true, -- show statusline in float footer (context, model, thinking level)
+            worktree = true, -- show which checkout the viewed session ran in as a `󰙅 <name>` footer badge (linked worktrees only; `statusline = false` hides it too)
             -- The title always badges the checkout's git branch (`󰘬 <branch>`, or a
             -- short sha for a detached HEAD, read from the session cwd; nothing
             -- outside a repository). Not configurable.
             todo = {
-                enabled = true,       -- show the todo footer chunk and the `T` panel
-                auto_open = false,    -- auto-open the panel when todos first appear (empty → non-empty)
-                position = "below",   -- panel position inside the viewer: "below" | "above"
-                height = 0.35,        -- panel height as a fraction of the viewer height
-                max_items = 20,       -- max todo items shown in the panel
+                enabled = true, -- show the todo footer chunk and the `T` panel
+                auto_open = false, -- auto-open the panel when todos first appear (empty → non-empty)
+                position = "below", -- panel position inside the viewer: "below" | "above"
+                height = 0.35, -- panel height as a fraction of the viewer height
+                max_items = 20, -- max todo items shown in the panel
             },
         },
     },
 
-    -- Vision fallback for non-vision main models. When `model` is set
-    -- ("provider/modelId") and the current main model cannot see images,
-    -- attached images are described by this vision-capable model first and
-    -- the description replaces the images in the user message (rendered as a
-    -- dedicated block in the history). While active, the main model is also
-    -- told via a byte-constant system-prompt note that attached images
-    -- arrive as descriptions and that reading image files returns a
-    -- description, so it answers pasted images and proactively reads
-    -- screenshots. Any failure fast-fails the submission
-    -- and restores the prompt text and attachments. Disabled when unset.
-    -- Requires pi 0.81.0+ (see doc/usage.md#vision-fallback).
-    vision = {
-        -- model = "google/gemini-2.5-pro",
-        -- Statusline text while the description is being generated; %s
-        -- expands to the vision model id (default: "Describing images…").
-        -- status_message = "Vision: %s…",
-    },
-
-    -- Auto session titles. When enabled (default), the bundled pi extension
-    -- (extensions/title.ts) gives an unnamed session a display name: right
-    -- after its first turn it asks the session's own model for a short title
-    -- and persists it via pi.setSessionName(). The name then appears in
-    -- :PiSessions / :PiResume — while it is being generated, the session's
-    -- row in :PiSessions animates a spinner. Generation is fire-and-forget
-    -- (never blocks the agent loop) and runs at most once per session;
-    -- user-set names (:PiSessionName / `r`) are never overwritten. Failures
-    -- stay silent and the session keeps the first-message fallback.
-    -- Requires pi 0.44.0+ (see doc/sessions.md#auto-title); the config is
-    -- re-read live, so setup() changes apply without restarting a session.
-    title = {
-        enabled = true,
-        max_chars = 40, -- hard cap on generated titles (truncated with …)
-        lang = nil, -- nil (default) = title language follows the conversation, e.g. "zh-CN"
-        model = nil, -- pinned generation model ("provider/modelId"); nil = the session's own model
-    },
-
-    -- Session todo list. When enabled (default), pi2.nvim injects the bundled
-    -- pi extension (extensions/todo.ts) into every RPC process — both parent
-    -- and sub-session children — so the Agent can maintain a session todo
-    -- list with a single `todo_write` tool (full-replacement semantics:
+    -- Session todo list and its panel. When enabled (default), pi2.nvim injects
+    -- the bundled pi extension (extensions/todo.ts) into every RPC process —
+    -- both parent and sub-session children — so the Agent can maintain a session
+    -- todo list with a single `todo_write` tool (full-replacement semantics:
     -- every call submits the complete list, an empty array clears it, items
     -- are identified by their content). The extension keeps an unfinished
     -- list in the model's context across turns and compaction (a byte-constant
@@ -376,108 +466,17 @@ require("pi").setup({
         remind_after_turns = 3, -- turns without a todo_write call before the stale-list reminder fires; 0 disables it
         max_items = 20, -- maximum items per todo list; exceeding it rejects the call so the model keeps the list focused
         panel = {
-            auto_open = false, -- open the :PiTodo panel automatically when the session's todo list becomes non-empty
+            auto_open = true, -- open the :PiTodo panel automatically when the session's todo list becomes non-empty
             -- open the panel together with the chat; it then behaves like a manual open (keeps its empty state)
-            open_with_chat = false,
+            open_with_chat = true,
+            -- Stacking order inside the side column (lower = higher up): the
+            -- plan sits above the background tasks.
+            order = 2,
             height = 0.5, -- share of the panel's column: fraction (<1), or absolute lines (>=1)
             position = "right", -- side column: "left" | "right"; "above"/"below" keep stacking around the :PiSessions panel
-            width = 40, -- column width when the todo panel opens the column on its own (fraction <1 = share of the editor width)
+            width = 0.2, -- column width: share of the editor width (<1) or columns (>=1)
             hide_when_empty = true, -- hide the panel while the todo list is empty
         },
-    },
-
-    -- Sessions overview (:PiSessions): a live list of all active sessions
-    -- (one per tab) — a status dot whose color/animation encodes the state
-    -- (busy/compacting/attention/done/error/idle/exited) plus the session
-    -- name. See doc/sessions.md for details.
-    sessions_list = {
-        -- How the window opens: "side" | "float" explicitly, or "follow" the
-        -- current tab's chat layout (default).
-        mode = "follow",
-        -- Open the list together with the chat (:Pi etc.).
-        auto_open = false,
-        -- Collapse sub-sessions under parent rows by default (default: false).
-        collapse_subsessions = false,
-        -- Side column: "left" | "right" ("top"/"bottom" keep the legacy horizontal row).
-        position = "left",
-        -- Column width for left/right placement (columns, or a fraction of the editor width when < 1).
-        width = 40,
-        -- Window height for top/bottom placement (legacy rows).
-        height = 12,
-        -- Float sizing when the current tab uses the float layout.
-        float = {
-            width = 0.5, -- fraction (<1) of editor width, or columns (>=1)
-            height = 0.4, -- fraction (<1) of editor height, or lines (>=1)
-            border = "rounded",
-        },
-        -- `x` in the list asks before closing, per scope: a sub-session's RPC
-        -- process (child row), a session's π tab — process stopped and tabpage
-        -- closed (session row), every π tab of a checkout (worktree group
-        -- header). All default to true; false closes without the prompt.
-        confirm_close_child = true,
-        confirm_close_session = true,
-        confirm_close_group = true,
-    },
-
-    -- Background tasks panel (:PiTasks): a live list of the background bash
-    -- tasks reported by the bg-tasks extension (running first, then newest
-    -- terminal), with status dots, spinners, and durations. See
-    -- doc/usage.md#background-tasks.
-    tasks_panel = {
-        -- How the window opens: "side" | "float" explicitly, or "follow" the
-        -- current tab's chat layout (default).
-        mode = "follow",
-        -- Side column: "left" | "right" ("top"/"bottom" keep the legacy horizontal row).
-        position = "right",
-        -- Column width for left/right placement (columns, or a fraction of the editor width when < 1).
-        width = 40,
-        -- Window height for top/bottom placement (legacy rows).
-        height = 12,
-        -- Open the panel automatically when a background task starts in the
-        -- current tab (default false).
-        auto_open = false,
-        -- Open the panel together with the chat — on screen the moment the
-        -- session opens, and again after a layout switch — instead of waiting
-        -- for a task. While it is on, the all-tasks-finished auto-close is
-        -- disabled: the panel belongs to the chat UI (default false).
-        open_with_chat = false,
-        -- Note: the float layout is fixed (editor-centered at 0.5 x 0.4 with a
-        -- rounded border); width/height/position apply to the side layout only.
-    },
-
-    -- Completion-wake policy for the background-bash extension. A completion
-    -- that would buy a provider request (while the agent is idle, or after its
-    -- final answer) is spent under a policy rather than per event; a report
-    -- that rides a turn already making a request is always free. See
-    -- doc/extensions.md#the-completion-wake-gate.
-    background_tasks = {
-        -- May a completion buy a turn? "never" (default) delivers it on a later
-        -- turn without starting one; "budgeted" allows `wake_budget` paid turns
-        -- per prompt; "failure" only when the burst contains a failure;
-        -- "always" buys one on every completion. The old `wake_on_idle` key is
-        -- still read as a fallback.
-        wake_on_completion = "never",
-        -- Paid turns allowed per user prompt under "budgeted" and "failure"
-        -- (0…10). Replenished by the next user input, not by a clock.
-        wake_budget = 2,
-        -- Hold a paid turn when the last request is older than this, because it
-        -- would re-read the conversation uncached. Default 300000 = the
-        -- 5-minute prompt-cache lifetime; 0 disables the window.
-        wake_cache_window_ms = 300000,
-    },
-
-    -- Search-tool steering: the bundled search-tools extension rewrites the
-    -- bash tool snippet/description so it stops advertising grep/find, and adds
-    -- grep/find/ls guidelines that point the model at the dedicated tools
-    -- (whose output is capped and says how to widen a search).
-    -- See doc/extensions.md#bundled-search-tools-extension-extensionssearch-toolsts.
-    search_tools = {
-        -- Inject the extension into every RPC process (default true). Read at
-        -- spawn time, so a change applies to the next session. The extension
-        -- also adds the grep output/exclude/max_per_file/word and find
-        -- sort/rooted parameters; it only reaches pi2.nvim's own RPC sessions,
-        -- never a CLI `pi` run.
-        enabled = true,
     },
 
     -- Compaction observability and the bundled pi2-compaction extension.
@@ -491,6 +490,8 @@ require("pi").setup({
             width = 100,
             -- Float height in rows.
             height = 22,
+            -- Stacking order inside the side column (no visual effect in float mode).
+            order = 4,
         },
         -- The bundled extensions/compaction.ts. Every option is re-read from a
         -- runtime file on each compaction event, so setup() changes apply live.
@@ -546,70 +547,22 @@ require("pi").setup({
         },
     },
 
-    -- Session diff review (:PiDiff): one floating panel — an outer border
-    -- framing the file list and the diff of the selected file — showing
-    -- the `git diff` of every file the current session changed. See
-    -- doc/diff-review.md.
-    diff_review = {
-        width = 0.8, -- panel width: fraction (<1) of editor width, or columns (>=1)
-        height = 0.8, -- panel height: fraction (<1) of editor height, or lines (>=1)
-        border = "rounded",
-        list = {
-            position = "left", -- file list inside the panel: "left" | "right"
-            width = 30, -- file list width in columns
-        },
-    },
-
-    -- Select/confirm pickers render through vim.ui.select; this styles the
-    -- input/info dialog floats.
-    dialog = {
-        border = "rounded",
-        -- Max size: fraction (<1) or columns/lines (>=1).
-        max_width = 0.8,
-        max_height = 0.8,
-        keys = {
-            -- Optional dialog keymaps; nil leaves built-in defaults in place.
-            confirm = nil,
-            cancel = nil,
-        },
-    },
-
-    -- The bundled ask tool: the model blocks on a bounded set of
-    -- multiple-choice questions answered in a float (see doc/ask.md).
-    ask = {
-        enabled = true,          -- default on; false hides the tool from the model entirely (live, next turn)
-        max_questions = 4,
-        max_options = 4,
-        allow_free_text = true,
-        timeout_ms = nil,        -- nil = wait forever; a number cancels the ask on timeout
-        ui = "float",            -- currently only "float"
-        keys = {
-            down = "j", up = "k",
-            next_question = "l", prev_question = "h",
-            first = "gg", last = "G",
-            select = "<CR>", toggle = "<Space>", clear = "x",
-            free_text = "i", submit = "ZZ", cancel = { "<Esc>", "q", "ZQ" },
-        },
-    },
-
-    -- Zen mode for composing larger prompts
-    zen = {
-        -- Prompt width in columns. nil = textwidth if set, otherwise 80.
-        width = nil,
-        keys = {
-            -- Key to enter/exit zen mode.
-            toggle = nil,
-            -- Additional keys that only exit zen mode.
-            exit = nil,
-        },
-    },
-
-    -- Copy the message or block under the cursor as source text in the
-    -- history buffer. `yy` is deliberately NOT remapped — it stays vim's
-    -- yank — so this is a key of its own. `false` binds nothing; a key spec
-    -- (`{ "gy", modes = "n" }`) or a list of them is accepted.
-    copy = {
-        key = "gy",
+    -- Auto session titles. When enabled (default), the bundled pi extension
+    -- (extensions/title.ts) gives an unnamed session a display name: right
+    -- after its first turn it asks the session's own model for a short title
+    -- and persists it via pi.setSessionName(). The name then appears in
+    -- :PiSessions / :PiResume — while it is being generated, the session's
+    -- row in :PiSessions animates a spinner. Generation is fire-and-forget
+    -- (never blocks the agent loop) and runs at most once per session;
+    -- user-set names (:PiSessionName / `r`) are never overwritten. Failures
+    -- stay silent and the session keeps the first-message fallback.
+    -- See doc/sessions.md#auto-title; the config is re-read live, so setup()
+    -- changes apply without restarting a session.
+    title = {
+        enabled = true,
+        max_chars = 40, -- hard cap on generated titles (truncated with …)
+        lang = nil, -- nil (default) = title language follows the conversation, e.g. "zh-CN"
+        model = nil, -- pinned generation model ("provider/modelId"); nil = the session's own model
     },
 
     -- Prompt buffer behavior.
@@ -653,11 +606,41 @@ require("pi").setup({
         },
     },
 
-    -- Markdown rendering of the chat history.
-    render = {
-        -- "render-markdown" (default, delegates to render-markdown.nvim)
-        -- or "builtin" (treesitter + custom drawing).
-        engine = "render-markdown",
+    -- Zen mode for composing larger prompts
+    zen = {
+        -- Prompt width in columns. nil = textwidth if set, otherwise 80.
+        width = nil,
+        keys = {
+            -- Key to enter/exit zen mode.
+            toggle = nil,
+            -- Additional keys that only exit zen mode.
+            exit = nil,
+        },
+    },
+
+    -- The bundled ask tool: the model blocks on a bounded set of
+    -- multiple-choice questions answered in a float (see doc/ask.md).
+    ask = {
+        enabled = true, -- default on; false hides the tool from the model entirely (live, next turn)
+        max_questions = 4,
+        max_options = 4,
+        allow_free_text = true,
+        timeout_ms = nil, -- nil = wait forever; a number cancels the ask on timeout
+        ui = "float", -- currently only "float"
+        keys = {
+            down = "j",
+            up = "k",
+            next_question = "l",
+            prev_question = "h",
+            first = "gg",
+            last = "G",
+            select = "<CR>",
+            toggle = "<Space>",
+            clear = "x",
+            free_text = "i",
+            submit = "ZZ",
+            cancel = { "<Esc>", "q", "ZQ" },
+        },
     },
 
     -- Verb pairs for status messages, picked randomly per run.
@@ -668,7 +651,7 @@ require("pi").setup({
         pairs = {
             { "Rewriting in Rust", "Rewrote in Rust" },
             { "Making no mistakes", "Made no mistakes" },
-            -- ... and more built-in pairs
+            -- … 15 built-in pairs in total, see the table below
         },
     },
 
@@ -680,25 +663,346 @@ require("pi").setup({
     -- name -> function returning context text, or a spec table
     -- { fn = ..., description = ..., lang = ... }.
     mention_providers = {},
+
+    -- Models & providers (changes with your engine setup)
+
+    -- pi CLI invocation. Extra args are inserted before `--mode rpc`.
+    -- Args that conflict with RPC mode (`--mode`, `--print`, `--help`, etc.)
+    -- are dropped with a one-time warning. Some flags are gated on the pi
+    -- version — see "CLI args and version gating" below.
+    cli = {
+        bin = "pi",
+        args = {},
+    },
+
+    -- Optional protocol adapter hooks for non-π RPC backends.
+    -- See doc/extensions.md, "Adapting RPC backends".
+    rpc = {
+        map_command = nil, -- fun(cmd, ctx): cmd|nil
+        map_event = nil, -- fun(msg, ctx): msg|nil
+    },
+
+    -- Enable RPC debug logging to `stdpath("log")/pi/<session>/rpc.log`.
+    debug = false,
+
+    -- Override the agent directory used for session lookup.
+    -- Defaults to $PI_CODING_AGENT_DIR or ~/.pi/agent.
+    agent_dir = nil,
+
+    -- Models and thinking level for new sessions. `cycle` is what
+    -- :PiCycleModel and the :PiSelectModel picker walk through; each entry is
+    -- either a string (exact ID or "provider/modelId") or a table:
+    --   { match = "opus", latest = true }
+    --   { match = "gpt-5.3-codex", exact = true } or just "gpt-5.3-codex"
+    -- nil everywhere means "let the engine decide". See doc/models.md.
+    models = {
+        cycle = nil,
+        default = nil, -- "provider/modelId" or a bare model id, applied to new sessions
+        thinking = nil, -- "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"
+    },
+
+    -- Vision fallback for non-vision main models. When `model` is set
+    -- ("provider/modelId") and the current main model cannot see images,
+    -- attached images are described by this vision-capable model first and
+    -- the description replaces the images in the user message (rendered as a
+    -- dedicated block in the history). While active, the main model is also
+    -- told via a byte-constant system-prompt note that attached images
+    -- arrive as descriptions and that reading image files returns a
+    -- description, so it answers pasted images and proactively reads
+    -- screenshots. Any failure fast-fails the submission
+    -- and restores the prompt text and attachments. Disabled when unset.
+    -- See doc/usage.md#vision-fallback.
+    vision = {
+        -- model = "google/gemini-2.5-pro",
+        -- Statusline text while the description is being generated; %s
+        -- expands to the vision model id (default: "Describing images…").
+        -- status_message = "Vision: %s…",
+    },
+
+    -- Completion-wake policy for the background-bash extension. A completion
+    -- that would buy a provider request (while the agent is idle, or after its
+    -- final answer) is spent under a policy rather than per event; a report
+    -- that rides a turn already making a request is always free.
+    background_tasks = {
+        -- May a completion buy a turn? "never" (default) delivers it on a later
+        -- turn without starting one; "budgeted" allows `wake_budget` paid turns
+        -- per prompt; "failure" only when the burst contains a failure;
+        -- "always" buys one on every completion. The old `wake_on_idle` key is
+        -- still read as a fallback.
+        wake_on_completion = "never",
+        -- Paid turns allowed per user prompt under "budgeted" and "failure"
+        -- (0…10). Replenished by the next user input, not by a clock.
+        wake_budget = 2,
+        -- Hold a paid turn when the last request is older than this, because it
+        -- would re-read the conversation uncached. Default 300000 = the
+        -- 5-minute prompt-cache lifetime; 0 disables the window.
+        wake_cache_window_ms = 300000,
+    },
 })
 ```
 
-Notes on a few fields:
+## Interface (rarely changes)
 
-- The side layout is **three columns**: the chat column in the middle, a left column and a right column for the panels. `sessions_list.position` / `tasks_panel.position` / `todo.panel.position` choose the column, and the first panel of a column (stacking order: sessions → tasks → todo) owns that column's `width` — so `sessions_list.width` sizes the left column and `tasks_panel.width` the right one. A column exists only while a panel holds it; the chat column absorbs whatever they leave (and is the only flexible column when the tab is taken over, see [Chat & layouts](usage.md#chat--layouts)).
-- **Opening a panel with the chat**: `sessions_list.auto_open`, `tasks_panel.open_with_chat` and `todo.panel.open_with_chat` all hook the same point — the moment the chat's windows are created — so the panel is on screen as soon as the session opens (and again after `:PiToggleLayout` / `:PiToggleChat` re-shows the chat). They differ in what happens afterwards: the sessions list is unrelated to panel data, a chat-opened todo panel behaves like a manual open (it keeps its empty state instead of closing when the list empties), and a chat-opened tasks panel is exempt from the all-tasks-finished auto-close. `tasks_panel.auto_open` / `todo.panel.auto_open` are the data-driven counterparts (open when a task starts / when the first todo arrives) and can be combined with `open_with_chat`.
-- `layout.default`, `layout.side`, and `layout.float` each also accept a **function** returning the value, so you can compute sizes from `vim.o.columns` / `vim.o.lines` at open time. A function-return for `side`/`float` is deep-merged over the defaults, so returning a partial table is fine.
-- `panels.<panel>.name` takes a `fun(tab_id): string` that computes the underlying buffer name per tab — useful for distinguishing multiple π conversations in `:buffers`, statuslines, or tab bars.
-- `ask` configures the [ask tool](ask.md), which lets the model block on up to `max_questions` multiple-choice questions (each with at most `max_options` options). `ask.enabled` is on by default and applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.timeout_ms` defaults to `nil`, which waits forever; a number cancels the ask after that many milliseconds (the model is told no answers were given and must state its assumption). `ask.ui` accepts only `"float"` — the keyed questionnaire window described in [Ask → Keys](ask.md#keys). `ask.keys` maps the float's vim-style actions and is read when the float opens.
-- Several fields (`diff.keys`, `dialog.keys`, `ask.keys`, `zen.keys`, `copy.key`) accept **key specs** — plain strings, `{ key, modes = ... }` tables, or lists of those. See [Keymaps](keymaps.md#key-specs).
+What you see: layout, the side panels, the statusline, how the history is drawn, and the diff review surface. The `todo` and `compaction` tables mix interface keys with behaviour ones (panel and tool share one table), so `todo.panel.*` and `compaction.panel.*` are documented under [Behaviour](#behaviour-rarely-changes).
 
-`subagent.tools` narrows the tools a **child** sub-session may call; it is deliberately absent from the defaults table because `nil` *is* the default — every child inherits every tool, the pre-feature behavior. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
+### Layout and panels
 
-## CLI args and version gating
+| Option | Default | What it does |
+|---|---|---|
+| `layout.default` | `"side"` | Layout used when the chat opens: `"side"` (three columns) or `"float"`. |
+| `layout.side.position` | `"left"` | Edge the chat column is carved out of in split mode. |
+| `layout.side.width` | `0.55` | Chat column width: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `layout.side.full_tab` | `"always"` | Tab takeover: `"always"` takes over any single-window tab (the agent owns the tab, the buffer returns when it hides), `"auto"` only a tab whose buffer is unnamed and unmodified (a `:tabnew` window or a start screen), `"never"` keeps the split layout. |
+| `layout.side.panels.history.winbar` | `true` | Winbar on the history window (`prompt` and `attachments` likewise). |
+| `layout.float.width` | `120` | Chat float width: columns (`>= 1`) or share of the editor width (`< 1`). |
+| `layout.float.height` | `0.85` | Chat float height: lines (`>= 1`) or share of the editor height (`< 1`). |
+| `layout.float.border` | `"rounded"` | Border style of the chat float. |
+| `panels.history.title` | `"π"` | Title of the history window. |
+| `panels.prompt.title` | `"prompt"` | Title of the prompt window. |
+| `panels.prompt.bash_title` | `"bash"` | Title of the prompt window while it is in bash mode. |
+| `panels.attachments.title` | `"attached"` | Title of the attachments window. |
+| `sessions_list.mode` | `"follow"` | Window kind: `"side"`, `"float"`, or `"follow"` the current tab's chat layout. |
+| `sessions_list.auto_open` | `true` | Open the session list together with the chat. |
+| `sessions_list.order` | `1` | Stacking order inside the side column (lower = higher up). |
+| `sessions_list.collapse_subsessions` | `false` | Collapse sub-sessions under their parent row by default. |
+| `sessions_list.position` | `"left"` | Side column: `"left"` or `"right"`. |
+| `sessions_list.width` | `0.2` | Column width: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `sessions_list.height` | `12` | Window height for the legacy `"top"`/`"bottom"` placement. |
+| `sessions_list.float` | `0.5`, `0.4`, `"rounded"` | `width`, `height`, `border` when the tab uses the float layout. |
+| `sessions_list.confirm_close_child` | `true` | Ask before `x` stops a sub-session's process. |
+| `sessions_list.confirm_close_session` | `true` | Ask before `x` stops a session's process and closes its tabpage. |
+| `sessions_list.confirm_close_group` | `true` | Ask before `x` closes every π tab of a checkout. |
+| `tasks_panel.mode` | `"follow"` | Window kind: `"side"`, `"float"`, or `"follow"`. |
+| `tasks_panel.auto_open` | `true` | Open the background-task panel when a task starts in the current tab. |
+| `tasks_panel.open_with_chat` | `true` | Open it together with the chat; while on, the all-tasks-finished auto-close is disabled. |
+| `tasks_panel.order` | `3` | Stacking order inside the side column. |
+| `tasks_panel.position` | `"right"` | Side column: `"left"` or `"right"`. |
+| `tasks_panel.width` | `0.2` | Column width: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `tasks_panel.height` | `12` | Window height for the legacy `"top"`/`"bottom"` placement. |
+| `diff_review.width` | `0.8` | `:PiDiff` panel width: share (`< 1`) or columns (`>= 1`). |
+| `diff_review.height` | `0.8` | `:PiDiff` panel height: share (`< 1`) or lines (`>= 1`). |
+| `diff_review.border` | `"rounded"` | Border style of the `:PiDiff` panel. |
+| `diff_review.list.position` | `"left"` | File list inside the panel: `"left"` or `"right"`. |
+| `diff_review.list.width` | `30` | File list width in columns. |
+| `dialog.border` | `"rounded"` | Border of the `vim.ui.select`-style picker floats. |
+| `dialog.max_width` | `0.8` | Max picker width: share (`< 1`) or columns (`>= 1`). |
+| `dialog.max_height` | `0.8` | Max picker height: share (`< 1`) or lines (`>= 1`). |
+| `dialog.keys.confirm` / `.cancel` | `nil` | Override the picker's confirm/cancel keys; `nil` keeps the built-ins. |
 
-`cli.args` is passed straight through to the `pi` invocation (inserted before the injected `--extension` flags and `--mode rpc`). Args that conflict with RPC mode (`--mode`, `--print`, `--help`, …) are dropped with a one-time warning. There is no separate config key per flag — anything pi accepts can go in `cli.args`.
+The side layout is **three columns**: the chat column, a left column and a right column for the panels. `sessions_list.position` / `tasks_panel.position` / `todo.panel.position` choose the column, `order` decides who stacks above whom (sessions → todo → tasks → compactions), and the first panel of a column owns that column's `width` — so `sessions_list.width` sizes the left column and `tasks_panel.width` the right one. A column exists only while a panel holds it; the chat column absorbs whatever they leave (and is the only flexible column when a tab is taken over, see [Chat & layouts](usage.md#chat--layouts)).
 
-Some flags only exist on newer pi versions, and passing an unknown flag makes pi exit immediately with an "unknown option" error. When `cli.args` contains such a flag, `pi2.nvim` probes `pi --version` **lazily** (only once, and only when a gated flag is actually present) and strips the flag with a one-time warning if the binary is too old:
+**Opening a panel with the chat**: `sessions_list.auto_open`, `tasks_panel.open_with_chat` and `todo.panel.open_with_chat` all hook the same point — the moment the chat's windows are created — so the panel is on screen as soon as the session opens (and again after `:PiToggleLayout` / `:PiToggleChat` re-shows the chat). They differ in what happens afterwards: the sessions list is unrelated to panel data, a chat-opened todo panel behaves like a manual open (it keeps its empty state instead of closing when the list empties), and a chat-opened tasks panel is exempt from the all-tasks-finished auto-close. `tasks_panel.auto_open` / `todo.panel.auto_open` are the data-driven counterparts (open when a task starts / when the first todo arrives) and can be combined with `open_with_chat`.
+
+**Where the chat opens** — `layout.side.full_tab`, three modes. `"always"` (the default) takes the tab over: the agent owns it, and the buffer that was there comes back, with its cursor and window options, when the agent hides (`:PiToggleChat` / `:PiStop`). A tab with **several windows** is never taken over — the agent opens a new tab instead of squeezing into one window of your split. `"auto"` is the narrower version: it takes over only a tab whose single window shows an **unnamed, unmodified** buffer (a fresh `:tabnew` window, or a start screen such as NvChad's `nvdash`) and uses the split layout for a tab that shows a file. `"never"` always uses the split layout, with your file on one side and the chat on the other, and the chat column keeps `layout.side.width`. A taken-over tab ignores `layout.side.width`: the chat column is the flexible one, absorbing whatever the side columns leave, and it never drops below 40 columns. Code is viewed on demand rather than beside the chat — `gf` on a path in the history opens the file in its own tab (see [Usage → Open file under cursor](usage.md#open-file-under-cursor)), so nothing ever carves width out of the agent column.
+
+`layout.default`, `layout.side`, and `layout.float` each also accept a **function** returning the value, so you can compute sizes from `vim.o.columns` / `vim.o.lines` at open time. A function-return for `side`/`float` is deep-merged over the defaults, so returning a partial table is fine.
+
+`panels.<panel>.name` takes a `fun(tab_id): string` that computes the underlying buffer name per tab — useful for distinguishing multiple π conversations in `:buffers`, statuslines, or tab bars.
+
+### History rendering
+
+| Option | Default | What it does |
+|---|---|---|
+| `spinner` | `"robot"` | Spinner while the agent works: preset name (`"classic"`/`"robot"`), frame array, or `{ refresh_rate = ms, frames = { … } }`. |
+| `show_thinking` | `true` | Render thinking blocks. |
+| `turn_separator` | `true` | Blank line between turns — pure whitespace, no drawn rule. |
+| `turn_stats` | `true` | Append the run's generation speed (`· 58 tok/s`) to the turn's completion marker. |
+| `user_message_align` | `"right"` | Alignment of user message blocks: `"right"` or `"left"`. |
+| `user_message_max_width` | `0.75` | Box width cap: share of the history width (`<= 1`) or columns (`> 1`); `0` = no cap. |
+| `user_message_min_width` | `24` | Column floor for that box; `0` lets the content decide. |
+| `expand_startup_details` | `false` | Start the startup block (skills, extensions, announcements) expanded. |
+| `timestamp_format` | `"%b %-d, %H:%M"` | `os.date` format for message timestamps — locale month, day and time, no year (`"%b %#d, %H:%M"` on Windows). The session file carries full timestamps. |
+| `labels.<name>` | icons, see the example | Inline icons in the history. `labels.tool` is the fallback for tools without a built-in per-tool icon. |
+| `render.engine` | `"render-markdown"` | Markdown renderer: `"render-markdown"` (render-markdown.nvim) or `"builtin"` (treesitter + custom drawing). |
+
+### Statusline
+
+| Option | Default | What it does |
+|---|---|---|
+| `statusline.layout.left` | `context`, `attention`, `queue`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. |
+| `statusline.layout.center` | `spinner` | Centered group; it gets placement priority over left and right. |
+| `statusline.layout.right` | `model`, `thinking` | Right group. |
+| `statusline.components.<name>.icon` | per component, see the example | Prefix icon; `false` hides it. |
+| `statusline.components.compaction.countdown` | `"near"` | Distance to pi's automatic compaction threshold: `false` = marker only, `true` = always, `"near"` = once the context reaches `near` percent of the threshold. |
+| `statusline.components.compaction.near` | `80` | Percentage at which `countdown = "near"` starts showing the distance. |
+| `statusline.components.context.warn` / `.error` | `70` / `90` | Percentage thresholds for the warning/error highlight. |
+| `statusline.components.attention.counter` | `false` | Show the pending attention count next to the icon. |
+| `statusline.components.model.provider` | `"ambiguous"` | Provider suffix: `"never"`, `"ambiguous"` (only when the id exists under several providers), `"always"`. |
+| `statusline.components.thinking.colored` | `false` | Colour the thinking indicator per level. |
+| `statusline.components.thinking.levels.<level>` | `off`…`max`, see the example | Per-level `icon`, `text` and optional `hl` override. |
+
+### Diff review and history copy
+
+| Option | Default | What it does |
+|---|---|---|
+| `diff.icons.note` | an icon, see the example | Icon/sign for diff review notes; `false` omits it. |
+| `diff.context.base` | `nil` | Initial visible context around each hunk; `nil` follows the current `'diffopt'`. |
+| `diff.context.step` | `5` | Lines added/removed per expand/shrink action. |
+| `diff.keymap_hints` | `"dialog"` | `"dialog"`/`true` = compact hint plus a `?` keymap dialog, `"winbar"` = full inline hints, `false` = no hints and no help key. |
+| `diff.keys.accept` | `<Leader>da` | Accept the pending change. |
+| `diff.keys.reject` | `<Leader>dr` | Reject the pending change. |
+| `diff.keys.edit_note` | `<Leader>dn` | Add or edit a note for the pending change. |
+| `diff.keys.delete_note` | `<Leader>dx` | Delete the note. |
+| `diff.keys.list_notes` | `<Leader>dN` | List the session's notes. |
+| `diff.keys.expand_context` | `<Leader>de` | Show more context around the hunks. |
+| `diff.keys.shrink_context` | `<Leader>ds` | Show less context. |
+
+More on the pieces themselves: [Interface](ui.md).
+
+## Keymaps (rarely changes)
+
+| Option | Default | What it does |
+|---|---|---|
+| `keymaps.global` | `true` | Register the global entry points when `setup()` runs. `false` disables all of them. |
+| `keymaps.toggle` | `<leader>ap` | Open the agent in the side layout and focus the prompt. |
+| `keymaps.new_tab` | `<leader>aP` | `:PiNewTab` — start a session in a new tab. |
+| `keymaps.model` | `<leader>am` | `:PiSelectModel` — pick from the configured/backend list. |
+| `keymaps.model_all` | `<leader>aM` | `:PiSelectModelAll` — pick from every available model. |
+| `keymaps.sessions` | `<leader>as` | `:PiSessions` — open the session list. |
+| `keymaps.tasks` | `<leader>at` | `:PiTasks` — open the background-task panel. |
+| `copy.key` | `"gy"` | Copy the message or block under the cursor as source text. `false` binds nothing. |
+
+A single entry set to `false` binds nothing; mapping descriptions are prefixed `π: `. π² deliberately remaps no `<C-g>` cluster — the recipe for binding your own keys is in [Keymaps](keymaps.md).
+
+Keys that belong to one surface live inside that surface's table rather than here: `diff.keys` (see [Interface](#interface-rarely-changes)), `dialog.keys.confirm` / `.cancel`, `ask.keys`, `zen.keys`. They all accept **key specs** — a string, `{ key, modes = … }`, or a list of those. See [Keymaps → Key specs](keymaps.md#key-specs).
+
+## Behaviour (rarely changes)
+
+| Option | Default | What it does |
+|---|---|---|
+| `attention.auto_open_on_prompt_focus` | `true` | Auto-open the next pending attention request when the current tab's prompt is refocused and empty. A blocking `ask` ignores the gate. `false` leaves them for `:PiAttention`. |
+| `attention.notify_on_completion` | `true` | Notify when the agent finishes a turn, unless history is being replayed or you are already looking at that chat / `:PiSessions`. |
+| `reload.mode` | `"silent"` | Open buffers when pi modifies their file: `"silent"` reloads unmodified buffers and skips modified ones, `"notify"` also lists them, `false` never touches a buffer. |
+| `quickfix.grep` | `true` | Fill the quickfix list from grep results (`path:line[:col]: text`). |
+| `quickfix.find` | `false` | Fill it from the find tool's file list. |
+| `quickfix.glob` | `false` | Alias of `find` for older pi versions that named the tool `glob`. |
+| `abort.enabled` | `true` | Double-`<Esc>` aborts the running agent (same as `:PiAbort`) or compaction (same as `:PiCompactAbort`). |
+| `abort.timeout` | `1500` | Window in ms for the second `<Esc>`. |
+| `abort.message` | `"Press <Esc> again to abort"` | Hint shown in the statusline center on the first `<Esc>`. |
+| `tree.enabled` | `true` | Inject the bundled session-tree extension (`extensions/tree.ts`) for `:PiTree`. |
+| `search_tools.enabled` | `true` | Inject the bundled search-tools extension: bash stops advertising grep/find and the model is pointed at the dedicated tools, whose output is capped. |
+| `worktree.setup_cmd` | `nil` | Command run in a fresh checkout before its session starts (`string[]`, no shell, worktree root as cwd). A non-zero exit keeps the checkout but fails the creation. |
+| `worktree.repo_setup` | `false` | Run the `[setup]` commands a repository declares in its own `.pi-worktrees.toml`. Off by default because a cloned repository is untrusted input. |
+| `worktree.base_ref` | `"head"` | Base commit for new checkouts: `"head"` (the creating session's commit) or `"fresh"` (the remote default branch, `origin/HEAD`). |
+| `worktree.snapshot_before_remove` | `true` | Snapshot the checkout's patch (untracked files included) before it is deleted; `false` makes the confirmation warn that the work is lost. |
+| `worktree.lock` | `true` | `git worktree lock` every checkout π² creates, so a foreign `prune`/`remove` cannot delete it. |
+| `worktree.retention.enabled` | `true` | Run the deferred cleanup sweep after a checkout is created. |
+| `worktree.retention.max_count` | `25` | Keep the newest N π-managed checkouts per repository. |
+| `worktree.retention.max_age_days` | `14` | Prune checkouts whose directory has not changed for this many days. |
+| `worktree.retention.snapshot_days` | `30` | Keep a removed checkout's snapshots this many days. |
+| `worktree.retention.sweep_locks` | `true` | Release stale π locks before pruning. |
+| `subagent.enabled` | `true` | Inject the sub-session extension so the Agent can spawn and steer child sessions. |
+| `subagent.max_children` | `5` | Max live child processes per parent lineage; the oldest settled child is closed to make room. |
+| `subagent.report_mode` | `"last_message"` | The completion report uses the child's last assistant output. |
+| `subagent.default_config` | `"inherit"` | Child model/thinking: `"inherit"` the parent's or `"default"`. |
+| `subagent.max_batch_size` | `5` | Max items per `dispatch_subagents` batch. |
+| `subagent.batch_timeout_ms` | `300000` | Default `wait_subagents` timeout (5 min). |
+| `subagent.batch_ttl_hours` | `24` | How long completed batch records are kept. |
+| `subagent.reap_after_minutes` | `30` | Minutes a settled child idles before it is auto-closed (`0` disables event-driven reaping). |
+| `subagent.reap_sweep_minutes` | `10` | Minutes between periodic idle sweeps (`0` disables the sweep). |
+| `subagent.show_full_ids` | `false` | Show full UUIDs in sub-agent tool rows instead of a truncated suffix. |
+| `subagent.worktree.setup` | `false` | Run `worktree.setup_cmd` in a freshly created child checkout. |
+| `subagent.sessions_list.collapse_children` | `false` | Collapse sub-sessions under the parent row in `:PiSessions`. |
+| `subagent.sessions_list.show_dormant` | `false` | Show closed children in `:PiSessions` (otherwise use `:PiSubSwitch`). |
+| `subagent.sessions_list.show_completed` | `"unread"` | `"all"`, `"unread"` or `"none"` — `"unread"` hides agent workers and acknowledged completions. |
+| `subagent.sessions_list.show_failed` | `"unread"` | Same, for failed children. |
+| `subagent.viewer.width` / `.height` / `.border` | `0.7` / `0.75` / `"rounded"` | Sub-session viewer float size (share `< 1` or columns/lines `>= 1`) and border. |
+| `subagent.viewer.statusline` | `true` | Statusline in the viewer's footer (context, model, thinking level). |
+| `subagent.viewer.worktree` | `true` | Show the checkout the viewed session ran in as a footer badge (linked worktrees only). |
+| `subagent.viewer.todo.enabled` | `true` | Show the todo footer chunk and its `T` panel. |
+| `subagent.viewer.todo.auto_open` | `false` | Auto-open that panel when todos first appear. |
+| `subagent.viewer.todo.position` / `.height` / `.max_items` | `"below"` / `0.35` / `20` | Panel position inside the viewer, its share of the viewer height, and its item cap. |
+| `todo.enabled` | `true` | Inject the todo extension, giving the Agent the `todo_write` tool. |
+| `todo.remind_after_turns` | `3` | Turns without a `todo_write` call before the stale-list reminder fires (`0` disables it). |
+| `todo.max_items` | `20` | Item cap per list; exceeding it rejects the call. |
+| `todo.panel.auto_open` | `true` | Open `:PiTodo` when the list becomes non-empty. |
+| `todo.panel.open_with_chat` | `true` | Open it with the chat (it then keeps its empty state like a manual open). |
+| `todo.panel.order` | `2` | Stacking order inside the side column — the plan sits above the tasks. |
+| `todo.panel.height` | `0.5` | Share of the panel's column (`< 1`) or absolute lines (`>= 1`). |
+| `todo.panel.position` | `"right"` | Side column; `"above"`/`"below"` stack it around the `:PiSessions` panel. |
+| `todo.panel.width` | `0.2` | Column width when it owns the column: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `todo.panel.hide_when_empty` | `true` | Hide the panel while the list is empty. |
+| `compaction.panel.mode` | `"float"` | Compaction timeline as `"float"` or in the tab's side column. |
+| `compaction.panel.width` / `.height` | `100` / `22` | Float width in columns (column width in side mode) and height in rows. |
+| `compaction.panel.order` | `4` | Stacking order inside the side column (no visual effect in float mode). |
+| `compaction.extension.enabled` | `true` | Inject the bundled compaction extension into every pi process. |
+| `compaction.extension.cleaner.enabled` | `true` | Bound pi's default summary input — no LLM involved. |
+| `compaction.extension.cleaner.max_read` | `50` | Keep at most this many read paths (most recent first). |
+| `compaction.extension.cleaner.max_modified` | `100` | Keep at most this many modified paths. |
+| `compaction.extension.cleaner.drop_temp` | `true` | Drop OS temp dirs, sub-agent artifacts and editor run files. |
+| `compaction.extension.cleaner.drop_build` | `true` | Drop build output, caches, lockfiles and dependency directories. |
+| `compaction.extension.cleaner.strip_previous_lists` | `true` | Strip `<read-files>`/`<modified-files>` from `previousSummary` before the update prompt (pi appends them again). |
+| `compaction.extension.checkpoint.enabled` | `false` | Opt in to taking over summary generation (pi's summarizer stays the default). |
+| `compaction.extension.checkpoint.language` | `"auto"` | `"auto"` (conversation language), `"english"` or `"conversation"`. |
+| `compaction.extension.checkpoint.max_words` | `1500` | Soft length target for the summary body (200…6000). |
+| `compaction.extension.state.enabled` | `true` | Inject a compact `[pi2 state]` snapshot into the first request after a compaction. |
+| `compaction.extension.state.max_tokens` | `1000` | Budget for that snapshot. |
+| `compaction.extension.prune.enabled` | `false` | Opt in to replacing old tool results with pointers at a turn boundary. |
+| `compaction.extension.prune.high_water` | `0.7` | Context fill at which pruning starts. |
+| `compaction.extension.prune.min_turns` | `8` | Never prune inside the last N turns. |
+| `compaction.extension.owner.detect` | `true` | Notice a third-party compaction extension taking over and say so once. |
+| `title.enabled` | `true` | Give an unnamed session a display name after its first turn. |
+| `title.max_chars` | `40` | Hard cap on generated titles (truncated with `…`). |
+| `title.lang` | `nil` | `nil` follows the conversation's language; or pin e.g. `"zh-CN"`. |
+| `prompt.history.enabled` | `true` | Record submissions and allow `<C-p>`/`<C-n>`, `<Up>`/`<Down>` recall. |
+| `prompt.history.max` | `500` | Entries kept per workspace; oldest dropped first. |
+| `prompt.draft.enabled` | `true` | Persist the unsent prompt and restore it once after a restart. |
+| `prompt.paste_image` | `true` | When the clipboard holds an image, attach it instead of inserting text (requires img-clip.nvim). |
+| `prompt.image_compress.enable` | `true` | Compress image attachments before sending. |
+| `prompt.image_compress.max_dimension` | `1568` | Longest side in pixels; `0` = no resize. |
+| `prompt.image_compress.quality` | `80` | jpeg/webp quality (PNG is lossless and ignores it). |
+| `prompt.image_compress.format` | `"keep"` | `"keep"`, `"jpeg"`, `"png"` or `"webp"`. |
+| `prompt.image_compress.tool` | `"auto"` | `"auto"` probes sips → magick → ffmpeg, or name one. |
+| `prompt.image_compress.scope` | `"all"` | `"all"` also compresses dropped/attached files, `"clipboard"` only pastes. |
+| `zen.width` | `nil` | Prompt width in zen mode; `nil` = `'textwidth'` if set, otherwise 80. |
+| `zen.keys.toggle` | `nil` | Key to enter/leave zen mode. |
+| `zen.keys.exit` | `nil` | Extra key(s) that only leave it. |
+| `ask.enabled` | `true` | Give the model the `ask` tool; `false` hides it entirely (applies on the next turn). |
+| `ask.max_questions` / `ask.max_options` | `4` / `4` | Upper bounds of a questionnaire and of each question's options. |
+| `ask.allow_free_text` | `true` | Let an answer be typed instead of picked. |
+| `ask.timeout_ms` | `nil` | `nil` waits forever; a number cancels the ask (the model is told no answers were given). |
+| `ask.ui` | `"float"` | Only `"float"` is implemented. |
+| `ask.keys.*` | see the example | Movement, select/toggle/clear, free text, submit and cancel keys of the questionnaire. |
+| `verbs.use_defaults` | `true` | `true` appends your `verbs.pairs` to the built-in list, `false` replaces it. |
+| `verbs.pairs` | 15 built-in pairs | `{ active, done }` status-message pairs, one picked at random per run. |
+| `on_widget` | `nil` | `fun(widget): table\|nil` — render an extension widget inline in the history. Not called for `:startup` widgets. |
+| `mention_providers` | `{}` | `name -> fun` or `{ fn, description, lang }` dynamic `@`-mention providers. |
+
+A few of these need more than a table row:
+
+- `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
+- `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
+- The 15 built-in verb pairs: `rm -rf'ing /` · `Cooking spaghetti` · `Burning tokens` · `Shaving yaks` · `Racking up debt` · `Mining bitcoins` · `Stacking overflow` · `Deploying on Friday` (Saturdays only) · `Jiggling wiggling` · `Rewriting in Rust` · `Git blaming` · `Tail-recursing` · `Making no mistakes` · `Dangerously skipping permissions` · `Agently replacing you`.
+- `worktree` runs each worktree session's pi process in a linked checkout under `<repo>/.worktrees/<name>` (detached HEAD); the retention sweep runs after a create, never at startup, and only touches checkouts carrying π's own `<git dir>/pi2-worktree.json` metadata. See [Worktrees](worktrees.md).
+
+Behaviour of a running session is also covered by [Usage](usage.md) (turns, attention, compaction timeline, todo list), [Sessions](sessions.md) (session list, sub-sessions, titles), [Diff review](diff-review.md), [Attention](attention.md), [Extensions](extensions.md) and [Worktrees](worktrees.md).
+
+## Models & providers (changes with your engine setup)
+
+| Option | Default | What it does |
+|---|---|---|
+| `cli.bin` | `"pi"` | The `pi` executable to run. |
+| `cli.args` | `{}` | Extra args, inserted before `--mode rpc`; conflicting ones (`--mode`, `--print`, `--help`, …) are dropped with a one-time warning. |
+| `rpc.map_command` | `nil` | `fun(cmd, ctx): cmd\|nil` — rewrite an outgoing RPC command (protocol adapters). |
+| `rpc.map_event` | `nil` | `fun(msg, ctx): msg\|nil` — rewrite an incoming RPC event. |
+| `debug` | `false` | Write RPC debug logs to `stdpath("log")/pi/<session>/rpc.log`. |
+| `agent_dir` | `nil` | Agent directory used for session lookup; `nil` = `$PI_CODING_AGENT_DIR` or `~/.pi/agent`. |
+| `models.cycle` | `nil` | Models walked by `:PiCycleModel` and the model picker; `nil` = the engine's own scope. |
+| `models.default` | `nil` | Model applied to new sessions: `"provider/modelId"` or a bare model id. |
+| `models.thinking` | `nil` | Thinking level applied to new sessions: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. |
+| `vision.model` | unset (off) | Vision-capable model that describes attached images when the main model cannot see them. |
+| `vision.status_message` | `"Describing images…"` | Statusline text while a description is generated; `%s` expands to the vision model id. |
+| `background_tasks.wake_on_completion` | `"never"` | May a completion buy a turn: `"never"`, `"budgeted"`, `"failure"`, `"always"`. |
+| `background_tasks.wake_budget` | `2` | Paid turns per user prompt under `"budgeted"`/`"failure"` (0…10). |
+| `background_tasks.wake_cache_window_ms` | `300000` | Hold a paid turn when the last request is older than this (`0` disables the window). |
+
+`models` is the Vim-style way to pin a model: what you write here is sent to the session at startup, so you do not edit `~/.pi/agent/settings.json` by hand. A bare string or an array (`models = { "a", "b" }`) is read as `cycle`. The engine side — provider authentication, `enabledModels`, `~/.pi/agent/*.json` — changes between pi releases; see [Models & providers](models.md).
+
+### CLI args and version gating
+
+`cli.args` is passed straight through to the `pi` invocation (inserted before the injected `--extension` flags and `--mode rpc`). There is no separate config key per flag — anything pi accepts can go in `cli.args`, e.g. `args = { "--no-mcp" }`.
+
+Some flags only exist on newer pi versions, and passing an unknown flag makes pi exit immediately with an "unknown option" error. When `cli.args` contains such a flag, π² probes `pi --version` **lazily** (only once, and only when a gated flag is actually present) and strips the flag with a one-time warning if the binary is too old:
 
 | Flag / syntax | Minimum pi |
 |---|---|
@@ -708,31 +1012,13 @@ Some flags only exist on newer pi versions, and passing an unknown flag makes pi
 
 If the version cannot be determined (binary missing, non-zero exit, unparseable output), the flag is passed through unchanged and a one-time warning explains that the version could not be verified.
 
-`--provider` requires `--model` on pi ≥ 1.0.0; older versions ignore `--provider` silently, newer ones reject the combination outright. When `cli.args` sets `--provider` (either `--provider value` or `--provider=value`) without a matching `--model`, `pi2.nvim` emits a one-time warning.
+`--provider` requires `--model` on pi ≥ 1.0.0; older versions ignore `--provider` silently, newer ones reject the combination outright. When `cli.args` sets `--provider` (either `--provider value` or `--provider=value`) without a matching `--model`, π² emits a one-time warning.
 
-```lua
-require("pi").setup({
-    cli = {
-        args = { "--no-mcp" }, -- dropped with a warning on pi < 1.0.4
-    },
-})
-```
+### Project trust
 
-## Project trust
+π² drives pi in RPC mode, so pi's interactive project-trust prompt never appears and no trust decision is saved. That means project-local settings, resources, packages, extensions and project `.agents/skills` are not loaded.
 
-`pi2.nvim` runs pi in RPC mode and does not currently implement the TUI's interactive project trust prompt or save trust decisions. It uses pi's non-interactive defaults, which means project-local settings, resources, packages, extensions, and project `.agents/skills` are not loaded.
-
-To trust project-local pi files when using `pi2.nvim`, either pass pi's trust flag through `cli.args`:
-
-```lua
-require("pi").setup({
-    cli = {
-        args = { "--approve" },
-    },
-})
-```
-
-or set the global pi default in `~/.pi/agent/settings.json`:
+To trust project-local pi files in these sessions, either pass pi's trust flag through `cli.args` (`args = { "--approve" }`) or set the global pi default in `~/.pi/agent/settings.json`:
 
 ```json
 {
@@ -740,4 +1026,28 @@ or set the global pi default in `~/.pi/agent/settings.json`:
 }
 ```
 
-If you need interactive trust handling in `pi2.nvim`, please open an issue.
+## Volatile options
+
+These options describe your engine and provider setup, not π², so they change with the pi version you have installed:
+
+- `cli.args`, `rpc.map_command`, `rpc.map_event`, `agent_dir` — how the engine is invoked and where its sessions live. Flags come and go between pi releases; see [CLI args and version gating](#cli-args-and-version-gating).
+- `models.cycle`, `models.default`, `models.thinking` — model ids and thinking levels exist only as long as your provider serves them.
+- `vision.model`, `title.model` — pinned model ids for the vision fallback and auto-titles.
+- `compaction.extension.checkpoint.model`, `compaction.extension.checkpoint.thinking_level` — which model writes the summary.
+- `background_tasks.*` — completion-wake policy, tied to the provider's prompt-cache lifetime.
+- `subagent.default_config` — whether children inherit the parent's model or take the engine default.
+
+Expect to edit these after a pi upgrade or when you add a provider. The engine-side setup (authentication, `enabledModels`, `~/.pi/agent/*.json`, the model picker) is documented in [Models & providers](models.md).
+
+## See also
+
+- [Interface](ui.md) — layouts, panels, statusline components, tool blocks.
+- [Keymaps](keymaps.md) — every key, key specs, and how to bind your own.
+- [Models & providers](models.md) — the volatile side: models, thinking levels, provider setup.
+- [Usage](usage.md) — turns, attention, compaction, todo list, background tasks.
+- [Sessions](sessions.md) — session list, sub-sessions, auto titles.
+- [Diff review](diff-review.md) — the pre-execution review surface.
+- [Attention](attention.md) — how pending requests are queued and opened.
+- [Extensions](extensions.md) — the bundled extensions and how config reaches them.
+- [Worktrees](worktrees.md) — worktree isolation, locking, retention.
+- [Troubleshooting](troubleshooting.md) — when an option seems to do nothing.

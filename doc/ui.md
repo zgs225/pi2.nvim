@@ -1,0 +1,337 @@
+# Interface
+
+This page describes the screen: how the chat is laid out, what the side columns and panels hold,
+what the statusline shows, and how a conversation is drawn in the history buffer. It covers the
+stable half of the behaviour; the model and provider half lives in [Models & providers](models.md).
+Every option named here is documented in the reference, [Configuration](configuration.md).
+
+## Layout modes
+
+The chat renders in one of two layouts, picked by `layout.default` (default `"side"`), per
+invocation by `:Pi layout=side` / `:Pi layout=float`, or at any time with `:PiToggleLayout` — which
+swaps the layout without losing the conversation.
+
+| | side | float |
+| --- | --- | --- |
+| What it is | A three-column workspace inside the tab | A centered window stacked over the editor |
+| Sizing | `layout.side.width` (chat column), `layout.side.position` | `layout.float.width` / `.height` / `.border` |
+| Shipped | `width = 0.55`, `position = "left"` | `width = 120`, `height = 0.85`, `border = "rounded"` |
+
+Any dimension below `1` is a fraction of the available space (`0.55` = 55 % of the editor width),
+anything `>= 1` is a column or line count. `layout.side` and `layout.float` also accept a function
+returning the table, so a size can be computed at open time from `vim.o.columns` / `vim.o.lines`
+(deep-merged over the defaults).
+
+**The agent owns the tab.** `layout.side.full_tab` defaults to `"always"`: `<leader>ap` turns the tab
+you are in into the agent's workspace, and the buffer that was there comes back, with its cursor,
+when the agent hides (`:PiToggleChat`, `:PiStop`). Code is something you look at on demand, not
+something that permanently holds half the tab, and nothing the agent does takes width from its own
+column. A tab with several windows is the exception: the agent opens a new tab instead of
+squeezing into one window of your split.
+
+In `"never"` mode `position` names the edge the chat column is carved out of: `"left"` (the
+default) puts the chat on the left with your code to its right, `"right"` does the opposite; in
+that split the chat column keeps `layout.side.width` and the remaining editor window absorbs the
+rest.
+
+### Taking over the tab (`full_tab`)
+
+`layout.side.full_tab` picks one of three modes:
+
+- `"always"` (default) — take over any single-window tab. This is what `<leader>ap` does out of the
+  box: the tab becomes the agent's, the three columns are its whole content, and the buffer you were
+  looking at returns unchanged when the agent hides.
+- `"auto"` — take over only a tab whose single window shows an **unnamed, unmodified** buffer: a
+  fresh `:tabnew` window, or a plugin start screen such as NvChad's `nvdash`. A tab that shows a
+  file keeps the split layout instead.
+- `"never"` — always the split layout: your file on one side, the chat on the other, and the chat
+  column keeps `layout.side.width`.
+
+A taken-over window is *borrowed*, not destroyed: `:PiToggleChat` / `:PiStop` hand it back with its
+buffer, cursor and window options. A tab with **several windows** is never taken over — π² opens a
+new tab for the session rather than destroying a split you built. In full-tab mode
+`layout.side.width` is ignored: the chat column is the *flexible* one, absorbing whatever the side
+columns leave, and the side columns are shrunk proportionally (a side column never takes more than
+40 % of the editor width) so the chat column keeps at least 40 columns — `:checkhealth pi` reports
+the resulting width and warns below that floor.
+
+## The three columns
+
+A session owns its tab, and the three columns fill it:
+
+```text
++-----------------+------------------------------------+------------------+
+| sessions list   | chat column                        | todo  (order 2)  |
+|                 |                                    +------------------+
+|  order 1        |  history     (pi-chat-history)     | tasks (order 3)  |
+|  width 0.2      |  prompt      (pi-chat-prompt)      |                  |
+|                 |  attachments (pi-chat-attachments) |                  |
+|                 |  width 0.55                        |                  |
++-----------------+------------------------------------+------------------+
+     left column                 chat                      right column
+```
+
+- **The chat column** holds three stacked panels: `history` (read-only), `prompt` (multi-line,
+  auto-resizing between 5 and 15 rows) and `attachments` (present only while images are pending).
+  Titles come from `panels.<panel>.title` (`π`, `prompt`, `attached`), and the prompt's title
+  switches to `panels.prompt.bash_title` (`bash`) while the prompt starts with `!`.
+- **Side columns** exist only while at least one panel holds them; a closing panel gives its width
+  back to the chat column. Each panel picks its column with `position` (`sessions_list.position`,
+  `todo.panel.position`, `tasks_panel.position`); `"top"` / `"bottom"` are legacy rows, not columns.
+- **Stacking order** inside a column is `order`: `sessions_list.order = 1`, `todo.panel.order = 2`,
+  `tasks_panel.order = 3`, `compaction.panel.order = 4`. Lower sits first (the top of a left/right
+  column), which is why the plan sits *above* the background tasks on the right.
+- **Column width** is owned by the first panel of that column in stacking order: the left column is
+  `sessions_list.width` (`0.2`), the right one is `todo.panel.width` (`0.2`) because the todo panel
+  comes first there. `0.55 + 0.2 + 0.2 = 0.95` leaves room for separators and winbars. Column height
+  is shared among its panels proportionally; `todo.panel.height` (`0.5`) is the todo panel's share.
+
+There is no editor column beside them: the tab belongs to the agent while it is open (see
+[Where the chat opens](#taking-over-the-tab-fulltab)), and the buffer the tab held comes back when
+the agent hides. `width 0.55` above is the split-layout figure — in a taken-over tab the chat
+column takes whatever the side columns leave.
+
+### Looking at code while the agent is open
+
+The columns above fill the tab, so there is no leftover editor column to browse in — that is
+deliberate, and the answer is never to shrink the agent. Code comes to you when you ask for it:
+
+- **`gf` in the history** opens the path under the cursor in **its own tab** — a tool block's path,
+  an `@path` mention, a `path:line` suffix, the full-output path in a bash truncation notice. It
+  jumps to the indicated line when the row names one; `:q` closes the tab and puts you back where
+  you were.
+- **`:PiDiff`** reviews everything the session already changed, and `<CR>` on a row opens that
+  changed line the same way, in its own tab. The pre-execution two-way review (below, with the
+  permission extension) opens in its own tab too, so you can edit the proposal without touching the
+  agent's columns.
+- **`<leader>ap`** (`:PiToggleChat`) hides the agent and gives the tab back to the buffer that was
+  in it; press it again and the conversation returns as you left it.
+- **`gt` / `gT`** move between the agent's tab and any file tab you opened. Both stay live — a
+  running session keeps streaming while you read a file.
+
+## Panels
+
+All four panels are toggled by their command and share one rule: `:PiToggleChat` hides and
+re-shows the chat *and* the panels that were open, and reopening is per panel — a panel you closed
+stays closed. Each panel is a window on a shared buffer with a stable filetype (`pi-sessions`,
+`pi-todo`, `pi-tasks`, `pi-compactions`) that your own `FileType` autocmds can target.
+
+### Sessions (`:PiSessions`)
+
+Every live session — one per tab — in tabline order, with indented rows for its sub-sessions and a
+status dot per row: blinking while the agent works, warning colour when it needs your attention,
+green when a turn finished in a background tab, red for an error, steady dim when idle. The dot of
+the tab you are looking at is drawn in the agent colour. When the listed sessions span two or more
+worktrees, rows are grouped under a worktree header.
+
+| Key | Action |
+| --- | --- |
+| `<CR>` / `o`, `a` / `i` | Jump to that session's tab — on a child row, bind this tab's chat to the child (the `a`/`i` pair also drops into Insert at the end of its prompt draft) |
+| `r` / `s` / `c` / `d` | Rename / stats / compact / diff review of the row |
+| `f` / `C` / `t` | Rewind to a past message, duplicate the branch, navigate the session tree |
+| `p` | Preview in a read-only float (live stream if running, replay from disk otherwise) |
+| `x` | Close what is under the cursor (sub-session process, session tab, every tab of a group) |
+| `n` / `N` | New session in the row's checkout / pick a checkout of the row's repository |
+| `<Tab>` / `za`, `zM` / `zR`, `H` / `h` | Fold or unfold a group or a parent's sub-sessions; collapse or expand all; toggle hidden (dormant) rows |
+| `R` / `S` | Re-fetch names and worktrees / reorder the tabline into list order (`:PiSessionsSync`) |
+
+`q` closes the panel; [Sessions](sessions.md) has the full key list. Options:
+`sessions_list.mode` (`"follow"` the chat layout, or pin `"side"` / `"float"`), `auto_open`
+(`true` — on screen whenever the chat opens), `width`, `height`, `float.*`, `collapse_subsessions`,
+and the three `confirm_close_*` switches.
+
+### Todo (`:PiTodo`)
+
+The current session's `todo_write` checklist, mirrored live from every write and replayed from a
+resumed session's file: a dim title line with the progress count (`Todo · 2/5 completed`), then
+`✓` completed / `◐` in-progress / `○` pending rows. With an empty list it shows a short empty state
+that says *why* it is empty (no session in this tab, nothing planned yet, or the list was cleared)
+instead of dropping the header. `q` closes it.
+
+Options: `todo.panel.position` (`"right"`), `width` (`0.2`), `height` (`0.5` of its column),
+`auto_open` (`true` — opens when the list becomes non-empty), `open_with_chat` (`true` — on screen
+the moment the chat opens), `hide_when_empty` (`true` — an *auto*-opened panel disappears when the
+list empties, an explicitly opened one keeps its empty state).
+
+### Tasks (`:PiTasks`)
+
+Background bash tasks reported by the bundled background-tasks extension — dev servers, long builds
+— running first, then the newest finished, with status dots, spinners and durations. See
+[Usage → Background tasks](usage.md#background-tasks).
+
+| Key | Action |
+| --- | --- |
+| `<CR>` / `o`, `a` / `i` | Open the task's output in a vsplit (cursor stays in the list) / open and focus it |
+| `p` | Live preview in a float (press again to close) |
+| `x` / `D` | Stop the task (confirms, SIGTERM → SIGKILL after 5 s) / delete a finished task's log |
+| `A` / `R` / `q` / `?` | Toggle current-session and all-sessions view / redraw / close / keymap help |
+
+Options: `tasks_panel.mode`, `position` (`"right"`), `width` (`0.2`), `open_with_chat` (`true`),
+`auto_open` (`true` — opens when a task starts in the current tab).
+
+### Compactions (`:PiCompactions`)
+
+The current session's compaction timeline, newest first: one row per compaction with its reason
+(`manual` / `threshold` / `overflow`), `before → after` occupancy, duration, cost and file counts.
+`<CR>` jumps to the chat block, `gp` shows the summary in a float, `d` diffs it against the previous
+compaction, `y` copies it, `r` re-runs it with the same focus, `q` closes, `?` shows the keys. It
+opens as a float by default (`compaction.panel.mode = "float"`, 100 × 22); `mode = "side"` puts it
+in the right column at `compaction.panel.order = 4`.
+
+## Statusline
+
+The statusline is pinned to the bottom of the prompt buffer, in three groups:
+`statusline.layout.left` / `.center` / `.right`. Each group is a list of built-in component names,
+literal separators (any other string), or custom component functions. A component with nothing to
+show is skipped **together with its separator**. The center group is centered and has priority: on
+a narrow window the left and right groups are truncated into what remains.
+
+The shipped groups are `left = { context, attention, queue, compaction }`, `center = { spinner }`,
+`right = { model, thinking }` (separated by two/three spaces), so a busy turn reads
+`63.9%/200k  ⏵ 1  󰏗 37k   ⠋ Working… 12s   claude-opus-4-6 󰌵 H`.
+| Component | Config keys (`statusline.components.*`) | Shows |
+| --- | --- | --- |
+| `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
+| `attention` / `queue` | `attention.icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`) / queued steer and follow-up messages |
+| `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
+| `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status |
+| `model` / `thinking` | `icon`, `provider = "ambiguous"` / `icon`, `colored = false`, `levels.<level>.{icon,text}` | Active model — `"ambiguous"` appends `[provider]` only when the id is served by several providers — and the active thinking level as a letter (`H`, `MIN`, `X`, `MAX`, or the off icon) |
+| `tokens` / `cache` / `cost` | `icon` each | Session token totals, prompt-cache read/write totals, cost (hidden at zero) |
+
+Custom components are `function(state)` returning a string, a `{ text, hl }` chunk, a list of
+chunks, or `nil` to hide — see [Usage → Statusline](usage.md#statusline).
+
+
+## History rendering
+
+### Messages
+
+Your own message blocks carry `labels.user_message` and a timestamp (`timestamp_format`, default
+`%b %-d, %H:%M` — locale month, day and time, no year) and are rendered as a **right-aligned
+box** (`user_message_align = "right"`), so the conversation reads top-down like a chat
+application. Two bounds keep the box readable:
+
+- `user_message_max_width` (`0.75`) — at most 75 % of the history width; a fraction (`<= 1`) or a
+  column count, `0` disables the cap (body lines wider than the cap word-wrap).
+- `user_message_min_width` (`24`) — a floor, so a two-word message does not collapse into a sliver.
+
+The text inside the box stays left-aligned; only the box hugs the right edge. Set
+`user_message_align = "left"` for the flush-left form. Both bounds are decided when a message is
+rendered, so a change applies to messages that arrive after it. The agent's text streams in below
+with `labels.agent_response`; system notices use `labels.system_error` / `labels.error`.
+
+### Thinking blocks
+
+A thinking block is a **single header line** with an inline preview of the content (truncated to the
+window), `labels.thinking` at its left. While the model streams the preview rolls; when it finishes
+it freezes to a head summary. `<Tab>` on the header expands the full text and collapses it again.
+Visibility is `show_thinking` (`true`) and `:PiToggleThinking` toggles it for the current session —
+a view setting only, nothing changes on the engine side.
+
+### Tool blocks
+
+Each tool call renders as a block: a header row with the tool's icon, name and input summary, a fold
+indicator (`▾` expanded, `▸` collapsed), then the indented input and output. A spinner animates on
+the header while the tool runs, and a finished call shows its duration (`Took 1.2s`) where the
+engine reports one.
+- **Inline tools** stay on one line however large the payload — `read` is the canonical case
+  (`read tools.lua (42 lines)`). Consecutive inline calls are grouped without blank lines.
+- **Full blocks** carry the payload: `bash`, `edit`, `write`, the search tools (`grep`, `find`,
+  `ls`), background-task tools, `codemode`, and anything without a dedicated renderer.
+- **Collapse thresholds** are per tool: `input_visible` / `output_visible` is how much input and
+  output survives collapsing (the rest becomes `+N lines` / `…N lines`). Shipped: `bash` and the
+  search tools 1/1, `edit` and `write` unlimited/0 (the diff *is* the input), background-task tools
+  1–2 / 6–12, `codemode` 1/3. `<Tab>` toggles a block. **Never folding**: `todo_write`
+  (`always_expanded`) and the inline sub-agent tools.
+- **Colours**: ANSI SGR sequences in tool output become real highlights; the escape bytes never
+  reach the buffer.
+
+### Turn markers
+
+`turn_separator` (`true`) inserts one extra blank line between turns — whitespace only, no rule.
+`turn_stats` (`true`) appends the run's generation speed to the completion marker as inline virtual
+text: `· 12s`, or `· 12s · 58 tok/s` when a rate is measurable. A run under a second gets no
+duration unless it also has a rate, and a run with no meaningful number gets no marker.
+### Startup block
+
+At the top of every conversation π² renders a startup block: what the session has loaded, grouped
+as `[Skills]`, `[Prompts]` and `[Extensions]` with source paths. It is always in the buffer and
+starts **collapsed** (`expand_startup_details = false`), so the first screen is the conversation.
+`<Tab>` on it expands it, as does `:PiToggleStartupDetails`.
+
+## Markdown rendering
+
+`render.engine` picks how assistant prose is drawn:
+
+| Value | What renders it |
+| --- | --- |
+| `"render-markdown"` (default) | [render-markdown.nvim](https://github.com/MeanderingProgrammer/render-markdown.nvim) — rendered headings, bullets, code-block chrome and links. π² only appends its `pi-chat-history` filetype to that plugin's active `file_types`; the rest of your configuration is untouched |
+| `"builtin"` | Treesitter markdown highlighting plus π²'s own drawing for tables, labels and tool blocks |
+
+render-markdown.nvim is therefore a dependency of the default configuration — add it to your plugin
+spec ([Getting started](getting-started.md#install)). If it is missing while
+`engine = "render-markdown"`, π² warns once and falls back to the built-in renderer, and
+`:checkhealth pi` names the mismatch.
+## Icons and highlights
+
+Every glyph comes from `labels.*`, so a different icon set means editing this table instead of
+patching renderers:
+
+| Key | Shipped glyph | Where it appears |
+| --- | --- | --- |
+| `user_message` | `` | Your message block |
+| `agent_response` | `󰚩` | Assistant text block |
+| `system_error` | `󱚟` | System notices |
+| `tool` | `󰻂` | Tool block fallback icon (common tools have their own) |
+| `tool_success` / `tool_failure` | `` / `` | Tool status |
+| `steer_message` / `follow_up_message` | `󰾘` / `󱇼` | Queued steering / follow-up message |
+| `vision_pending` | `󰈈` | Image being described by the vision fallback |
+| `thinking` | `󰟶` | Thinking block header |
+| `compaction` | `󰏗` | Compaction summary block |
+| `attachment` / `attachments` | `` / `` | One pending attachment / the attachments panel |
+| `error` | `` | Error block |
+
+Colours are highlight groups, not literals: `PiChatHistory*` for the history, `PiStatusLine*` for
+the statusline, `PiSessionsList*` for the session dots, `PiPanelTitle` for panel headers. The full
+table, with each group's default derivation, is [Highlight groups](highlight-groups.md).
+
+## Make it look like this
+
+The shipped three-column screen, written out. `require("pi").setup({})` gives you exactly this —
+the block is here as a copy-paste starting point rather than a scavenger hunt:
+
+```lua
+require("pi").setup({
+    layout = {
+        default = "side",
+        side = { position = "left", width = 0.55, full_tab = "always" },
+        float = { width = 120, height = 0.85, border = "rounded" },
+    },
+    sessions_list = { auto_open = true, position = "left", width = 0.2, order = 1 },
+    todo = { panel = { auto_open = true, open_with_chat = true, position = "right", width = 0.2, order = 2 } },
+    tasks_panel = { auto_open = true, open_with_chat = true, position = "right", width = 0.2, order = 3 },
+    compaction = { panel = { order = 4 } },
+    user_message_align = "right",
+    user_message_max_width = 0.75,
+    user_message_min_width = 24,
+    expand_startup_details = false,
+    show_thinking = true,
+    turn_separator = true,
+    turn_stats = true,
+    render = { engine = "render-markdown" },
+    statusline = {
+        layout = {
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
+            center = { "spinner" },
+            right = { "model", "   ", "thinking" },
+        },
+        components = {
+            compaction = { icon = false, countdown = "near", near = 80 },
+            thinking = { colored = false },
+        },
+    },
+})
+```
+
+From there the usual next edits are a different `layout.default` (float on a laptop screen), a
+pinned model ([Models & providers](models.md)), and your own entry keys ([Keymaps](keymaps.md)).

@@ -1,11 +1,11 @@
 /**
- * Auto session title generation (backend for pi.nvim's `title` config).
+ * Auto session title generation (backend for pi2.nvim's `title` config).
  *
  * pi itself does not name sessions: `session_info.name` in the .jsonl is only
  * written when someone calls setSessionName. This extension gives unnamed
  * sessions a display name by asking the session's own model for a short
  * title after the first turn, then persisting it with pi.setSessionName().
- * pi.nvim already routes the resulting session_info_changed into its
+ * pi2.nvim already routes the resulting session_info_changed into its
  * :PiSessions / :PiResume lists, so the name appears there with no extra
  * plumbing.
  *
@@ -18,15 +18,15 @@
  * inside turn_end would stall the agent loop between turns. The generation
  * is therefore fire-and-forget: the handler only schedules a microtask and
  * returns immediately. Progress is surfaced via ctx.ui.setStatus("pi-title")
- * — pi.nvim renders a spinner in the :PiSessions row while that key is
+ * — pi2.nvim renders a spinner in the :PiSessions row while that key is
  * set, and the spinner goes away when the name arrives (or the status is
  * cleared on failure).
  *
  * Config — options travel via the PI_NVIM_TITLE_FILE runtime file (JSON:
  * {"enabled":bool,"maxChars":number,"lang":string|null}) published by
- * pi.nvim's config.setup(); the process env is frozen at spawn but the file
+ * pi2.nvim's config.setup(); the process env is frozen at spawn but the file
  * is re-read on every turn_end, so live setup() calls apply immediately.
- * Outside pi.nvim the file is absent: the extension falls back to defaults.
+ * Outside pi2.nvim the file is absent: the extension falls back to defaults.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -43,7 +43,7 @@ const ENV_FILE = "PI_NVIM_TITLE_FILE";
 const STATUS_KEY = "pi-title";
 const STATUS_GENERATING = "generating";
 
-/** Defaults when the runtime file is absent (e.g. pi run outside pi.nvim). */
+/** Defaults when the runtime file is absent (e.g. pi run outside pi2.nvim). */
 const DEFAULT_MAX_CHARS = 40;
 /**
  * Floor for the title completion's maxTokens. Display length is still

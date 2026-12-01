@@ -1,5 +1,5 @@
 /**
- * Sub-agent tools for pi.nvim parent sessions.
+ * Sub-agent tools for pi2.nvim parent sessions.
  *
  * Observation tools (list/read) read the manifest + JSONL directly from disk.
  * Action tools tunnel through a silent host select (`__pi_subagent__`)

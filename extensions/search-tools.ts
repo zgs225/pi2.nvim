@@ -1,5 +1,5 @@
 /**
- * Search-tool steering (backend for pi.nvim's `search_tools` config).
+ * Search-tool steering (backend for pi2.nvim's `search_tools` config).
  *
  * pi's own bash tool advertises itself as `Execute bash commands (ls, grep,
  * find, etc.)`, and the dedicated grep/find/ls tools carry no
@@ -20,7 +20,7 @@
  *      run, however many turns reuse the options).
  *
  *      There is deliberately no registerTool for `bash`. `bg-tasks.ts`
- *      already overrides that tool, pi.nvim injects it first and
+ *      already overrides that tool, pi2.nvim injects it first and
  *      unconditionally, and pi refuses to load two extensions registering the
  *      same tool name (`Tool "bash" conflicts with …`) — the whole session
  *      then fails to start, so a second registration is not an option. What

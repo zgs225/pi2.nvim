@@ -63,9 +63,19 @@ Here's the part to understand before the rest of this section makes sense: **pi 
 
 In other words, **without a permission extension, there is no diff review**. The agent will apply edits directly, and you'll see them in the chat history as completed tool calls, not as reviewable diffs.
 
-If you want a drop-in, fully-featured solution, use my reference implementation: [**alex35mil/agentic-af/extensions/permission**](https://github.com/alex35mil/agentic-af/tree/main/extensions/permission). It is very similar to Claude Code's allow / ask / deny model with glob rules, per-tool argument matching, skill-derived allowances, bash argument splitting and redirection safety, and an auto-accept toggle.
+### Install the one that ships here
 
-If you'd rather roll your own, or just want to understand the protocol, here's a minimal pi extension that intercepts `edit` and `write` tool calls, routes them through pi2.nvim's diff review UI, and handles all response variants.
+[`contrib/permission/index.ts`](../contrib/permission/index.ts) is a self-contained ~115-line extension that does exactly this: every `edit` and `write` waits for the review pane. Copy it into pi's extensions directory and start a new session:
+
+```sh
+mkdir -p ~/.pi/agent/extensions/permission && cp contrib/permission/index.ts ~/.pi/agent/extensions/permission/index.ts
+```
+
+Run that from a checkout of this repository. pi loads any `<name>/index.ts` under `~/.pi/agent/extensions/`, so there is no config entry and no `setup()` change; delete the directory to go back to direct writes. [`contrib/permission/README.md`](../contrib/permission/README.md) lists what the extension tells the agent for each answer (accept, accept-with-modifications, reject, reject-with-notes). The exact same file is inlined below, so the protocol also stays readable on this page.
+
+The full-featured alternative is [**alex35mil/agentic-af/extensions/permission**](https://github.com/alex35mil/agentic-af/tree/main/extensions/permission) — an external project, very similar to Claude Code's allow / ask / deny model with glob rules, per-tool argument matching, skill-derived allowances, bash argument splitting and redirection safety, and an auto-accept toggle. Use it if you want policy rules; use the shipped file if you want the review pane and nothing else.
+
+Here is [`contrib/permission/index.ts`](../contrib/permission/index.ts) verbatim — the minimal case, and the reference for building your own:
 
 <details>
 <summary><strong>Minimal example</strong> — click to expand</summary>
@@ -188,7 +198,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-Drop that file into your pi extensions directory (usually `~/.pi/agent/extensions/<name>/index.ts`) and pi will load it on the next session. See the [pi extensions docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) for how extensions are discovered and registered.
+This is the file shipped at [`contrib/permission/index.ts`](../contrib/permission/index.ts) — paste it as `~/.pi/agent/extensions/permission/index.ts` (the `cp` command above does the same thing), and pi will load it on the next session. See the [pi extensions docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) for how extensions are discovered and registered.
 
 </details>
 

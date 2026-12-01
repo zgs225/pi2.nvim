@@ -1,5 +1,5 @@
 /**
- * Compaction control for pi.nvim (Gitea #127).
+ * Compaction control for pi2.nvim (Gitea #127).
  *
  * One bundled extension, four layers. This file implements all four plus the
  * owner/conflict detection, so the whole feature lives in ONE file:
@@ -24,7 +24,7 @@
  *
  * Compaction handlers chain last-wins: another loaded extension may replace our
  * summary. When a successful compaction reports `fromExtension` with
- * `details.engine !== "pi2"`, a DIFFERENT extension supplied it. pi.nvim then
+ * `details.engine !== "pi2"`, a DIFFERENT extension supplied it. pi2.nvim then
  * warns once per session and L2 stands down for the rest of the session; L1
  * cleaning and the L3 snapshot stay active (they cost nothing and keep the
  * state note correct). L4 is orthogonal to the summary — it edits the request
@@ -68,11 +68,11 @@
  *
  * ## Config
  *
- * `PI_NVIM_COMPACTION_FILE` points at a JSON file pi.nvim republishes on every
+ * `PI_NVIM_COMPACTION_FILE` points at a JSON file pi2.nvim republishes on every
  * `setup()` (shape: `lua/pi/compaction/extension.lua`). The process env is
  * frozen at spawn, the file is re-read on every compaction event, so a live
  * `setup()` applies without respawning pi (same pattern as extensions/todo.ts).
- * Outside pi.nvim the file is absent and the defaults below apply. This file
+ * Outside pi2.nvim the file is absent and the defaults below apply. This file
  * reads the `enabled`, `cleaner`, `checkpoint`, `state`, `prune` and `owner`
  * sections.
  */
@@ -156,12 +156,12 @@ const TEMP_PREFIXES = ["/tmp/", "/var/folders/", "/dev/shm/", "%temp%/"];
 /** pi's own artifacts: subagent transcripts, the subsession manifest, sessions. */
 const PI_ARTIFACT_SEGMENTS = ["subagent-artifacts"];
 const PI_ARTIFACT_NAMES = [".pi2-subsessions.json"];
-/** pi.nvim's own editor run files (`stdpath("run")/pi2nvim-*`). */
+/** pi2.nvim's own editor run files (`stdpath("run")/pi2nvim-*`). */
 const EDITOR_RUN_MARKER = "pi2nvim-";
 
 const FILE_LIST_BLOCK = /<read-files>[\s\S]*?<\/read-files>|<modified-files>[\s\S]*?<\/modified-files>/g;
 
-/** The L1 cleaner options, as published by pi.nvim. */
+/** The L1 cleaner options, as published by pi2.nvim. */
 interface CleanerSettings {
 	enabled: boolean;
 	max_read: number;
@@ -174,7 +174,7 @@ interface CleanerSettings {
 /** The languages the checkpoint summariser understands. */
 type CheckpointLanguage = "auto" | "english" | "conversation";
 
-/** The L2 checkpoint options, as published by pi.nvim. */
+/** The L2 checkpoint options, as published by pi2.nvim. */
 interface CheckpointSettings {
 	enabled: boolean;
 	model: string | null;
@@ -183,13 +183,13 @@ interface CheckpointSettings {
 	max_words: number;
 }
 
-/** The L3 post-compaction snapshot options, as published by pi.nvim. */
+/** The L3 post-compaction snapshot options, as published by pi2.nvim. */
 interface StateSettings {
 	enabled: boolean;
 	max_tokens: number;
 }
 
-/** The L4 tool-result pruning options, as published by pi.nvim. */
+/** The L4 tool-result pruning options, as published by pi2.nvim. */
 interface PruneSettings {
 	enabled: boolean;
 	/** Share of the model window that triggers a prune batch (0..1). */
@@ -198,7 +198,7 @@ interface PruneSettings {
 	min_turns: number;
 }
 
-/** The owner/conflict detection switch, as published by pi.nvim. */
+/** The owner/conflict detection switch, as published by pi2.nvim. */
 interface OwnerSettings {
 	detect: boolean;
 }
@@ -248,7 +248,7 @@ function defaultConfig(): CompactionRuntimeConfig {
 }
 
 /**
- * Positive integer with a fallback. pi.nvim clamps before writing, so this is
+ * Positive integer with a fallback. pi2.nvim clamps before writing, so this is
  * only the "someone edited the file by hand" guard; a rejected value keeps the
  * default instead of producing a summariser that asks for zero files.
  */
@@ -270,7 +270,7 @@ function optionalString(value: unknown): string | null {
 }
 
 /**
- * Clamp a hand-edited integer into `[min, max]`. pi.nvim publishes already
+ * Clamp a hand-edited integer into `[min, max]`. pi2.nvim publishes already
  * normalized values, so this only guards a config file edited on disk.
  */
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
@@ -307,7 +307,7 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
 
 /**
  * Re-read the runtime config file. A missing, unreadable or unparsable file is
- * NOT an error (pi.nvim may not be running, or the file may be caught
+ * NOT an error (pi2.nvim may not be running, or the file may be caught
  * mid-rewrite): every key falls back to its default independently.
  */
 function readConfig(): CompactionRuntimeConfig {
@@ -1110,7 +1110,7 @@ const TODO_TOOL_NAME = "todo_write";
 const TODO_CHECKPOINT_TYPE = "pi2-todo";
 /** `extensions/bg-tasks.ts`: the custom (message) entries it pushes. */
 const BG_TASK_TYPE = "pi2_bg_task";
-/** pi.nvim's sub-session manifest, next to the session files. */
+/** pi2.nvim's sub-session manifest, next to the session files. */
 const SUBSESSION_MANIFEST = ".pi2-subsessions.json";
 
 /**
@@ -1364,7 +1364,7 @@ interface SubagentRow {
 }
 
 /**
- * Rows of `.pi2-subsessions.json` next to the session file (the manifest pi.nvim
+ * Rows of `.pi2-subsessions.json` next to the session file (the manifest pi2.nvim
  * keeps per workspace): active children, plus completed/failed ones whose report
  * the parent has not collected yet. A missing/unreadable manifest is just "no
  * sub-agents" — never an error.

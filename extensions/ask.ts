@@ -1,6 +1,6 @@
 /**
  * The `ask` tool: a bounded set of multiple-choice questions the model blocks
- * on, answered by the human in the pi.nvim UI.
+ * on, answered by the human in the pi2.nvim UI.
  *
  * Wire protocol (TS ↔ lua/pi/ui/ask.lua, both sides must stay in sync):
  *
@@ -18,12 +18,12 @@
  *
  * Config travels via the PI_NVIM_ASK_FILE runtime file
  * ({"enabled","max_questions","max_options","allow_free_text","timeout_ms"})
- * published by pi.nvim's config. The process env is frozen at spawn, but the
+ * published by pi2.nvim's config. The process env is frozen at spawn, but the
  * file is re-read on every tool call and every before_agent_start event, so
  * live setup() calls apply immediately (same pattern as extensions/todo.ts).
- * Outside pi.nvim the file is absent and the defaults apply.
+ * Outside pi2.nvim the file is absent and the defaults apply.
  *
- * `details` is what the pi.nvim renderer and the tests read:
+ * `details` is what the pi2.nvim renderer and the tests read:
  * `{ questions, answers, cancelled, degraded? }`.
  */
 
@@ -107,7 +107,7 @@ interface HostResult {
 }
 
 /**
- * Read the pi.nvim-published options. Mirrors extensions/todo.ts:72-99: a
+ * Read the pi2.nvim-published options. Mirrors extensions/todo.ts:72-99: a
  * missing or corrupt file falls back to the defaults, and every field is
  * type-checked before it is trusted.
  */

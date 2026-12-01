@@ -1,4 +1,4 @@
-# CI gates for pi.nvim.
+# CI gates for pi2.nvim.
 #
 # Lives under .github/workflows/ and is executed by GitHub Actions ONLY. The
 # canonical Gitea instance (git.yuez.me) is this repo's issue tracker — see

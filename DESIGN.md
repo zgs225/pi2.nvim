@@ -1,351 +1,530 @@
-# π.nvim — Visual Design Specification
+# π² — Visual Design Specification
 
-> **Quiet hierarchy** — let color and whitespace speak; never draw a border
-> that doesn't carry information.
+> **Quiet hierarchy.** A conversation is read, not scanned like code. The screen
+> should not announce its own machinery: differentiation comes from colour
+> temperature, indentation and rhythm, not from boxes around everything.
 >
-> A chat UI is read, not scanned like code. The design goal is the same as
-> good book typography: the reader should never notice the design, only the
-> content. Differentiation comes from color temperature and rhythm, not from
-> box-drawing characters or structural glyphs.
+> A chat log is a sequence of voices. π² gives each voice one visual weight, and
+> spends structure only where it buys legibility.
+
+This document is the visual contract behind `lua/pi/ui/`. It states intent and the
+rules that follow from it; the exact key list and option semantics live in
+[Interface](doc/ui.md) and [Configuration](doc/configuration.md), and the full
+highlight table is [Highlight groups](doc/highlight-groups.md). Every metric and
+option named here is readable from the `lua/pi/config.lua` defaults; highlight
+names are the ones defined in `lua/pi/ui/highlights.lua`.
 
 ---
 
-## 0 · Design Principles
+## 1 · Principles
 
 | # | Principle | What it means in practice |
-|---|-----------|--------------------------|
-| 1 | **Color over chrome** | Role identification via foreground color on text, not via rails, borders, or structural symbols. Three role hues + one semantic hue. |
-| 2 | **Whitespace over lines** | Turn boundaries are extra blank lines, never drawn rules. The eye reads a pause; it doesn't parse a glyph. |
-| 3 | **One weight per role** | User = colored text. Agent = default text. Tool = muted + indented. Thinking = muted + italic + indented. No two roles share the same visual weight. |
-| 4 | **Silence is the default** | Successful tools show no footer. Completed inline tools fade. The spinner lives only on the active line. |
-| 5 | **Icons from one family** | Every glyph is a Nerd Font icon from `config.labels`. No emoji. No mixed sets. |
+|---|-----------|---------------------------|
+| 1 | **Silence is the default** | Nothing announces itself: no success banner, no idle animation, no persistent spinner. Silence means it worked. |
+| 2 | **Colour goes on text** | Role is carried by foreground colour; no block is framed. The only drawn frame is the error rail (§7.2). |
+| 3 | **Whitespace is the separator** | Turns are divided by an extra blank line, never by a rule or a glyph. |
+| 4 | **One weight per voice** | User, agent, tool, thinking, system. No two voices share the same weight. |
+| 5 | **Finished work yields the screen** | A successful tool has a blank footer; a finished turn is one muted marker. Neither competes with what comes next. |
+| 6 | **Derive, never hardcode** | Every UI colour is resolved from the active colorscheme through `nvim_get_hl`. |
+| 7 | **One glyph family** | Nerd Font icons from `labels.*`, plus a small fixed vocabulary of state marks. No emoji, no mixed sets. |
+
+The hierarchy they produce:
+
+```
+loud     error rail · role icons · tool header
+medium   user body · agent prose
+quiet    tool body · thinking · timestamps · metadata
+silent   successful tools · turn gaps · panel chrome
+```
 
 ---
 
-## 1 · Color System
+## 2 · Screen geometry
 
-All colors derive from the user's colorscheme via `nvim_get_hl`. No hardcoded hex.
+### 2.1 Three ways to occupy the editor
 
-### 1.1 The Palette — 3 Role Hues + 1 Semantic
+| Mode | Shape | Defaults |
+|------|-------|----------|
+| **side** | A column of the tab: chat plus the side panels docked around it | `layout.side.width = 0.55`, `position = "left"` |
+| **float** | A centred vertical stack over the editor: history, prompt, attachments | `layout.float.width = 120`, `height = 0.85`, `border = "rounded"` |
+| **zen** | A full-screen dimmed backdrop with one centred prompt column | `zen.width` → `textwidth` → `80` |
+
+Any size below `1` is a fraction of the available space; `>= 1` is columns or
+lines. In **side** mode the agent owns the tab: `layout.side.full_tab = "always"`
+(the default) takes over any single-window tab, and the buffer it borrowed comes
+back when the agent hides. A tab with several windows is not taken over — the
+session opens its own tab. The chat column absorbs whatever the side columns
+leave, and the side columns shrink proportionally (never above 40 % of the width,
+never leaving the chat below 40 columns). `"never"` keeps the split layout, with
+the chat on the `position` edge and the editor keeping the rest.
+
+### 2.2 The three-column workspace
 
 ```
-┌─────────────┬──────────────────┬─────────────────────────────────────┐
-│ Hue         │ Source           │ Applied to                          │
-├─────────────┼──────────────────┼─────────────────────────────────────┤
-│ user        │ Title.fg         │ User icon + indented user body text │
-│ agent       │ Function.fg      │ Agent icon + tool header + spinner  │
-│ thinking    │ Special.fg       │ Thinking header + body (italic)     │
-│ error       │ DiagnosticError  │ Error rail + error text             │
-├─────────────┼──────────────────┼─────────────────────────────────────┤
-│ muted       │ Comment.fg       │ Timestamps, tool body, fold glyph   │
-│ body        │ Normal.fg        │ Agent prose (the default voice)     │
-└─────────────┴──────────────────┴─────────────────────────────────────┘
++-----------------+------------------------------------+------------------+
+| sessions        | chat column                        | todo    (2)      |
+|                 |                                    +------------------+
+| order 1         |  history     (pi-chat-history)     | tasks   (3)      |
+| width 0.2       |  prompt      (pi-chat-prompt)      |                  |
+|                 |  attachments (pi-chat-attachments) |                  |
+|                 |  width 0.55                        | width 0.2        |
++-----------------+------------------------------------+------------------+
+     left column                 chat                      right column
 ```
 
-### 1.2 The Rule
+- The chat column is three stacked panels. `history` is read-only; `prompt` grows
+  between 5 and 15 rows; `attachments` exists only while images are pending.
+- A side column exists only while at least one panel holds it. Closing a panel
+  gives its width back to the chat column.
+- **Column width belongs to the first panel in that column** (lowest `order`):
+  sessions owns the left column, todo owns the right one. Below that first
+  panel, the column's height is shared proportionally.
+- `order` decides stacking, not position: `sessions_list = 1`, `todo = 2`,
+  `tasks = 3`, `compaction = 4`. That is why the plan sits above the background
+  tasks on the right.
+- Side panels are windows on shared buffers with stable filetypes (`pi-sessions`,
+  `pi-todo`, `pi-tasks`, `pi-compactions`), so user autocmds and per-buffer keys
+  have a durable target.
 
-**Color goes on text, not on structure.** The user's message body is colored
-with `Title.fg` — the same hue as their icon — and indented two columns, so
-indent + color together mark it as quoted input. The agent's prose stays
-`Normal.fg`, flush-left — the absence of color and indent IS the signal that
-this is the primary content.
+### 2.3 Window furniture
 
-Tool bodies use `Comment.fg` (muted) — they are subordinate actions, not
-content to read. Thinking uses `Special.fg` italic — a distinct hue that says
-"internal, skippable."
-
-### 1.3 Role Icons (colored foreground, no fill)
-
-Each message type leads with a Nerd Font icon tinted in its role hue — a
-small colored marker, never a filled pill. The icon + timestamp sit on one
-line; the message body follows after a breathing blank line.
-
-- **User icon**: `fg = Title.fg`, bold
-- **Agent icon**: `fg = Function.fg`, bold
-- **Error icon**: `fg = DiagnosticError.fg`, bold
-
-There are **no filled-background elements** in the history buffer. Role is
-carried by the icon color and (for the user) the body text color. Everything
-is foreground-only.
+- **Winbars (side).** History is titled `π`; the prompt is `prompt`, switching to
+  `bash` while the prompt starts with `!` and to the attention styling while a
+  blocking request is pending; attachments are `attached`. The history title also
+  carries the git worktree badge and branch when the session lives in one.
+  Titles are centred; the bar behind them is the window background, not a
+  coloured strip.
+- **Float borders.** One rounded border, one centred title per window. The same
+  three titles, the same highlight family. `layout.float.border`, `dialog.border`
+  and `diff_review.border` ship with the same value, so dialogs and π² windows
+  never disagree about their edge.
+- **Zen.** The backdrop is a full-screen float painted `PiZenBackdrop`; the prompt
+  is a centred column painted `PiZen`, `height = full screen`, width from
+  `zen.width`. Nothing else is visible.
 
 ---
 
-## 2 · Message Rendering
+## 3 · Side panels
 
-### 2.1 User Message
+### 3.1 One shell for the side panels
 
-```
- [icon]  Jul 24 2026, 21:41
-
-  I need you to refactor the auth module to use JWT tokens
-  instead of session cookies.
-```
-
-- Icon line: role-colored icon (`Title.fg`) + timestamp (muted)
-- Blank line (breathing room between header and body)
-- Body text: **2-space indented** and tinted **Title.fg** (`PiUserBody`)
-- Indent + color together mark this as quoted user input, subordinate to the
-  agent's flush-left prose
-
-### 2.2 Agent Response
+`:PiTodo`, `:PiTasks` and `:PiCompactions` are the same container, so the right
+edge reads as one column rather than three private layouts.
+`lua/pi/ui/panel_header.lua` owns the grammar. The sessions list reuses the row
+grammar below (two-space indent, dot, name) but not the title shell: its name
+lives in the float title, so its first row starts the list. The shell has a
+fixed shape:
 
 ```
- [icon]  Jul 24 2026, 21:41
-
-I'll look at the auth module now. Let me read the current
-implementation first.
+(blank)
+  󰝖 Todo · 2/5 completed        ← title: 2-space indent, icon, name · metric
+  ? help · q close              ← optional hint, same dim group
+(blank)
+  ✓ Fix the failing spec        ← rows, same 2-space indent
+  ◐ Run the test suite
+  ○ Update the changelog
 ```
 
-- Icon line: role-colored icon (`Function.fg`) + timestamp (muted)
-- Blank line
-- Body text: **Normal.fg**, flush-left (the default — no decoration needed)
-- Completion: `  · 7s` as virtual text on last prose line (muted)
+- The whole header is `PiPanelTitle`: the comment colour, not bold. Chrome
+  recedes; rows carry the emphasis.
+- The metric is the panel's own: progress fraction, running/finished split, or
+  record count. The grammatical frame `Name · metric` is shared.
+- **Empty states are content, not chrome.** A panel with nothing to show keeps
+  its title and renders a centred block: a headline (window text colour, no
+  highlight), one quieter line explaining *why*, then the one key worth pressing
+  after a blank line. The layout is owned by the shell; the copy is owned by the
+  panel because the reason differs. Narrow panels degrade in that order —
+  hint, then detail, then a bare headline — never by dropping the title or
+  wrapping a centred line.
 
-### 2.3 Turn Separation
+### 3.2 Sessions
 
-```
-  [end of agent response]
-                              ← blank line (normal spacing)
-                              ← blank line (turn_separator adds this)
- [user icon]  Jul 24 2026, 21:43
-```
+Rows are a status dot, then the name:
 
-When `turn_separator = true` (default), an **extra blank line** is inserted
-between turns. No drawn line, no dots, no symbols. Just whitespace — the
-typographic equivalent of a paragraph break vs a section break.
+- `●` live, `◌` dormant.
+- Blink is a two-phase alternation with `PiSessionsListDotDim`: busy (yellow),
+  done (green, finished while you were elsewhere), error (red). Compacting has
+  its own phase, idle is steady comment-coloured, a dead process is steady red.
+- The current tab's own dot is painted in the agent colour
+  (`PiSessionsListCurrent`), not marked by a glyph: "you are here" is a
+  position, not a state.
+- Sub-sessions are indented rows under their parent; worktree groups get a
+  header row (`󰙅 name · ~/path`) that separates rather than decorates.
+
+### 3.3 Todo, tasks, compactions
+
+- **Todo:** `✓` completed (green), `◐` the single in-progress item (warning
+  hue), `○` pending (muted). The in-progress row is the only one allowed to draw
+  the eye.
+- **Tasks:** same dots as sessions — `●` running (info hue) with a spinner and a
+  live clock, `◌` for every terminal state (ok / error / warn). Running first,
+  then newest finished.
+- **Compactions:** newest first; one row per compaction with reason, occupancy
+  change, duration and cost. It ships as a float (100 × 22) because it is a
+  record you consult, not a column you watch; `mode = "side"` docks it at
+  `order = 4`.
 
 ---
 
-## 3 · Tool Blocks
+## 4 · The conversation surface
 
-### 3.1 Expanded
+### 4.1 Rhythm
+
+- One blank line separates a block's own parts; an **extra** blank line separates
+  turns (`turn_separator = true`). No rule, no dots, no heading glyph.
+- A block never ends with two blank lines: the next block detects the trailing
+  gap and adds none of its own.
+- Streaming never grows a thinking block vertically. Only tool output and prose
+  append rows while a turn runs.
+
+### 4.2 User message
+
+Default `user_message_align = "right"` — the message is a **box flush right**,
+like a chat application, with the text left-aligned inside it:
 
 ```
-▾ [icon] bash
+                                    [icon]  Jul 24 2026, 21:41
+
+                                    I need you to refactor the auth module
+                                    to use JWT tokens instead of session
+                                    cookies.
+```
+
+- The label is the box header: icon in `PiUserMessageLabel` (Title.fg, bold),
+  timestamp in `PiMessageDateTime` (Comment.fg), then an optional steer or
+  follow-up mark.
+- Body text is `PiUserBody` (Title.fg) — the user's own hue — and is word-wrapped
+  to the box. The box hugs its longest line, bounded by
+  `user_message_max_width` (default `0.75` of the history text width, so prose
+  lands near a comfortable measure) and floored by `user_message_min_width`
+  (default `24`). A short message stays a short box; it does not stretch to the
+  cap.
+- One column of right margin guarantees the padding can never wrap into a phantom
+  continuation line. Neovim cannot right-align a buffer line, so the padding is
+  written into the buffer and re-rendered when the window width changes.
+- `user_message_align = "left"` restores the flush-left form: the same label and
+  a two-space indented body, with no box and no resize tracking.
+
+### 4.3 Agent response
+
+```
+[icon]  Jul 24 2026, 21:41
+
+I'll look at the auth module now. Let me read the current implementation
+first.  · 12s · 58 tok/s
+```
+
+- Label in `PiAgentResponseLabel` (Function.fg, bold) plus the same muted
+  timestamp. Body is `Normal.fg`, flush-left: the default foreground *is* the
+  primary voice, so it needs no decoration.
+- Completion is virtual text on the last prose line — `· 12s`, plus `· 58 tok/s`
+  when a rate is measurable. A run under a second with nothing to measure adds
+  nothing; aborted and errored turns paint the marker `PiAborted` / `PiError`
+  instead of the muted colour.
+- Assistant prose is the markdown layer: headings, bullets, fenced code and links
+  are drawn by `render.engine` (`render-markdown` by default, `builtin` as the
+  treesitter fallback). π² draws tables, labels and tool blocks itself either
+  way.
+
+### 4.4 Thinking
+
+A thinking block is **one line**, not a paragraph:
+
+```
+[icon] Thought for 4s  There are two windows named "nvim"; the wezterm one is active.
+```
+
+- While streaming, the header shows `Thinking…` with a rolling tail preview as
+  end-of-line virtual text; when the turn moves on it freezes to
+  `Thought for 4s` (or plain `Thought` on replay without timing).
+- Header: `PiThinking` (Special.fg, italic). Preview: `PiThinkingPreview`
+  (Comment.fg, italic). `<Tab>` expands the full text and collapses it again.
+- The distinct hue plus italic says "internal, skippable" without any structural
+  marker. Hiding it entirely is `show_thinking = false` / `:PiToggleThinking`.
+
+### 4.5 Startup block
+
+At the top of every conversation, π² opens with a welcome line (the agent
+icon, one sentence, and the `@file` / `/command` affordances in their own
+groups) and a one-line summary of what the session loaded. Expanded, it lists
+`[Skills]`, `[Prompts]` and `[Extensions]` with source paths. The block is
+`PiStartupDetail` (Comment.fg), with errors in `PiStartupError` and the expand
+hint in `PiStartupHint`. It starts collapsed (`expand_startup_details = false`),
+so the first screen is the conversation; `<Tab>` opens it.
+
+### 4.6 Attachments
+
+Pending images live in their own panel under the prompt, not in the prompt
+text. Each row is `PiAttachmentIcon` (Comment.fg), `PiAttachmentFilename`
+(Normal.fg), then the size in `PiAttachmentSize` (Comment.fg). A message that
+carried images shows a muted `PiMessageAttachments` line under its body.
+
+---
+
+## 5 · Tool blocks
+
+### 5.1 Header grammar
+
+```
+▾ 󰆍 bash  xdotool search --name "nvim"
   xdotool search --name "nvim"
-
   39845891
   48234500
 ```
 
-- Header: fold glyph (Comment.fg) + icon + name (Function.fg bold)
-- The icon is **per-tool**: each tool name maps to its own Nerd Font glyph
-  (e.g. `bash`→terminal, `read`→file, `edit`→pencil, `write`→save), with
-  `config.labels.tool` as the fallback for unknown tools. The mapping lives
-  in `tools.lua` (`TOOL_ICONS`, by codepoint) and is not user-configurable.
-- Body: 2-space indent (virtual text) + Comment.fg
-- Input: regular weight
-- Output: **italic** (texture shift distinguishes result from command)
-- Optional: subtle background from CursorLine.bg (when terminal is opaque)
-- No footer on success. Error footer in DiagnosticError.fg.
+- Fold glyph first (`▾` open, `▸` closed) in `PiToolBorder` — a UI control, so it
+  recedes. Then the tool's own icon, then the name and a flattened input summary.
+- Name and icon are `PiToolHeader` (Function.fg, bold); while the tool runs a
+  spinner in `PiToolRunning` is appended to the header. The per-tool icon table
+  (`TOOL_ICONS` in `lua/pi/ui/chat/tools.lua`) is not user-configurable;
+  `labels.tool` is the fallback for tools without a dedicated glyph.
+- Status and duration (`Took 1.2s`) render as header virtual text in
+  `PiToolStatus` (Comment.fg, italic). On success the footer is a blank line —
+  structure and breathing room, not a message; a failed tool puts its status on
+  the footer in `PiToolError`.
 
-### 3.2 Collapsed
+### 5.2 Body
+
+- Two-column indent, painted with the shared `PiToolBody` background
+  (CursorLine.bg when the terminal has an opaque background). The background runs
+  from header to footer so a block reads as one container without a border.
+- Input is `PiToolCall` — **normal text colour**: the call is the agent's action
+  and the thing you are meant to read.
+- Output is `PiToolOutput` — Comment.fg, **italic**. Italic is the lightest
+  possible differentiation: regular means command, italic means echo.
+- Collapsed payload becomes `+N lines` / `…N lines` in `PiToolCollapsed`
+  (Comment.fg, italic). Thresholds are per renderer (`input_visible` /
+  `output_visible`); `todo_write` sets `always_expanded` and never folds.
+- ANSI SGR in tool output is converted to real highlights (`PiAnsi*`) at priority
+  300, above `PiToolOutput`/`PiBashOutput` (200) and treesitter. Escape bytes
+  never reach the buffer.
+
+### 5.3 Inline tools
+
+A tool with no payload worth a block stays on **one line**, at any size:
 
 ```
-▸ [icon] bash  xdotool search --name "nvim"…
+  󰈔 read  lua/pi/config.lua (42 lines)
 ```
 
-### 3.3 Inline (completed)
+Consecutive inline calls are grouped without blank lines, and a successful call
+keeps its accent — the line is short, the status mark is gone, and there is
+nothing to recede. A failed inline call repaints its icon and name with
+`PiToolError` and appends the failure mark.
 
-```
-  [icon] read  lua/pi/config.lua  (42 lines)
-```
+### 5.4 Diffs and code
 
-Icon + name fade to Comment.fg after completion. Only running tools stay
-accent-colored.
+`edit` and `write` render the change itself — the diff is the input, so those
+renderers keep it expanded (`input_visible` unlimited, `output_visible = 0`).
+Added and removed lines use `PiDiffAdd` / `PiDiffDelete` (linked to the
+colorscheme's diff groups), line numbers are `PiDiffLineNr` (Comment.fg), and the
+`+` / `-` signs take a semantic colour resolved from `diffAdded` / `GitSignsAdd`
+and their removal counterparts, so a theme change flows through.
+
+### 5.5 Exceptions that earn extra structure
+
+- `todo_write` renders its checklist in the block and never collapses.
+- Sub-agent tools render a tree of one-line children (`├─ ✓ name`) rather than
+  nested payloads.
+- `ask` renders question chips and answered rows (`PiAskHeader`, `PiAskOption`,
+  `PiAskAnswer`, `PiAskCancelled`) because the block is a record of a decision.
+- Direct bash (`!`) is not a tool call: it is a shell exchange, with
+  `PiBashHeader` on the command and `PiBashOutput` on the result.
 
 ---
 
-## 4 · Thinking Blocks
+## 6 · Statusline
+
+The statusline is the **bottom line of the prompt buffer**, pinned there by
+padding virtual lines, so it sits directly under what you type and above the
+editor's own statusline. It is composed in three groups:
 
 ```
-[icon] Thought for 4s
-  There are two windows with "nvim" in the name.
-  The wezterm window is 39845891 (active).
+63.9%/200k  󰵚  󰏗 37k        ⠋ Working… 12s        claude-opus-4-6 󰌵 H
+└──────────── left ────────┴──── center ────┴──────── right ────────┘
 ```
 
-- Header: flush-left, Special.fg italic
-- Body: 2-space indent, Special.fg italic
-- The distinct hue (pink/mauve/orange depending on colorscheme) + italic
-  creates immediate "this is internal monologue" recognition
+- **Left** carries session state: `context`, `attention`, `queue`, `compaction`.
+- **Centre** carries the live turn: `spinner` — frame, status verb, elapsed time
+  and a thinking suffix. It has priority; on a narrow window the left and right
+  groups are truncated into what remains.
+- **Right** carries identity: `model`, then `thinking` level.
+- A component with nothing to say is skipped **together with its separator**, so
+  the line never shows dangling gaps. Separators are ordinary strings in the
+  layout list, which makes the spacing configurable with the same list.
+- Every component is optional and reorderable; `tokens`, `cache` and `cost` are
+  available without being shipped in the default layout.
+- Transient notices use the centre instead of replacing the line: the
+  `Press <Esc> again to abort` hint (`PiAbortHint`) and the `Aborted`
+  confirmation (`PiAborted`). Context and cost colour through
+  `PiStatusLineWarning` / `PiStatusLineError` at their configured thresholds.
+
+The spinner belongs to the statusline, not to the history: there is no second
+busy indicator floating over the conversation.
 
 ---
 
-## 5 · Error Blocks
+## 7 · Interstitials and exceptions
+
+### 7.1 Compaction
 
 ```
-▌ [icon] RPC connection lost: process exited unexpectedly
-▌ Stack trace:
+────── 󰏗 compacted · 142k → 38k · threshold · 2.4s ──────
+```
+
+Centred and dash-delimited in `PiCompactionText` (Comment.fg, italic) — the only
+centred element in the history, because it is an event between messages rather
+than a message. `<Tab>` expands the summary; metadata rows are
+`PiCompactionMeta` (dim italic), failure rows `PiCompactionWarn`. A collapsed
+block still shows its hint (`PiCompactionHint`).
+
+### 7.2 Errors: the one rail
+
+```
+▌ 󱚟 RPC connection lost: process exited unexpectedly
 ▌   at Rpc._on_close (rpc.lua:142)
 ```
 
-- `▌` left-half-block rail in DiagnosticError.fg
-- This is the **only** structural element in the entire design
-- Justified: errors must break the visual flow; color alone isn't enough
-  during fast scrolling
-- Long lines are hard-wrapped to the history window width so every screen
-  line is a buffer line carrying the rail; a soft wrap would leave
-  continuation lines rail-less at column 0 and break the block apart
+`▌ ` in `PiErrorRail` (DiagnosticError.fg) is the only frame in the design.
+Errors must break the flow, and colour on text alone can be missed while
+scrolling. Error lines are hard-wrapped to the history width so every screen line
+is a buffer line carrying the rail; a soft wrap would leave continuation lines
+rail-less at column 0 and split the block apart.
+
+Tool errors stay inside their block (`PiToolError`, red italic). System notices
+use `PiSystemErrorIcon` and the same rail. Warnings and notes are one muted line
+(`PiWarning`, `PiSystemNote`) — they inform without interrupting.
 
 ---
 
-## 6 · Compaction
+## 8 · Floats and dialogs
 
-```
-────── [icon] compacted · 142k tokens ──────
-```
-
-- Centered, dash-delimited, Comment.fg italic
-- The only centered element — signals "interstitial event, not a message"
-
----
-
-## 7 · Status Spinner (pinned bottom overlay)
-
-```
-                  [spinner]  verb… 27s · [thinking icon]
-```
-
-- Rendered as a **borderless floating window pinned to the bottom row** of the
-  history viewport (`relative="win"`, `row = win_height - height`). Because the
-  position is viewport-relative, it stays glued to the bottom — directly above
-  the prompt panel — regardless of where the history is scrolled.
-- The spinner line is **horizontally centered** within the history width.
-- Spinner + verb: `PiBusy` (Function.fg bold); time: `PiBusyTime` (Comment.fg);
-  thinking suffix: `PiThinking` (Special.fg italic).
-- The pending steer/follow-up queue is rendered in the same overlay, left-aligned
-  above the spinner row.
-- The overlay is torn down automatically when there is no active status and no
-  pending queue, and on `chat:clear()` (session switch).
+- **Geometry.** The shipped style is one rounded border and a centred title. A
+  dialog's size is capped by `dialog.max_width` / `max_height` (`0.8` of the
+  editor by default). A float never covers the editor edge to edge unless it is
+  zen.
+- **Ask.** The questionnaire is a float with a header line, option rows and
+  chips for answered questions; the cursor marker (`> `) and the label share
+  `PiAskOption`. State is carried by colour and glyph (`■` answered, `✓` in the
+  history block, `⊘` cancelled), not by a second border.
+- **Diff review.** Two panes, each with its own winbar: `CURRENT:` on the left
+  (`PiDiffWinbarCurrent`) and `PROPOSED:` on the right
+  (`PiDiffWinbarProposed`), the path after both, key hints in
+  `PiDiffWinbarHint`. Review notes are a sign plus virtual text
+  (`PiDiffReviewNote`), so the note lives on the line it talks about.
+- **Session stats.** The `:PiSessionStats` dashboard uses `PiToolHeader` for its
+  section headers, `Comment` for labels, and `PiStatsBar` for bars — it borrows
+  the history's language instead of inventing a second one.
 
 ---
 
-## 8 · Highlight Groups
+## 9 · Colour system
 
-```
-┌─────────────────────────┬───────────────────────────────────────────┐
-│ Group                   │ Definition                                │
-├─────────────────────────┼───────────────────────────────────────────┤
-│ PiUserMessageLabel      │ fg=Title.fg bold (user role icon)         │
-│ PiUserBody              │ fg=Title.fg (indented user body text)     │
-│ PiAgentResponseLabel    │ fg=Function.fg bold (agent role icon)     │
-│ PiSystemErrorIcon       │ fg=DiagnosticError.fg bold (error icon)   │
-│ PiToolHeader            │ fg=Function.fg bold                       │
-│ PiToolBorder            │ fg=Comment.fg (fold glyph ▾/▸)           │
-│ PiToolBody              │ bg=CursorLine.bg (optional, subtle)       │
-│ PiToolCall              │ fg=Comment.fg (input text)                │
-│ PiToolOutput            │ fg=Comment.fg italic (output text)        │
-│ PiToolRunning           │ fg=Function.fg (spinner on header)        │
-│ PiToolInlineDone        │ fg=Comment.fg (faded completed inline)    │
-│ PiToolError             │ fg=DiagnosticError.fg italic              │
-│ PiThinking              │ fg=Special.fg italic                      │
-│ PiErrorRail             │ fg=DiagnosticError.fg (▌ on errors)      │
-│ PiError                 │ fg=DiagnosticError.fg                     │
-│ PiBusy                  │ fg=Function.fg bold (status spinner)      │
-│ PiBusyTime              │ fg=Comment.fg (elapsed time)              │
-│ PiMessageDateTime       │ fg=Comment.fg                             │
-│ PiCompactionText        │ fg=Comment.fg italic                      │
-└─────────────────────────┴───────────────────────────────────────────┘
-```
+### 9.1 Derivation
 
----
+All groups are computed from the active colorscheme at load time and defined with
+`default = true`, so a user's own `Pi*` definition always wins. On `ColorScheme`
+π² clears the groups it defined as defaults and rebuilds them, which is what lets
+a theme switch repaint π² even on colorschemes that do not `:highlight clear`.
+`VimEnter` runs the same pass. No π² highlight group hardcodes a colour; the only
+literal palette is the xterm fallback in `lua/pi/ui/chat/ansi.lua`, used when a
+16-colour SGR code has no matching theme group.
 
-## 9 · Visual Hierarchy
+### 9.2 The palette
 
-```
-┌────────────────────────────────────────────────────────────────────┐
-│ Weight │ Type             │ Treatment                                │
-├────────┼──────────────────┼──────────────────────────────────────────┤
-│ LOUD   │ Error            │ ▌ rail + error color                     │
-│        │ Role icons       │ Colored fg icon per role (turn anchors)  │
-│        │ Tool header      │ Function.fg bold + per-tool icon         │
-│ MEDIUM │ User body        │ Title.fg colored text + 2-space indent   │
-│        │ Agent prose      │ Normal.fg flush-left (default = primary) │
-│ QUIET  │ Tool body        │ Comment.fg + indent                      │
-│        │ Thinking         │ Special.fg italic + indent               │
-│        │ Timestamps/meta  │ Comment.fg                               │
-│ SILENT │ Completed inline │ Comment.fg (faded)                       │
-│        │ Turn gap         │ Extra blank line (invisible)             │
-└────────┴──────────────────┴──────────────────────────────────────────┘
-```
+| Hue | Source | Applied to |
+|-----|--------|------------|
+| user | `Title.fg` | user icon, user body, history winbar title |
+| agent | `Function.fg` | agent icon, tool header, spinner, command |
+| thinking | `Special.fg` | thinking header and expanded body |
+| error | `DiagnosticError.fg` | error icon, rail, tool error, error text |
+| warning | `WarningMsg.fg` | abort hint, warn-level statusline, compaction failure |
+| muted | `Comment.fg` | timestamps, tool body/output, fold glyphs, panel chrome |
+| body | `Normal.fg` | agent prose, tool call input |
+
+Three role hues plus two semantic hues. There is no fourth accent: if a new
+element needs one, it is probably a role that should reuse an existing hue.
+
+### 9.3 The rule
+
+- **User text is coloured; agent text is not.** The user's message is quoted
+  input, so it carries their hue. The agent's prose is the primary content, so it
+  keeps the default foreground.
+- **Tool input is normal, output is muted italic.** The command is the action;
+  the result is an echo you consult.
+- **Completion is silent, not recoloured.** A completed inline tool keeps its
+  accent and loses its status mark; a successful block gets a blank footer; a
+  finished turn's marker is muted.
+- **One background, one purpose.** `PiToolBody` is the only painted container
+  surface in the history, and it exists to bind a block together. Diff rows paint
+  with your theme's own diff groups; panels reuse the float/normal background.
 
 ---
 
-## 10 · Complete Turn Mockup
+## 10 · Hierarchy
 
-```
-π
-
- [icon]  Jul 24 2026, 21:41
-
-  I need you to find the nvim window ID and take a screenshot.
-  The window might be nested inside wezterm.
-
-
- [icon]  Jul 24 2026, 21:41
-
-▾ [icon] bash
-  xdotool search --name "nvim" 2>/dev/null
-
-  39845891
-  48234500
-
-▸ [icon] bash  xdotool getwindowname 39845891
-
-  [icon] read  lua/pi/config.lua
-  [icon] read  lua/pi/init.lua
-
-[icon] Thought for 4s
-  There are two windows with "nvim" in the name: 48234500 and 39845891.
-  The wezterm window is 39845891 (active).
-
-▾ [icon] bash  ⠋
-  maim -i 39845891 /tmp/screenshot.png
-
-The active window is 39845891 — a WezTerm running nvim. I've captured
-the screenshot to /tmp/screenshot.png.  · 27s
-
-
- [icon]  Jul 24 2026, 21:43
-
-  Great, now analyze the screenshot and tell me what you see.
-
-────── [icon] compacted · 142k tokens ──────
-
- [icon]  Jul 24 2026, 21:44
-
-The screenshot shows a Neovim instance with the pi chat panel open on
-the right side.  · 3s
-```
-
-**Color annotations** (not visible in plain text):
-- User body lines ("I need you to find...", "Great, now analyze..."): **Title.fg + 2-space indent**
-- Agent prose ("The active window is...", "The screenshot shows..."): **Normal.fg**
-- Tool headers (`▾ [icon] bash`): **Function.fg bold**
-- Tool body (`  xdotool...`, `  39845891`): **Comment.fg** (output italic)
-- Thinking (`[icon] Thought...` + body): **Special.fg italic**
-- Completed inline tools: **Comment.fg** (faded)
-- Running tool spinner: **Function.fg**
+| Weight | Element | Treatment |
+|--------|---------|-----------|
+| LOUD | Error | `▌` rail + DiagnosticError |
+| | Role labels | coloured foreground icon per voice |
+| | Tool header | Function.fg bold + per-tool icon + spinner |
+| MEDIUM | User body | Title.fg, right-flush box |
+| | Agent prose | Normal.fg, flush-left |
+| | Tool input | Normal.fg, indented |
+| QUIET | Tool output | Comment.fg italic |
+| | Thinking | Special.fg italic, one line |
+| | Metadata | Comment.fg (timestamps, durations, sizes) |
+| SILENT | Successful tool | blank footer, no status line |
+| | Turn gap | one extra blank line |
+| | Panel chrome | Comment.fg, not bold |
 
 ---
 
-## 11 · Config
+## 11 · Glyphs
 
-```lua
----@field turn_separator? boolean  Extra blank line between turns (default: true)
-```
+- **Role labels:** `labels.user_message`, `agent_response`, `system_error` — one
+  glyph per voice, tinted with that voice's hue.
+- **Tools:** a per-tool Nerd Font icon from `TOOL_ICONS`; `labels.tool` for the
+  unknown case. Tool status uses `labels.tool_success` / `tool_failure`.
+- **State vocabulary:** `▾` / `▸` fold, `●` live, `◌` dormant or terminal, `✓`
+  done, `◐` in progress, `○` pending, `⊘` cancelled, `■` answered. These marks
+  are deliberately plain geometric shapes: they read at a glance and do not
+  compete with the Nerd Font icons.
+- **Changing the icon set** means editing `labels.*`; the tool table is part of
+  the renderer, not configuration.
 
 ---
 
-## 12 · Design Rationale
+## 12 · Why these choices
 
-| Decision | Why |
-|----------|-----|
-| User body colored + indented, not railed | A rail is a structural element that competes with content. Color on the text plus a 2-space indent marks quoted input quietly — it tints and nests the reading experience without adding visual objects to parse. |
-| Agent prose uncolored | The default foreground IS the identity. "I am what you're here to read." Adding color would make it compete with user text. |
-| Whitespace turn gaps, not lines | A drawn line is an object the eye must process. An extra blank line is processed pre-attentively as "pause." It's the difference between a wall and a doorway. |
-| Tool output italic, not colored | Italic is the lightest possible differentiation. It shifts texture without adding a new color to the palette. Regular = command; italic = echo. |
-| Thinking in Special.fg | A distinct hue (pink/orange/purple) immediately signals "non-standard content." Combined with italic, it says "internal, skippable" without any structural marker. |
-| Error rail is the only exception | Errors must break the flow. A colored structural element is the minimum that achieves "unmissable during fast scroll" — color alone on text can be missed. |
-| Fold glyph muted, not accent | `▾`/`▸` are UI controls, not content. They should recede. The tool name in bold accent does the identification work. |
-| Inline tools fade on completion | Focus follows action. A screen full of accent-colored completed reads creates "shouting" where nothing stands out. |
+| Decision | Reason |
+|----------|--------|
+| User box right-flush, text left-aligned | A chat application reads as two sides; the offset does the work of a "you" label without drawing one. The box cap keeps prose at a readable measure on a wide monitor. |
+| Agent prose in `Normal.fg` | The default foreground is the identity. Colouring it would make the primary voice compete with the user's. |
+| Thinking on one line | Reasoning is skippable by default. Growing it vertically would push the answer off screen for text you usually do not read. |
+| Tool output italic, not coloured | Italic shifts texture without adding a hue. The palette stays at three roles plus semantics. |
+| No success footers | A tool that worked needs no announcement. Silence is the signal; the next block is the confirmation. |
+| One error rail | Errors are the only event that must interrupt scanning. One rail, always the same, is the smallest structure that achieves it. |
+| Dots instead of words for state | `●` / `◌` / `✓` / `◐` / `○` are recognised pre-attentively and cost one cell. Words belong in the metric, not in every row. |
+| Panel titles dim, rows at normal weight | Chrome should not shout. The panel's content is the list; its name is a label you stop reading after the first minute. |
+| Empty states explain themselves | "Nothing here" is not information. A panel says which case it is and what to press, in the same visual language as its rows. |
+| Statusline in the prompt buffer | It belongs to the input surface: the state it reports (model, context, busy) is what you look at while composing the next message. |
+
+---
+
+## 13 · Where a visual change lands
+
+| Change | File |
+|--------|------|
+| Layout geometry, column ownership, winbars, float stacking | `lua/pi/ui/chat/layout.lua`, `lua/pi/ui/chat/zen.lua` |
+| Conversation rendering: user boxes, labels, thinking, compaction, errors | `lua/pi/ui/chat/history.lua`, `lua/pi/ui/chat/text.lua` |
+| Tool blocks, fold thresholds, per-tool icons, diffs | `lua/pi/ui/chat/tools.lua` |
+| Statusline components and truncation | `lua/pi/ui/chat/statusline.lua` |
+| Side panel shell and empty states | `lua/pi/ui/panel_header.lua` plus the panel module |
+| Colour derivation | `lua/pi/ui/highlights.lua` |
+| Configurable metrics and glyphs | `lua/pi/config.lua` defaults |
+
+After a user-visible change, update the matching page: [Interface](doc/ui.md) for
+layout and screen behaviour, [Highlight groups](doc/highlight-groups.md) for a new
+group, [Configuration](doc/configuration.md) for a new option. Run
+`make docs-links` and `make check` before pushing.

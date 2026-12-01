@@ -1,5 +1,5 @@
 /**
- * pi.nvim tree navigation bridge.
+ * pi2.nvim tree navigation bridge.
  *
  * The RPC protocol exposes `get_tree` but no `navigate_tree` command, so
  * frontends cannot move the session leaf the way the TUI's /tree does.
@@ -14,7 +14,7 @@
  *   summary - navigate and summarize the abandoned branch
  *   custom  - navigate and summarize with the given custom instructions
  *
- * Loaded by pi.nvim via `--extension <plugin>/extensions/tree.ts`; disable
+ * Loaded by pi2.nvim via `--extension <plugin>/extensions/tree.ts`; disable
  * with `require("pi").setup({ tree = { enabled = false } })`.
  */
 
@@ -22,7 +22,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function treeBridge(pi: ExtensionAPI) {
 	pi.registerCommand("tree", {
-		description: "Navigate to a point in the session tree (backend for pi.nvim :PiTree)",
+		description: "Navigate to a point in the session tree (backend for pi2.nvim :PiTree)",
 		handler: async (args, ctx) => {
 			if (typeof ctx.navigateTree !== "function") {
 				throw new Error(

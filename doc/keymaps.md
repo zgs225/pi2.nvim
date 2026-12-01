@@ -1,13 +1,41 @@
 # Keymaps
 
-`pi2.nvim` intentionally ships with a very small default keymap set. Keymaps tend to be highly personal, and many users already have their own conventions, leader-based layouts, or other mapping systems. Pi tries to provide the API and a few sensible defaults, while leaving the final keymap design to you.
+π² ships six global entry points and a small set of buffer-local keys. Everything else is left to you: keymaps are personal, and most people already have a leader layout they like. The [public API](api.md) covers whatever the defaults do not; what those keys open onto — layouts, panels, the statusline — is described in [UI](ui.md).
 
-What the plugin does bind on its own:
+## Global entry points (default)
+
+`setup()` registers these six mappings in normal mode unless you turn them off:
+
+| Key | What it does | Command | Config key |
+| --- | --- | --- | --- |
+| `<leader>ap` | Open the agent in the side layout and focus the prompt; press again to hide it | `:Pi layout=side` | `keymaps.toggle` |
+| `<leader>aP` | Start a session in a new tab | `:PiNewTab` | `keymaps.new_tab` |
+| `<leader>am` | Pick a model from your configured list | `:PiSelectModel` | `keymaps.model` |
+| `<leader>aM` | Pick from every model the backend offers | `:PiSelectModelAll` | `keymaps.model_all` |
+| `<leader>as` | Open the session list | `:PiSessions` | `keymaps.sessions` |
+| `<leader>at` | Open the background-task panel | `:PiTasks` | `keymaps.tasks` |
+
+Every mapping carries a `π: ` description prefix, so `:map` and which-key surface it. Rebind one by giving its config key a different lhs, and drop one with `false`:
+
+```lua
+require("pi").setup({
+    keymaps = {
+        toggle = "<C-,>", -- your own entry point
+        tasks = false, -- no mapping for the task panel
+    },
+})
+```
+
+`keymaps.global = false` skips all six and leaves registration entirely to you — the [Recommended extras](#recommended-extras) below are a starting point for that. The keys are documented in [Configuration](configuration.md).
+
+## Inside π windows
+
+What π² does bind on its own:
 
 - Submission keys in the prompt buffer (`<CR>`, `<A-CR>`, `<S-CR>` — see [Usage → Prompt](usage.md#prompt)).
 - `<Esc>` / double-`<Esc>` abort gestures (see [Usage → Aborting](usage.md#aborting-with-double-esc)). The gesture covers a running compaction too, and a cancelled compaction is reported as a cancellation, not a failure.
 - `<C-p>` / `<C-n>` / `<Up>` / `<Down>` prompt-history recall (see [Usage → Prompt history](usage.md#prompt-history)).
-- `<Tab>` block expand/collapse, `gf` open-file-under-cursor, `dd` delete-queued-message and `gy` copy-message in the history buffer.
+- `<Tab>` block expand/collapse, `gf` open-file-under-cursor (the file opens in its own tab, `:q` returns to the agent), `dd` delete-queued-message and `gy` copy-message in the history buffer.
 - `gy` on a message copies its **source** text (see [Usage → Copying messages](usage.md#copying-messages)); `[count]gy` copies that many consecutive messages, and in visual mode `gy` copies the selected range. `yy` is **not** remapped: it stays vim's yank (the line on screen, `[count]` lines), and [`:` `'<,'>PiCopy`](usage.md#copying-messages) does the source-text copy for a range from the command line. The key is configurable through `copy.key` (`gy` by default, see [Configuration](configuration.md)).
 - `[[` / `]]` turn navigation in the history buffer and in the prompt buffer (normal mode): previous / next turn, count-aware (`3]]`), and `]]` past the last turn returns to the live bottom and resumes following (see [Usage → Turn navigation](usage.md#turn-navigation)).
 - `dd` on a queued steer/follow-up message in the history buffer deletes just that message (from pi's queue too) and yanks its text into the unnamed register (see [Usage → Deleting queued messages](usage.md#deleting-queued-messages)).
@@ -108,6 +136,41 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-tasks` | The [background tasks](#background-tasks-panel-pitasks) panel (`:PiTasks`) |
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
 | `pi-diff-review` | The `:PiDiff` session diff review file list (left area of the panel) |
+
+## Recommended extras
+
+These are **not** defaults — a recipe you can copy and adapt. A `<C-g>` prefix cluster keeps every π action one key away without spending leader space, and stays buffer-local to π windows so it never shadows your own mappings:
+
+```lua
+-- Optional: a <C-g> prefix cluster, buffer-local to π windows.
+local pi = require("pi")
+local group = vim.api.nvim_create_augroup("pi-cg-keymaps", { clear = true })
+
+vim.api.nvim_create_autocmd("FileType", {
+    group = group,
+    pattern = { "pi-chat-history", "pi-chat-prompt", "pi-chat-attachments" },
+    callback = function(event)
+        local function map(key, rhs, desc)
+            vim.keymap.set({ "n", "i", "v" }, "<C-g>" .. key, rhs, {
+                buffer = event.buf,
+                desc = "π: " .. desc,
+            })
+        end
+
+        map("s", "<Cmd>PiResume<CR>", "resume a past session")
+        map("n", pi.new_session, "new session")
+        map("m", pi.select_model, "select model")
+        map("M", pi.select_model_all, "select model (all providers)")
+        map("h", pi.focus_chat_history, "focus history")
+        map("p", pi.focus_chat_prompt, "focus prompt")
+        map("t", "<Cmd>PiTree<CR>", "session tree")
+        map("c", "<Cmd>PiNewTab<CR>", "new tab")
+        map("e", "<Cmd>PiSessions<CR>", "session list")
+    end,
+})
+```
+
+Because the mappings are buffer-local on the three chat filetypes, they work from the history, the prompt and the attachments panel alike — see [Stable filetypes](#stable-filetypes) if you want to target more buffers.
 
 ## Example setup
 

@@ -1,5 +1,5 @@
 /**
- * Background bash tasks + first-class waiting for pi.nvim.
+ * Background bash tasks + first-class waiting for pi2.nvim.
  *
  * pi core deliberately has no background bash. This extension fills the gap by
  * OVERRIDING the built-in `bash` tool (extension tools with the same name win —
@@ -424,7 +424,7 @@ interface WakePrefs {
 /** Channel that carried a report's text. */
 type DeliveryChannel = "boundary" | "wake" | "fallback" | "tool-result";
 
-/** Payload of the display:false custom messages the frontend (pi.nvim) receives. */
+/** Payload of the display:false custom messages the frontend (pi2.nvim) receives. */
 interface BgTaskDetails {
 	kind: "started" | "completed" | "failed" | "stopped" | "unknown";
 	taskId: string;
@@ -2471,7 +2471,7 @@ export default function bgTasks(pi: ExtensionAPI) {
 
 	/**
 	 * The frontend-published completion-wake policy. A plain pi (TUI, SDK, no
-	 * pi.nvim) gets the same default as pi.nvim — `never` — and `present: true`
+	 * pi2.nvim) gets the same default as pi2.nvim — `never` — and `present: true`
 	 * because there is no focus to observe. `wake_on_idle` is the old key and is
 	 * still read as a fallback, so a frontend and a backend from different updates
 	 * agree on what the user asked for.
@@ -2790,7 +2790,7 @@ export default function bgTasks(pi: ExtensionAPI) {
 	// ------------------------------------------------------------------
 	// Override the built-in bash tool: one spawn routine, two attach
 	// policies, plus the extra optional boolean. The tool name stays
-	// "bash" so pi.nvim keeps using its existing bash renderer.
+	// "bash" so pi2.nvim keeps using its existing bash renderer.
 	// ------------------------------------------------------------------
 	const builtin = createBashToolDefinition(process.cwd());
 

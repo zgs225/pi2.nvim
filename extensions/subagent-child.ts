@@ -1,5 +1,5 @@
 /**
- * Sub-agent worker note for pi.nvim child (sub-session) processes.
+ * Sub-agent worker note for pi2.nvim child (sub-session) processes.
  *
  * Loaded into child RPC processes only — parent sessions load
  * extensions/subagent.ts instead, and `subagent.enabled = false` loads
@@ -25,7 +25,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * the note stays a byte-constant prefix across turns.
  */
 const WORKER_NOTE = [
-	"You are a sub-agent worker session (pi.nvim):",
+	"You are a sub-agent worker session (pi2.nvim):",
 	"- There is no interactive user: a parent agent reads your output and nobody can answer questions. Never ask for clarification — make reasonable assumptions and state them.",
 	"- Your last assistant message is your final report to the parent: make it complete and self-contained — findings, changed files, open issues.",
 	"- Stay strictly within the given task: no scope expansion, no unrelated refactoring, no follow-up work; report blockers instead.",

@@ -160,10 +160,10 @@ Parent Agent tools are provided by the bundled `extensions/subagent.ts` extensio
 
 ## Session tree navigation (:PiTree)
 
-A pi session is not a linear log but a **tree** of entries: going back to an earlier point and continuing from there creates a new branch, while the abandoned branch stays on disk. `:PiTree` (or typing `/tree` in the prompt) is the π equivalent of the TUI's `/tree` command:
+A pi session is not a linear log but a **tree** of entries: going back to an earlier point and continuing from there creates a new branch, while the abandoned branch stays on disk. `:PiTree` (or typing `/tree` in the prompt) opens the session tree:
 
-1. A picker lists the session's conversation entries (user/assistant messages, branch summaries, compactions), indented by *branch* depth — a linear conversation stays flat at the left edge (no per-message indent), only real forks nest — with `●` marking the current point and any branch label shown right after the entry's kind tag (before its preview text, so it survives truncation). Text-less assistant turns are never blank: a tool-only turn shows a compact tool-call summary (the chat's per-tool nerd-font icon as a lightweight marker, plus the first argument — the bash command, edited path, search pattern, …; extra tools on the same turn fold into `(+N)`), and an aborted or errored turn shows `(aborted)` / `(error: …)`. This mirrors the pi TUI's `/tree`, where every line carries content.
-2. After picking an entry you're asked whether to **summarize the abandoned branch** — `No summary`, `Summarize`, or `Summarize with custom prompt` (mirrors the TUI; `Esc` backs out to the picker).
+1. A picker lists the session's conversation entries (user/assistant messages, branch summaries, compactions), indented by *branch* depth — a linear conversation stays flat at the left edge (no per-message indent), only real forks nest — with `●` marking the current point and any branch label shown right after the entry's kind tag (before its preview text, so it survives truncation). Text-less assistant turns are never blank: a tool-only turn shows a compact tool-call summary (the chat's per-tool nerd-font icon as a lightweight marker, plus the first argument — the bash command, edited path, search pattern, …; extra tools on the same turn fold into `(+N)`), and an aborted or errored turn shows `(aborted)` / `(error: …)`. Every line carries content.
+2. After picking an entry you're asked whether to **summarize the abandoned branch** — `No summary`, `Summarize`, or `Summarize with custom prompt` (`Esc` backs out to the picker).
 3. The backend moves the session leaf and the chat is rebuilt from the new branch. If you picked a user message, its text lands back in the prompt for editing and resending (the leaf moves to that message's *parent*).
 
 Navigation is refused while the agent is streaming. Summarizing requires a selected model.
@@ -182,7 +182,7 @@ Requires a pi version whose extension API exposes `ctx.navigateTree` — on olde
 
 ## Fork and clone
 
-`:PiTree` creates new branches **inside** the current session file. Sometimes you want a **separate session file** instead — pi offers two operations for this, mirroring the TUI's built-in `/fork` and `/clone` (typing `/fork` or `/clone` in the prompt works too):
+`:PiTree` creates new branches **inside** the current session file. Sometimes you want a **separate session file** instead — pi offers two operations for this (typing `/fork` or `/clone` in the prompt works too):
 
 | | `:PiFork` | `:PiClone` |
 | --- | --- | --- |
@@ -289,7 +289,7 @@ It is UI only: nothing is persisted, and a resumed session renders the block ins
 
 Three more surfaces keep a long compaction-heavy session legible:
 
-- **Countdown** — `statusline.components.compaction.countdown` appends the distance to pi's auto-compaction threshold to the auto-compaction marker (`󰏗 37k`, `󰏗 now` at the boundary), computed from pi's own `reserveTokens` / `keepRecentTokens` (`compaction.modelOverrides` included); it is `false` by default, `true` shows the distance always and `"near"` only once the context reaches `near` percent of the threshold. A `keep ≥ budget` combination — nothing is cuttable, upstream #12076 — shows `󰏗 !` with a one-time warning. See [Statusline](usage.md#compaction-countdown).
+- **Countdown** — `statusline.components.compaction.countdown` appends the distance to pi's auto-compaction threshold to the auto-compaction marker (`󰏗 37k`, `󰏗 now` at the boundary), computed from pi's own `reserveTokens` / `keepRecentTokens` (`compaction.modelOverrides` included); it is `false` by default, `true` shows the distance always and `"near"` only once the context reaches `near` percent of the threshold. A `keep ≥ budget` combination — nothing is cuttable — shows `󰏗 !` with a one-time warning. See [Statusline](usage.md#compaction-countdown).
 - **Abort and retry** — the double-`<Esc>` gesture (or `:PiCompactAbort` / `pi.compact_abort()`) cancels a compaction that is running while the compaction status is showing, and `:PiCompactRetry` / `pi.compact_retry()` re-runs the last aborted or failed compaction with the same focus. Cancelling is not failing: the chat gets a neutral `Compaction cancelled` notice (not an error block) and no error notification, and the record keeps `aborted` so the timeline can say what happened. A summarization retry shows up in the spinner as `summary retry 2/3 (429)` instead of a silent spin.
 - **Timeline** — `:PiCompactions` lists every compaction with its numbers and offers jump / diff / copy / re-run actions. See [Compaction timeline](usage.md#compaction-timeline-picompactions).
 

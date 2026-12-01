@@ -1,5 +1,5 @@
 /**
- * Session todo list for pi.nvim (backend for the planned pi.nvim todo panel).
+ * Session todo list for pi2.nvim (backend for the planned pi2.nvim todo panel).
  *
  * Single tool `todo_write` with FULL-REPLACEMENT semantics (the converged
  * design of Claude Code / Codex / opencode): every call submits the complete
@@ -29,9 +29,9 @@
  *
  * Config travels via the PI_NVIM_TODO_FILE runtime file (JSON:
  * {"enabled":bool,"remind_after_turns":number,"max_items":number}) published
- * by pi.nvim's config; the process env is frozen at spawn but the file is
+ * by pi2.nvim's config; the process env is frozen at spawn but the file is
  * re-read on every relevant event, so live setup() calls apply immediately
- * (same pattern as extensions/title.ts). Outside pi.nvim the file is absent:
+ * (same pattern as extensions/title.ts). Outside pi2.nvim the file is absent:
  * defaults apply. When `enabled` is false at load the extension registers
  * nothing; a flip to false afterwards turns every handler into a no-op.
  */
