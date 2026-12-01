@@ -265,14 +265,7 @@ function Prompt:resize()
     if not self._win or not vim.api.nvim_win_is_valid(self._win) then
         return
     end
-    local visual_lines = vim.api.nvim_win_text_height(self._win, {}).all
-    -- Subtract status line virt_lines (padding + status) so padding doesn't
-    -- prevent the window from shrinking. Add 1 back for the status line itself.
-    local content_lines = visual_lines - self._statusline:virt_line_count() + 1
-    local target_height = math.max(Prompt.HEIGHT, math.min(content_lines, Prompt.MAX_HEIGHT))
-    if vim.wo[self._win].winbar ~= "" then
-        target_height = target_height + 1
-    end
+    local target_height = self:target_height()
     local current_height = vim.api.nvim_win_get_height(self._win)
     if target_height ~= current_height then
         if self._layout == "float" then
@@ -436,17 +429,45 @@ function Prompt:_save_draft()
     Draft.save(vim.trim(text) == "" and "" or text, self._draft_path)
 end
 
+--- Target height of the prompt window: the height `resize()` gives it.
+---
+--- Visual lines, not logical ones: the prompt window wraps (`set_win_opts`),
+--- so one buffer line can occupy several rows and the height that shows it is
+--- `nvim_win_text_height()`. That count includes the status line's virt_lines
+--- (its padding is rows INSIDE the window), so subtract them and add the status
+--- row back. Clamped to [HEIGHT, MAX_HEIGHT]; a winbar adds the row it occupies.
+---
+--- Without a window there is nothing to measure (float not placed yet, hidden
+--- chat), so the buffer's logical line count is the estimate; callers that
+--- allocate space to the window only run while it exists.
 ---@return integer
-function Prompt:content_height()
+function Prompt:target_height()
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return Prompt.HEIGHT
     end
-    local line_count = vim.api.nvim_buf_line_count(self._buf) + 1 -- +1 for status line
-    local target_height = math.max(Prompt.HEIGHT, math.min(line_count, Prompt.MAX_HEIGHT))
-    if self._win and vim.api.nvim_win_is_valid(self._win) and vim.wo[self._win].winbar ~= "" then
-        target_height = target_height + 1
+    local win = self._win
+    if win and not vim.api.nvim_win_is_valid(win) then
+        win = nil
     end
-    return target_height
+    local height
+    if win then
+        local visual_lines = vim.api.nvim_win_text_height(win, {}).all
+        height = visual_lines - self._statusline:virt_line_count() + 1
+    else
+        height = vim.api.nvim_buf_line_count(self._buf) + 1 -- +1 for the status row
+    end
+    height = math.max(Prompt.HEIGHT, math.min(height, Prompt.MAX_HEIGHT))
+    if win and vim.wo[win].winbar ~= "" then
+        height = height + 1
+    end
+    return height
+end
+
+--- The same number under its historical name: `Workspace` and the specs read
+--- the prompt height through this.
+---@return integer
+function Prompt:content_height()
+    return self:target_height()
 end
 
 return Prompt
