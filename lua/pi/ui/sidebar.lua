@@ -61,19 +61,25 @@ local function tabline_height()
     return 0
 end
 
---- Rows consumed by statuslines for `n` stacked windows. `laststatus=1` draws
---- a single statusline for the whole tab, `3` one global statusline.
----@param n integer
+--- Rows a column of `n` stacked windows spends on statuslines/separators.
+---
+--- Measured on Neovim v0.12.6 (this headless harness and a tmux 80x24 TUI
+--- agree): a single window spends 0 rows under `laststatus` 0/1 and 1 row
+--- under 2/3; a column of n>=2 spends n-1 rows under `laststatus=0` and n
+--- rows under 1/2/3. `laststatus=3` is NOT one row for the whole tab: it still
+--- spends one row per split boundary plus the one global statusline, and
+--- counting it as 1 makes every stacked column over-budget by n-1 rows.
+---@param n integer number of stacked windows in the column
 ---@return integer
 local function statusline_rows(n)
-    local ls = vim.o.laststatus
-    if ls == 0 then
-        return 0
+    local laststatus = vim.o.laststatus
+    if n <= 1 then
+        return laststatus >= 2 and 1 or 0
     end
-    if ls >= 2 and ls ~= 3 then
-        return n
+    if laststatus == 0 then
+        return n - 1
     end
-    return 1
+    return n
 end
 
 --- Window lines available to a column of `n` stacked windows: the editor
