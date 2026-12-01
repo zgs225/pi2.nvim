@@ -495,7 +495,7 @@ function Layout:_open_in_side_layout()
         history = self._history_win,
         prompt = self._prompt_win,
         prompt_height = function()
-            return self._prompt:content_height()
+            return self._prompt:target_height()
         end,
     })
 end
