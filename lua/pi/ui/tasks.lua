@@ -109,11 +109,22 @@ end
 --- Panel configuration with defensive defaults: the config/highlights half of
 --- this feature may not have landed yet, so every lookup degrades to the
 --- frozen contract values.
----@return { mode: "follow"|"side"|"float", position: string, width: integer, height: integer, open_with_chat?: boolean }
+---@return { mode: "follow"|"side"|"float", position: string, width: number, height: integer, order?: number, open_with_chat?: boolean }
 local function panel_cfg()
     ---@type table
     local defaults = { mode = "follow", position = "right", width = 40, height = 12 }
     return vim.tbl_deep_extend("keep", Config.options.tasks_panel or {}, defaults)
+end
+
+--- Resolve a panel width spec into cells: a column count when >= 1, a fraction
+--- of the editor width when < 1 (the shipped `tasks_panel.width` is 0.2).
+---@param spec number
+---@return integer
+local function resolve_panel_width(spec)
+    if spec < 1 then
+        return math.max(1, math.floor(vim.o.columns * spec))
+    end
+    return math.max(1, math.floor(spec))
 end
 
 --- Window-local highlight chain: prefers the tasks-specific chain, falling
@@ -522,7 +533,7 @@ function M._render()
             empty_width = math.max(empty_width or 0, win_width)
         end
     end
-    empty_width = empty_width or panel_cfg().width
+    empty_width = empty_width or resolve_panel_width(panel_cfg().width)
 
     local empty = nil
     if #rows == 0 then
@@ -1276,6 +1287,7 @@ local function open_side_win(b)
             edge = column,
             width = cfg.width,
             weight = 1,
+            order = cfg.order,
             configure = function(win)
                 set_list_win_opts(win)
                 vim.wo[win].winfixwidth = true
@@ -1300,7 +1312,7 @@ local function open_side_win(b)
     vim.api.nvim_win_set_buf(win, b)
     set_list_win_opts(win)
     vim.wo[win].winfixheight = true
-    Sidebar.claim(tab, position, "tasks", win, { weight = 1 })
+    Sidebar.claim(tab, position, "tasks", win, { weight = 1, order = cfg.order })
     return win
 end
 

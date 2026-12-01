@@ -441,7 +441,8 @@ end
 --- Format a worktree group header: `▾ 󰙅 name (n) · ~/path`, the member count
 --- shown while collapsed (same convention as a collapsed parent row). The count
 --- sits in front of the path: the list window does not wrap, so the long path
---- is the part clipped at the right edge, never the fold count.
+--- is the part cut at the right edge (with an ellipsis, see `fit_row`), never
+--- the fold count.
 ---@param row pi.SessionsListRow
 ---@return string line
 ---@return integer[][] chunks
@@ -467,16 +468,78 @@ function M.format_group_line(row)
     return line, chunks
 end
 
+--- Columns a row keeps clear at the right edge, so the ellipsis never sits in
+--- the last cell next to the split separator.
+local ROW_RIGHT_PAD = 1
+
+--- Display columns and byte length of the UTF-8 character starting at `i`.
+---@param s string
+---@param i integer
+---@return integer cells
+---@return integer len
+local function char_cells(s, i)
+    local byte = s:byte(i)
+    if byte < 0x80 then
+        return 1, 1
+    end
+    local len = byte >= 0xF0 and 4 or (byte >= 0xE0 and 3 or 2)
+    return vim.fn.strdisplaywidth(s:sub(i, i + len - 1)), len
+end
+
+--- Cut `line` to at most `width` display columns, ending with `…` when it does
+--- not fit. Chunk byte ranges are clamped (and dropped once they start past the
+--- cut) so no highlight points outside the returned line; the first chunk is the
+--- row's leading glyph (status dot / fold prefix) and stays (clamped) so the
+--- current-tab marker keeps its anchor.
+---@param line string
+---@param chunks integer[][]
+---@param width integer
+---@return string line
+---@return integer[][] chunks
+local function fit_row(line, chunks, width)
+    if width <= 0 or vim.fn.strdisplaywidth(line) <= width then
+        return line, chunks
+    end
+    local budget = width - 1 -- the ellipsis itself takes one column
+    local cells = 0
+    local i = 1
+    while i <= #line do
+        local char_width, len = char_cells(line, i)
+        if cells + char_width > budget then
+            break
+        end
+        cells = cells + char_width
+        i = i + len
+    end
+    local out = line:sub(1, i - 1) .. "…"
+    local clamped = { { chunks[1][1], math.min(chunks[1][2], #out), chunks[1][3] } }
+    for n = 2, #chunks do
+        local chunk = chunks[n]
+        if chunk[1] < #out then
+            clamped[#clamped + 1] = { chunk[1], math.max(chunk[1], math.min(chunk[2], #out)), chunk[3] }
+        end
+    end
+    return out, clamped
+end
+
 --- Format a row: the status dot at the left edge, the name right after it.
 --- While the backend generates a title the pending placeholder is animated.
 --- Chunks are byte ranges: { col_start, col_end, hl_group }.
+--- `width` is the panel's real text width in columns; when given, a row that
+--- does not fit is cut with an ellipsis instead of overrunning the window (where
+--- Neovim would clip it silently and the tail would be lost).
 ---@param row pi.SessionsListRow
 ---@param tick integer
+---@param width? integer
 ---@return string line
 ---@return integer[][] chunks
-function M.format_line(row, tick)
+function M.format_line(row, tick, width)
     if row.is_group then
-        return M.format_group_line(row)
+        local line, chunks = M.format_group_line(row)
+        if width then
+            return fit_row(line, chunks, width)
+        end
+        return line, chunks
     end
     local dot = row.dormant and "◌" or "●"
     local name = row.name or "…"
@@ -524,6 +587,9 @@ function M.format_line(row, tick)
         if #count > 0 then
             table.insert(chunks, { #line - #count, #line, "PiSessionsListDotDim" })
         end
+    end
+    if width then
+        line, chunks = fit_row(line, chunks, width)
     end
     return line, chunks
 end
@@ -1188,6 +1254,42 @@ local function any_win_visible()
     return false
 end
 
+--- Display width every list window can show in one row. The buffer is shared
+--- across tabs, so the row text has to fit the narrowest visible window; no
+--- window means no budget (the caller is not painting anything yet).
+---@return integer?
+--- The row budget, in display columns.
+---
+--- A row must not be clipped in any window that shows this buffer, so the
+--- fallback is the narrowest window. But windows in *other* tabs are not a
+--- constraint on this render: a session list left open as a narrow side panel
+--- (or a smaller float) in another tab would otherwise squeeze every row of the
+--- wide float the user is actually looking at. So the current tab's window,
+--- when it shows the list, wins; only when the buffer is not visible in the
+--- current tab does the narrowest window decide.
+---@return integer?
+local function row_width()
+    local cur_tab = vim.api.nvim_get_current_tabpage()
+    local current
+    local narrowest
+    for tab, win in pairs(wins) do
+        if vim.api.nvim_win_is_valid(win) then
+            local win_width = vim.api.nvim_win_get_width(win)
+            if tab == cur_tab and (not current or win_width > current) then
+                current = win_width
+            end
+            if not narrowest or win_width < narrowest then
+                narrowest = win_width
+            end
+        end
+    end
+    local width = current or narrowest
+    if not width then
+        return nil
+    end
+    return math.max(1, width - ROW_RIGHT_PAD)
+end
+
 -- Blink animation -------------------------------------------------------------
 
 local uv = vim.uv or vim.loop
@@ -1333,8 +1435,9 @@ function M._render()
     local lines = {}
     ---@type table<integer, integer[][]>
     local line_chunks = {}
+    local width = row_width()
     for i, row in ipairs(rows) do
-        local line, chunks = M.format_line(row, blink_tick)
+        local line, chunks = M.format_line(row, blink_tick, width)
         lines[i] = line
         line_chunks[i] = chunks
         row.marker_col = chunks[1][1] + 1
@@ -2712,6 +2815,7 @@ local function open_side_win(b)
             edge = column,
             width = cfg.width,
             weight = 1,
+            order = cfg.order,
             configure = function(win)
                 set_list_win_opts(win)
                 vim.wo[win].winfixwidth = true
@@ -2728,7 +2832,7 @@ local function open_side_win(b)
     vim.wo[win].winfixheight = true
     -- Register with the sidebar stacking coordinator so shared edges are
     -- divided between panels instead of competing (restack runs on claim).
-    require("pi.ui.sidebar").claim(tab, position, "sessions", win, { weight = 1 })
+    require("pi.ui.sidebar").claim(tab, position, "sessions", win, { weight = 1, order = cfg.order })
     return win
 end
 

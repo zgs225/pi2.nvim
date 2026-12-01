@@ -82,6 +82,7 @@ local TITLE_SPEC = {
 ---@field height number
 ---@field position "left"|"right"|"above"|"below"
 ---@field width number
+---@field order? number stacking order inside the shared side column (todo.panel.order)
 ---@field hide_when_empty boolean
 
 --- How the panel window in a tab came to be open.
@@ -150,6 +151,7 @@ local function panel_config()
         height = (type(panel.height) == "number" and panel.height > 0) and panel.height or 0.5,
         position = normalize_position(panel.position),
         width = (type(panel.width) == "number" and panel.width > 0) and panel.width or 40,
+        order = type(panel.order) == "number" and panel.order or nil,
         hide_when_empty = panel.hide_when_empty ~= false,
     }
 end
@@ -259,10 +261,11 @@ local function empty_state(tab)
 end
 
 --- The panel's display width in cells: the open window's width when there is
---- one, else the configured `todo.panel.width`. The panel paints once before
---- its window exists (open() needs the lines to decide whether to open at all)
---- and open() re-renders once the window is up, so the centring converges on
---- the real width.
+--- one, else the configured `todo.panel.width` resolved against the editor
+--- width (a value < 1 is a fraction). The panel paints once before its window
+--- exists (open() needs the lines to decide whether to open at all) and open()
+--- re-renders once the window is up, so the centring converges on the real
+--- width.
 ---@param tab pi.TabId
 ---@return integer
 local function panel_width(tab)
@@ -273,7 +276,11 @@ local function panel_width(tab)
             return width
         end
     end
-    return math.floor(panel_config().width)
+    local spec = panel_config().width
+    if spec < 1 then
+        return math.max(1, math.floor(vim.o.columns * spec))
+    end
+    return math.max(1, math.floor(spec))
 end
 
 --- Render lines for the panel's content, with the shared panel shell applied
@@ -445,8 +452,10 @@ end
 --- f/(1-f) (f = 0.5 → weight 1, the even split); `height >= 1` (absolute
 --- lines L) becomes weight L/(budget-L) with the column budget
 --- (lines - cmdheight - 2), so restack approximates the pinned share.
---- Order: the legacy "above" tops the stack (before the sessions panel);
---- otherwise the default ORDER map entry applies (below sessions/tasks).
+--- Order: `todo.panel.order` names the slot explicitly. The legacy "above"
+--- position really means "before the sessions panel" (order 1), so it clamps
+--- the configured order to the 0.5 slot it has always used; every other
+--- position leaves the configured order (or the sidebar ORDER map) alone.
 ---@param cfg pi.TodoPanelResolvedConfig
 ---@return { weight: number, order?: number }
 local function claim_opts(cfg)
@@ -459,7 +468,9 @@ local function claim_opts(cfg)
     end
     local opts = { weight = weight }
     if cfg.position == "above" then
-        opts.order = 0.5
+        opts.order = math.min(cfg.order or 0.5, 0.5)
+    else
+        opts.order = cfg.order
     end
     return opts
 end
@@ -499,7 +510,13 @@ end
 local function open_standalone(tab, b)
     local sl = Config.options.sessions_list or {}
     local position = sl.position == "right" and "right" or "left"
-    local width = (type(sl.width) == "number" and sl.width > 0) and math.floor(sl.width) or 40
+    -- `sessions_list.width` is a column count when >= 1 and a fraction of the
+    -- editor width when < 1 (the shipped default is 0.2).
+    local width = (type(sl.width) == "number" and sl.width > 0) and sl.width or 40
+    if width < 1 then
+        width = vim.o.columns * width
+    end
+    width = math.max(1, math.floor(width))
     local cmd = (position == "right" and "botright " or "topleft ") .. width .. "vsplit"
     vim.cmd(cmd)
     local win = vim.api.nvim_get_current_win()

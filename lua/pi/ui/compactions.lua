@@ -78,7 +78,7 @@ end
 -- Panel config ----------------------------------------------------------------
 
 --- Panel config, degrading to the contract defaults when config has not landed.
----@return { mode: "float"|"side", position: string, width: integer, height: integer }
+---@return { mode: "float"|"side", position: string, width: integer, height: integer, order?: number }
 local function panel_cfg()
     ---@type table
     local defaults = { mode = "float", position = "right", width = 100, height = 22 }
@@ -792,6 +792,7 @@ local function open_side_win(b)
         edge = column,
         width = cfg.width,
         weight = 1,
+        order = cfg.order,
         configure = function(win)
             set_list_win_opts(win)
             vim.wo[win].winfixwidth = true

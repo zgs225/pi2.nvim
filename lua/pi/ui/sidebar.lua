@@ -33,9 +33,12 @@ local Frames = require("pi.ui.frames")
 ---@field width? number width spec the column was opened with (fraction when < 1)
 
 --- Fixed stacking order within an edge; unknown keys sort last, by claim order.
---- Sessions top the left column; on the right the tasks panel sits above the
---- todo checklist. Unknown keys sort last, by claim order.
-local ORDER = { sessions = 1, tasks = 2, todo = 3, compactions = 4 }
+--- The sessions list tops every column; the plan (todo) sits above the
+--- background-task list, and the compaction timeline closes it. Unknown keys
+--- sort last, by claim order. A panel config's `order` (sessions_list.order,
+--- todo.panel.order, tasks_panel.order, compaction.panel.order) overrides
+--- this map when the panel claims its window.
+local ORDER = { sessions = 1, todo = 2, tasks = 3, compactions = 4 }
 
 local VALID_EDGES = { left = true, right = true, top = true, bottom = true }
 
@@ -99,7 +102,9 @@ function M.effective_edge(tab, position)
     return "left"
 end
 
---- Stacking order of a panel key (unknown keys sort last).
+--- Stacking order of a panel key (unknown keys sort last). The panel config's
+--- `order` is passed to `M.claim` by the registration site and takes priority;
+--- this map is the fallback for keys nobody configured.
 ---@param key string
 ---@return number
 function M.order_of(key)

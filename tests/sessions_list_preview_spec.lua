@@ -282,7 +282,10 @@ describe("sessions list preview key", function()
                     settle_names({ parent, child })
                     local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
                     assert.are.equal(2, #lines)
-                    assert.is_truthy(lines[2]:find("Child task", 1, true))
+                    -- The panel is 0.2 of the test editor's width, so only the head
+                    -- of the child's name is on screen (the row is ellipsized at
+                    -- the panel width, not clipped silently).
+                    assert.is_truthy(lines[2]:find("Child", 1, true))
 
                     vim.api.nvim_win_set_cursor(0, { 2, 0 })
                     press_key("p")
