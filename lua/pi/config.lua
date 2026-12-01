@@ -351,7 +351,9 @@
 ---@field model? string|false Select a model from the configured/backend list (default: "<leader>am")
 ---@field model_all? string|false Select from every available model (default: "<leader>aM")
 ---@field sessions? string|false Open the session list (default: "<leader>as")
----@field tasks? string|false Open the background-task panel (default: "<leader>at")
+---@field resume? string|false Resume a previous session (default: "<leader>ar")
+---@field tree? string|false View the current session's conversation tree (default: "<leader>at")
+---@field tasks? string|false Open the background-task panel (default: false — opt-in)
 
 --- A preferred model entry for cycling/selection.
 --- String: exact model ID, or canonical "provider/modelId" reference.
@@ -551,7 +553,10 @@ local defaults = {
         model = "<leader>am",
         model_all = "<leader>aM",
         sessions = "<leader>as",
-        tasks = "<leader>at",
+        resume = "<leader>ar",
+        tree = "<leader>at",
+        -- Opt-in: the background-task panel is a power tool, not a way in to π².
+        tasks = false,
     },
     spinner = "robot",
     show_thinking = true,

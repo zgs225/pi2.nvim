@@ -21,7 +21,9 @@ local Config = require("pi.config")
 
 local M = {}
 
---- The six shipped entry points, in registration order.
+--- The shipped entry points, in registration order. `tasks` ships disabled
+--- (`keymaps.tasks = false`, opt-in) and stays last so enabling it lands where a
+--- reader of `:map` expects it.
 --- Handlers reach `require("pi")` lazily so this module never participates in a
 --- require cycle with the public API that calls `M.register()`.
 ---@type pi.KeymapEntry[]
@@ -64,6 +66,20 @@ local ENTRIES = {
         end,
     },
     {
+        name = "resume",
+        label = "resume",
+        handler = function()
+            require("pi").resume_session()
+        end,
+    },
+    {
+        name = "tree",
+        label = "tree",
+        handler = function()
+            require("pi").tree()
+        end,
+    },
+    {
         name = "tasks",
         label = "tasks",
         handler = function()
@@ -85,7 +101,9 @@ local FALLBACK = {
     model = "<leader>am",
     model_all = "<leader>aM",
     sessions = "<leader>as",
-    tasks = "<leader>at",
+    resume = "<leader>ar",
+    tree = "<leader>at",
+    tasks = false,
 }
 
 --- The `keymaps` config block to register from. Never nil.

@@ -153,9 +153,10 @@ pi.nvim
 > `mkdir -p ~/.pi/agent/extensions/permission && cp contrib/permission/index.ts ~/.pi/agent/extensions/permission/index.ts`
 > and restart the session ([Diff review](diff-review.md#you-need-a-permission-extension)).
 
-Keybindings beyond these: `<leader>aP` opens a session in a new tab, `<leader>at` the background
-task panel, `<leader>aM` picks from *all* models. The complete table, and how to bind your own, is
-[Keymaps](keymaps.md).
+Keybindings beyond these: `<leader>aP` opens a session in a new tab, `<leader>as` the session list,
+`<leader>ar` resumes a previous session, `<leader>at` shows the conversation tree, `<leader>aM` picks
+from *all* models. The background-task panel (`:PiTasks`) ships without a mapping — bind it with
+`keymaps.tasks`. The complete table, and how to bind your own, is [Keymaps](keymaps.md).
 
 ## First-run problems
 

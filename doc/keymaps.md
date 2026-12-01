@@ -1,10 +1,10 @@
 # Keymaps
 
-π² ships six global entry points and a small set of buffer-local keys. Everything else is left to you: keymaps are personal, and most people already have a leader layout they like. The [public API](api.md) covers whatever the defaults do not; what those keys open onto — layouts, panels, the statusline — is described in [UI](ui.md).
+π² ships seven global entry points by default and a small set of buffer-local keys. Everything else is left to you: keymaps are personal, and most people already have a leader layout they like. The [public API](api.md) covers whatever the defaults do not; what those keys open onto — layouts, panels, the statusline — is described in [UI](ui.md).
 
 ## Global entry points (default)
 
-`setup()` registers these six mappings in normal mode unless you turn them off:
+`setup()` registers these seven mappings in normal mode unless you turn them off:
 
 | Key | What it does | Command | Config key |
 | --- | --- | --- | --- |
@@ -13,7 +13,10 @@
 | `<leader>am` | Pick a model from your configured list | `:PiSelectModel` | `keymaps.model` |
 | `<leader>aM` | Pick from every model the backend offers | `:PiSelectModelAll` | `keymaps.model_all` |
 | `<leader>as` | Open the session list | `:PiSessions` | `keymaps.sessions` |
-| `<leader>at` | Open the background-task panel | `:PiTasks` | `keymaps.tasks` |
+| `<leader>ar` | Resume a previous session of this project | `:PiResume` | `keymaps.resume` |
+| `<leader>at` | View the current session's conversation tree | `:PiTree` | `keymaps.tree` |
+
+The background-task panel is shipped **without** a mapping: it is a power tool, not a way in to π², and the agent opens it when you ask for background work. Bind it if you want it — `keymaps.tasks = "<leader>aT"`, or the `:PiTasks` command.
 
 Every mapping carries a `π: ` description prefix, so `:map` and which-key surface it. Rebind one by giving its config key a different lhs, and drop one with `false`:
 
@@ -21,7 +24,8 @@ Every mapping carries a `π: ` description prefix, so `:map` and which-key surfa
 require("pi").setup({
     keymaps = {
         toggle = "<C-,>", -- your own entry point
-        tasks = false, -- no mapping for the task panel
+        sessions = false, -- no mapping for the session list
+        tasks = "<leader>aT", -- opt-in: the task panel ships unmapped
     },
 })
 ```

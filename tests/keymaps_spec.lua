@@ -1,6 +1,7 @@
 -- Global entry-point keymaps (`keymaps` config → lua/pi/keymaps.lua): setup()
--- registers six NORMAL-mode mappings, each entry can be disabled on its own,
--- and `keymaps.global = false` registers nothing at all.
+-- registers seven NORMAL-mode mappings by default (`tasks` ships disabled and is
+-- opt-in), each entry can be toggled on its own, and `keymaps.global = false`
+-- registers nothing at all.
 --
 -- The assertions read the mapping table (`maparg` / `nvim_get_keymap`), never
 -- the handlers: firing `<leader>ap` would spawn the RPC backend.
@@ -16,7 +17,8 @@ local ENTRIES = {
     { name = "model", lhs = "<leader>am", desc = "π: model" },
     { name = "model_all", lhs = "<leader>aM", desc = "π: model (all)" },
     { name = "sessions", lhs = "<leader>as", desc = "π: sessions" },
-    { name = "tasks", lhs = "<leader>at", desc = "π: tasks" },
+    { name = "resume", lhs = "<leader>ar", desc = "π: resume" },
+    { name = "tree", lhs = "<leader>at", desc = "π: tree" },
 }
 
 --- The mapping for `lhs` in `mode`, or nil when it is not mapped.
@@ -49,9 +51,9 @@ describe("global entry-point keymaps", function()
         Config.setup({})
     end)
 
-    it("registers all six in normal mode with the default config", function()
+    it("registers all seven in normal mode with the default config", function()
         Config.setup({})
-        assert.equals(6, Keymaps.register())
+        assert.equals(7, Keymaps.register())
 
         for _, entry in ipairs(ENTRIES) do
             local map = mapping(entry.lhs)
@@ -75,11 +77,11 @@ describe("global entry-point keymaps", function()
     end)
 
     it("skips only the entry set to false", function()
-        Config.setup({ keymaps = { tasks = false } })
-        assert.equals(5, Keymaps.register())
+        Config.setup({ keymaps = { model = false } })
+        assert.equals(6, Keymaps.register())
         for _, entry in ipairs(ENTRIES) do
             local map = mapping(entry.lhs)
-            if entry.name == "tasks" then
+            if entry.name == "model" then
                 assert.is_nil(map, "the disabled entry must not be registered")
             else
                 assert.is_not_nil(map, entry.lhs .. " must still be registered")
@@ -88,9 +90,24 @@ describe("global entry-point keymaps", function()
         end
     end)
 
+    it("ships the background-task panel disabled", function()
+        Config.setup({})
+        Keymaps.register()
+        assert.is_false(Config.options.keymaps.tasks)
+        for _, map in ipairs(pi_maps()) do
+            assert.is_not_equal("π: tasks", map.desc, "no mapping may claim the task panel by default")
+        end
+    end)
+
+    it("binds the background-task panel when asked to", function()
+        Config.setup({ keymaps = { tasks = "<F8>" } })
+        assert.equals(8, Keymaps.register())
+        assert.equals("π: tasks", (mapping("<F8>") or {}).desc)
+    end)
+
     it("honours a custom lhs", function()
         Config.setup({ keymaps = { toggle = "<F5>" } })
-        assert.equals(6, Keymaps.register())
+        assert.equals(7, Keymaps.register())
 
         local custom = mapping("<F5>")
         assert.is_not_nil(custom, "the configured lhs must be the registered one")
@@ -100,9 +117,9 @@ describe("global entry-point keymaps", function()
 
     it("registers twice without error or duplicate", function()
         Config.setup({})
-        assert.equals(6, Keymaps.register())
-        assert.equals(6, Keymaps.register())
-        assert.equals(6, #pi_maps())
+        assert.equals(7, Keymaps.register())
+        assert.equals(7, Keymaps.register())
+        assert.equals(7, #pi_maps())
         for _, entry in ipairs(ENTRIES) do
             assert.equals(entry.desc, mapping(entry.lhs).desc)
         end
@@ -112,7 +129,7 @@ describe("global entry-point keymaps", function()
         Config.setup({})
         Config.options.keymaps = nil
 
-        assert.equals(6, Keymaps.register())
+        assert.equals(7, Keymaps.register())
         for _, entry in ipairs(ENTRIES) do
             local map = mapping(entry.lhs)
             assert.is_not_nil(map, entry.lhs .. " must fall back to its default")

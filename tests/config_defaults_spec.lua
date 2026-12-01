@@ -83,7 +83,10 @@ describe("config defaults", function()
             assert.are.equal("<leader>am", keymaps.model)
             assert.are.equal("<leader>aM", keymaps.model_all)
             assert.are.equal("<leader>as", keymaps.sessions)
-            assert.are.equal("<leader>at", keymaps.tasks)
+            assert.are.equal("<leader>ar", keymaps.resume)
+            assert.are.equal("<leader>at", keymaps.tree)
+            -- The task panel is a power tool, not an entry point: opt-in.
+            assert.is_false(keymaps.tasks)
         end)
 
         it("stacks the side panels sessions < todo < tasks < compactions", function()

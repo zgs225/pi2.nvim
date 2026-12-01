@@ -160,8 +160,8 @@ https://github.com/user-attachments/assets/f210246a-2427-4fdb-b679-eeb6ceae4538
 | `<leader>ap` | open / toggle the agent in the side layout |
 | `<leader>aP` | start a session in a new tab |
 | `<leader>as` | sessions overview (`:PiSessions`) |
+| `<leader>ar` / `<leader>at` | resume a session / conversation tree (`:PiResume`, `:PiTree`) |
 | `<leader>am` / `<leader>aM` | model picker / every available model |
-| `<leader>at` | background tasks panel (`:PiTasks`) |
 | `<CR>` | submit the prompt |
 | `<Esc><Esc>` | abort the running turn |
 | `<Tab>` | expand / collapse the block under the cursor |

@@ -281,7 +281,9 @@ require("pi").setup({
         model = "<leader>am", -- :PiSelectModel
         model_all = "<leader>aM", -- :PiSelectModelAll
         sessions = "<leader>as", -- :PiSessions
-        tasks = "<leader>at", -- :PiTasks
+        resume = "<leader>ar", -- :PiResume
+        tree = "<leader>at", -- :PiTree
+        tasks = false, -- :PiTasks — opt-in, no mapping by default
     },
 
     -- Copy the message or block under the cursor as source text in the
@@ -859,7 +861,9 @@ More on the pieces themselves: [Interface](ui.md).
 | `keymaps.model` | `<leader>am` | `:PiSelectModel` — pick from the configured/backend list. |
 | `keymaps.model_all` | `<leader>aM` | `:PiSelectModelAll` — pick from every available model. |
 | `keymaps.sessions` | `<leader>as` | `:PiSessions` — open the session list. |
-| `keymaps.tasks` | `<leader>at` | `:PiTasks` — open the background-task panel. |
+| `keymaps.resume` | `<leader>ar` | `:PiResume` — resume a previous session of this project. |
+| `keymaps.tree` | `<leader>at` | `:PiTree` — view the current session's conversation tree. |
+| `keymaps.tasks` | `false` | `:PiTasks` — the background-task panel is opt-in; set a key to bind it. |
 | `copy.key` | `"gy"` | Copy the message or block under the cursor as source text. `false` binds nothing. |
 
 A single entry set to `false` binds nothing; mapping descriptions are prefixed `π: `. π² deliberately remaps no `<C-g>` cluster — the recipe for binding your own keys is in [Keymaps](keymaps.md).
