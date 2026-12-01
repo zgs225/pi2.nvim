@@ -19,6 +19,7 @@ local Ft = require("pi.filetypes")
 local Config = require("pi.config")
 local Keys = require("pi.keys")
 local Decorators = require("pi.ui.chat.decorators")
+local Frames = require("pi.ui.frames")
 local Draft = require("pi.draft")
 local Paste = require("pi.paste")
 local StatusLine = require("pi.ui.chat.statusline")
@@ -277,7 +278,7 @@ function Prompt:resize()
         if self._layout == "float" then
             vim.api.nvim_win_set_config(self._win, { height = target_height })
         else
-            vim.api.nvim_win_set_height(self._win, target_height)
+            Frames.set_height(self._win, target_height)
         end
     end
 end

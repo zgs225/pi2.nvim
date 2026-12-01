@@ -16,6 +16,7 @@ Layout.__index = Layout
 
 local Config = require("pi.config")
 local Prompt = require("pi.ui.chat.prompt")
+local Frames = require("pi.ui.frames")
 local Highlights = require("pi.ui.highlights")
 local Render = require("pi.ui.render")
 local Workspace = require("pi.ui.workspace")
@@ -414,7 +415,7 @@ function Layout:_refresh_attachments()
             if vim.wo[awin].winbar ~= "" then
                 aheight = aheight + 1
             end
-            vim.api.nvim_win_set_height(awin, aheight)
+            Frames.set_height(awin, aheight)
         end
         -- One geometry pass rebalances history / prompt / attachments.
         Workspace.apply(self._tab)
@@ -575,7 +576,7 @@ function Layout:on_resize()
         -- window absorbs the rest); full-tab mode leaves the chat column
         -- flexible, so the workspace pass owns the geometry either way.
         if Workspace.mode(tab) ~= "full" and self._history_win and vim.api.nvim_win_is_valid(self._history_win) then
-            vim.api.nvim_win_set_width(self._history_win, resolve_side_width())
+            Frames.set_width(self._history_win, resolve_side_width())
         end
         Workspace.on_resize(tab)
     end

@@ -18,6 +18,8 @@
 --- panel's config — restack only adjusts the perpendicular dimension.
 local M = {}
 
+local Frames = require("pi.ui.frames")
+
 ---@alias pi.SidebarEdge "left"|"right"|"top"|"bottom"
 
 ---@class pi.SidebarPanel
@@ -333,12 +335,12 @@ function M.restack(tab, edge)
     for i, p in ipairs(panels) do
         if vim.api.nvim_win_is_valid(p.win) then
             if vertical then
-                pcall(vim.api.nvim_win_set_height, p.win, sizes[i])
+                Frames.set_height(p.win, sizes[i])
                 pcall(function()
                     vim.wo[p.win].winfixheight = pin
                 end)
             else
-                pcall(vim.api.nvim_win_set_width, p.win, sizes[i])
+                Frames.set_width(p.win, sizes[i])
                 pcall(function()
                     vim.wo[p.win].winfixwidth = pin
                 end)

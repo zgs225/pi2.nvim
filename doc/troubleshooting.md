@@ -105,6 +105,16 @@ Each π session owns an underlying `pi --mode rpc` subprocess. One tab = one ses
 - **Stopped explicitly** via `:PiStop` / `pi.stop()` — kills the RPC process for the current tab's session immediately and closes the chat windows. Use this when you want to reclaim resources without closing the tab, or to force a clean restart (a subsequent `:Pi` will spawn a fresh process).
 - **Aborted** via `:PiAbort` / `pi.abort()` — cancels whatever the agent is currently doing mid-turn but keeps the session and process alive, so you can immediately send a new prompt. On a parent session the abort also cascades to its sub-sessions, and the processes of children that already received their task stay alive and reusable (a child still spawning is reclaimed); inside a child view only that child is interrupted, never the parent. Different from `:PiStop`: abort stops the _agent_, stop kills the _process_.
 
+## The command line grew and the workspace shrank
+
+The bottom rows of one π² tab turned into empty command line — the command line grew from 0 to a dozen or more rows (16 / 21 / 30 measured), the chat and its columns shrank by exactly that much, and every other tab kept a zero-height command line. The rows did not come back on their own: the growth returned more than once in the same session, and only `:set cmdheight=0` handed the bottom of the tab back — the height is a Neovim option, not a layout that a later pass would recompute.
+
+Cause: `nvim_win_set_height()` on a window that is the **top-level frame of a tab** — a single-window tab, or the sole window of a side column — cannot resize it. The rows the window is asked to give up become `'cmdheight'` (`frame_setheight()` → `frame_new_height(..., set_ch = true)`), and Neovim's `command_height()` pins that value in an internal `min_set_ch`, so it can only grow. `'cmdheight'` is global **and** local to a tabpage, which is why the growth lands on the current tab even when the resized window belongs to another one.
+
+π² now routes every window-size request through one guarded helper (`lua/pi/ui/frames.lua`): it records the tab's effective `'cmdheight'` before the call and restores that value right after, which also resets the pin — and the value a tab created afterwards inherits. The rows Neovim stole come back and only the command line is affected: when the resized window has a sibling the requested size still lands (`split`, `set_height(5)` → 5 rows, `'cmdheight'` 0), and when it is the tab's sole window the rows go straight back to that window, so the request is a safe no-op there rather than a squeezed layout.
+
+First aid for a session that is already broken (an older version, or a value pinned before you updated): `:set cmdheight=0` resets that tab's value and the pin. The option is tab-local, so a second broken tab needs the same command there, or a restart.
+
 ## What to check when something's wrong
 
 A rough triage checklist for common symptoms:

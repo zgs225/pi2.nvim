@@ -33,6 +33,7 @@
 
 local M = {}
 
+local Frames = require("pi.ui.frames")
 local Sidebar = require("pi.ui.sidebar")
 local Winfix = require("pi.ui.winfix")
 
@@ -232,10 +233,10 @@ local function apply_chat_heights(st)
     if hh < 1 then
         hh = 1
     end
-    pcall(vim.api.nvim_win_set_height, chat.history, hh)
-    pcall(vim.api.nvim_win_set_height, chat.prompt, ph)
+    Frames.set_height(chat.history, hh)
+    Frames.set_height(chat.prompt, ph)
     if awin and ah > 0 then
-        pcall(vim.api.nvim_win_set_height, awin, ah)
+        Frames.set_height(awin, ah)
     end
 end
 
@@ -251,7 +252,7 @@ function M.apply(tab)
     for edge, width in pairs(widths) do
         local panels = Sidebar.panels(tab, edge)
         if #panels > 0 and win_valid(panels[1].win) then
-            pcall(vim.api.nvim_win_set_width, panels[1].win, width)
+            Frames.set_width(panels[1].win, width)
         end
     end
     for _, edge in ipairs({ "left", "right", "top", "bottom" }) do
