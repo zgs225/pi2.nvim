@@ -2,6 +2,7 @@
 
 ---@class pi.SessionAttention
 ---@field pending pi.AttentionEntry[]
+---@field active? { id: string, kind: pi.AttentionKind } The request whose dialog is currently on screen: it is no longer queued, but the model is still blocked on it
 ---@field transition_seq? integer Hide queued entries with seq <= this while a session transition is in flight.
 
 ---@class pi.StartupAnnouncement

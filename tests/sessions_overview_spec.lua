@@ -128,6 +128,25 @@ describe("sessions overview", function()
             assert.are.equal("PiStatusLineAttention", SessionList.dot_hl({ status = "busy", attention = 2 }, 1))
         end)
 
+        it("marks a session blocked on ask with its own steady highlight", function()
+            -- Not the busy blink and not the generic attention colour: the model
+            -- is stalled on the reader, so the same frame on every tick.
+            local row = { status = "busy", attention = 1, ask = 1 }
+            assert.are.equal("PiSessionsListAsk", SessionList.dot_hl(row, 0))
+            assert.are.equal("PiSessionsListAsk", SessionList.dot_hl(row, 1))
+            -- done / attention lose to it, an unseen error still wins
+            assert.are.equal(
+                "PiSessionsListAsk",
+                SessionList.dot_hl({ status = "idle", done = true, attention = 1, ask = 1 }, 0)
+            )
+            assert.are.equal(
+                "PiSessionsListError",
+                SessionList.dot_hl({ status = "idle", error = true, attention = 1, ask = 1 }, 0)
+            )
+            -- no ask pending: the generic attention colour is back
+            assert.are.equal("PiStatusLineAttention", SessionList.dot_hl({ status = "idle", attention = 1 }, 0))
+        end)
+
         it("blinks green for an unseen finished turn, red for an unseen error", function()
             local done = { status = "idle", attention = 0, done = true, error = false }
             assert.are.equal("PiSessionsListDone", SessionList.dot_hl(done, 0))
@@ -319,14 +338,28 @@ describe("sessions overview", function()
             assert.are.equal("●", line:sub(chunks[1][1] + 1, chunks[1][2]))
             assert.are.equal("integration · gemini-3.8-flash-high", line:sub(chunks[2][1] + 1, chunks[2][2]))
         end)
+
+        it("swaps the dot for the ask glyph on a session blocked on a questionnaire", function()
+            local row = { tab = 1, status = "busy", attention = 1, ask = 1, name = "fix login" }
+            assert.are.equal("  󰆆 fix login", (SessionList.format_line(row, 0)))
+            assert.are.equal("󰆆", SessionList.status_glyph(row))
+            local _, chunks = SessionList.format_line(row, 0)
+            -- The glyph keeps the dot's slot and colour chunk, so the
+            -- current-tab marker anchor (marker_col / marker_len) is unchanged.
+            assert.are.equal("󰆆", (SessionList.format_line(row, 0)):sub(chunks[1][1] + 1, chunks[1][2]))
+            assert.are.equal("PiSessionsListAsk", chunks[1][3])
+            -- Idle, busy and dormant rows keep the plain glyph.
+            assert.are.equal("●", SessionList.status_glyph({ status = "idle", attention = 0 }))
+            assert.are.equal("◌", SessionList.status_glyph({ status = "exited", dormant = true }))
+        end)
     end)
 
     describe("build_rows", function()
-        it("maps sessions to rows with status, attention, and name", function()
+        it("reads the pending count from the session, not from its tab", function()
             local a = fake_session({ tab = 10, streaming = true, verb = "Cooking" })
             local b = fake_session({ tab = 11 })
-            local rows = SessionList.build_rows({ a, b }, function(tab)
-                return tab == 11 and 3 or 0
+            local rows = SessionList.build_rows({ a, b }, function(session)
+                return session.tab == 11 and 3 or 0
             end, function(session)
                 return session.tab == 10 and "alpha" or nil
             end, function(session)
@@ -337,12 +370,58 @@ describe("sessions overview", function()
             assert.are.equal("busy", rows[1].status)
             assert.are.equal("alpha", rows[1].name)
             assert.are.equal(0, rows[1].attention)
+            assert.are.equal(0, rows[1].ask)
             assert.are.equal("idle", rows[2].status)
             assert.are.equal(3, rows[2].attention)
+            -- A plain number means "attention count only": nothing claims the
+            -- questionnaire marker.
+            assert.are.equal(0, rows[2].ask)
             assert.is_true(rows[2].done)
             assert.is_false(rows[2].error)
             assert.is_false(rows[1].done)
             assert.is_nil(rows[2].name)
+        end)
+
+        it("keeps a detached parent's own queue off the tab it is rendered under", function()
+            local Sessions = require("pi.sessions.manager")
+            local Manifest = require("pi.subsessions.manifest")
+            local orig_children = Manifest.children_of
+            local orig_get_by_id = Sessions.get_by_id
+            Manifest.children_of = function()
+                return { { _id = "child-a", name = "Alpha", status = "active", parent_id = "parent-uuid", config = {} } }
+            end
+            -- The parent runs detached (its tab is gone) while the current tab
+            -- shows one of its children: the row still reports the parent's
+            -- own blocked questionnaire instead of borrowing the tab's state.
+            local parent = fake_session({ tab = nil })
+            parent.id = "parent-uuid"
+            local child = fake_session({ tab = 42 })
+            child.view_parent_id = "parent-uuid"
+            Sessions.get_by_id = function(id)
+                if id == "parent-uuid" then
+                    return parent
+                end
+                return nil
+            end
+
+            local rows = SessionList.build_rows({ child }, function(session)
+                if session == parent then
+                    return { count = 1, ask = 1 }
+                end
+                return { count = 0, ask = 0 }
+            end, function()
+                return "Parent chat"
+            end)
+
+            Manifest.children_of = orig_children
+            Sessions.get_by_id = orig_get_by_id
+
+            assert.are.equal(0, rows[1].depth)
+            assert.is_true(rows[1].is_tree_parent)
+            assert.are.equal(1, rows[1].attention)
+            assert.are.equal(1, rows[1].ask)
+            assert.are.equal(0, rows[2].attention)
+            assert.are.equal(0, rows[2].ask)
         end)
 
         it("shows the parent row and all siblings when viewing a child", function()
