@@ -265,6 +265,11 @@ local function set_defaults()
     vim.api.nvim_set_hl(0, "PiSessionsListCurrent", { default = true, fg = agent.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiSessionsListCompacting", { default = true, fg = special.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiSessionsListExited", { default = true, fg = diagnostic_error.fg })
+    -- A session blocked on the `ask` tool: the row waits for the reader, so it
+    -- carries its own glyph (󰆆) and a steady colour instead of the busy blink —
+    -- the glyph, not the hue, is what separates "needs an answer" from "still
+    -- working" (themes disagree on what "orange" means, the icon does not).
+    vim.api.nvim_set_hl(0, "PiSessionsListAsk", { default = true, fg = diag_warn.fg or special.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiSessionsListPending", { default = true, fg = comment.fg, italic = true })
     vim.api.nvim_set_hl(0, "PiSessionsListSpinner", { default = true, fg = special.fg })
     vim.api.nvim_set_hl(0, "PiSessionsListFloatTitle", { default = true, fg = title.fg, bold = true })

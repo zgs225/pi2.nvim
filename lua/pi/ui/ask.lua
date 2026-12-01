@@ -289,7 +289,42 @@ end
 ---@field multi boolean
 ---@field text_only boolean
 
-local active = false
+--- Windowing of the questionnaires currently on screen, keyed by tabpage.
+---
+--- A float belongs to one tabpage, so a questionnaire open in another tab is not
+--- on this screen at all: refusing to open here would leave the request queued
+--- behind something the reader cannot even see. It also lets `:PiAttention`
+--- bring an already-open questionnaire forward instead of re-notifying.
+---@type table<pi.TabId, integer>
+local active_wins = {}
+
+--- Bring an already-open questionnaire forward, when this tab is showing it.
+---
+--- `:PiAttention` (and a re-queued request) calls this before giving up: a
+--- float the reader cannot find is worse than one they can see.
+---@return boolean focused
+function M.focus_current()
+    local tab = vim.api.nvim_get_current_tabpage()
+    local win = active_wins[tab]
+    if not win or not vim.api.nvim_win_is_valid(win) then
+        return false
+    end
+    if vim.api.nvim_win_get_tabpage(win) ~= tab then
+        return false
+    end
+    if vim.api.nvim_get_current_win() ~= win then
+        pcall(vim.api.nvim_set_current_win, win)
+    end
+    return true
+end
+
+--- Whether this tab's screen currently shows a questionnaire the user has not
+--- answered yet.
+---@return boolean
+function M.is_showing()
+    local win = active_wins[vim.api.nvim_get_current_tabpage()]
+    return win ~= nil and vim.api.nvim_win_is_valid(win)
+end
 
 --- Open the questionnaire and block on the user.
 ---
@@ -297,14 +332,15 @@ local active = false
 --- times out. `opts.on_hide` fires instead when the float is closed some other
 --- way (`:q`, `<C-w>c`, an overlay collapsing it): the backend is still waiting,
 --- so the caller is expected to re-queue the request. It never fires when `open`
---- itself refuses to open (another ask is already showing).
+--- itself refuses to open (another ask already owns this tab's screen).
 ---@param req pi.AskRequest
 ---@param opts { timeout?: integer, on_done: fun(result: table), on_hide?: fun() }
 ---@return boolean opened
----@return string? reason `"busy"` when another float already owns the screen,
---- `"empty"` when the request carries no questions.
+---@return string? reason `"busy"` when another float already owns this tab's
+--- screen, `"empty"` when the request carries no questions.
 function M.open(req, opts)
-    if active then
+    local tab = vim.api.nvim_get_current_tabpage()
+    if active_wins[tab] and vim.api.nvim_win_is_valid(active_wins[tab]) then
         return false, "busy"
     end
 
@@ -349,20 +385,29 @@ function M.open(req, opts)
     -- `Prompt:focus` defers a `startinsert` for the window it focused; opening
     -- this float steals that focus, so the deferred startinsert lands *here*.
     -- The buffer is read-only and binds normal-mode keys only, which turned
-    -- every keystroke into an E21. Leave insert before opening, and keep the
-    -- float out of it (the guard below beats any startinsert that arrives later,
-    -- whatever the schedule order).
+    -- every keystroke into an E21. Leave insert before opening, keep the float
+    -- out of it (the guard below beats a startinsert that arrives later,
+    -- whatever the schedule order), and re-assert normal mode once the loop
+    -- settles — `Prompt:focus` guards itself now, but a startinsert already in
+    -- flight when the float opened still has to be undone.
     local was_insert = is_insert()
     vim.cmd("stopinsert")
 
     local float = open_float()
     local buf, win = float.buf, float.win
-    active = true
+    active_wins[tab] = win
 
     vim.api.nvim_create_autocmd("InsertEnter", {
         buffer = buf,
         callback = function()
+            -- `stopinsert` is deferred while Neovim is still inside the insert
+            -- transition, so ask again on the next tick.
             vim.cmd("stopinsert")
+            vim.schedule(function()
+                if vim.api.nvim_get_mode().mode:match("^i") then
+                    vim.cmd("stopinsert")
+                end
+            end)
         end,
     })
 
@@ -375,6 +420,12 @@ function M.open(req, opts)
         end
         if vim.api.nvim_get_current_win() ~= win then
             pcall(vim.api.nvim_set_current_win, win)
+        end
+        -- Insert mode belongs to the editor, not to a window: a startinsert
+        -- aimed at the prompt can arrive after the float took focus, and this
+        -- buffer is normal-mode only.
+        if vim.api.nvim_get_mode().mode:match("^i") then
+            vim.cmd("stopinsert")
         end
     end)
 
@@ -542,7 +593,9 @@ function M.open(req, opts)
             pcall(vim.fn.timer_stop, timer)
             timer = nil
         end
-        active = false
+        if active_wins[tab] == win then
+            active_wins[tab] = nil
+        end
         pcall(function()
             if vim.api.nvim_win_is_valid(win) then
                 vim.api.nvim_win_close(win, true)

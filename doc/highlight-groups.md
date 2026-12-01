@@ -189,6 +189,7 @@ The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`
 | `PiSessionsListError` | Status dot when the last turn errored / the process died (blinking red) |
 | `PiSessionsListExited` | Status dot for a dead process (steady error color) |
 | `PiSessionsListIdle` | Status dot for an idle session |
+| `PiSessionsListAsk` | The `󰆆` glyph of a session blocked on the [`ask`](ask.md) tool — steady, bold, and never the busy blink: this row is waiting for an answer, not working |
 | `PiSessionsListDotDim` | Dim phase of blinking dots |
 | `PiSessionsListCurrent` | Marks the current tab's own session dot in the agent color |
 | `PiSessionsListFloatTitle` | Float title for the sessions list window |
