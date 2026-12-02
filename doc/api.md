@@ -133,7 +133,8 @@ pi.toggle_history_blocks()    -- collapse/expand all expandable history blocks
 pi.attention()                -- open the oldest queued request, switching tab if needed
 pi.attention_count(tab?)      -- integer: pending requests in a tab (current tab if omitted)
 pi.attention_total()          -- integer: pending requests across all tabs
-pi.attention_state(tab?)      -- full state snapshot for custom UI
+pi.attention_state(tab?)      -- full state snapshot for custom UI (hidden_count / tabs[tab].hidden
+                              --  report the requests the user minimized)
 pi.has_attention(tab?)        -- boolean shortcut for attention_count > 0
 
 -- Navigation inside the chat

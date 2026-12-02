@@ -276,6 +276,30 @@ describe("attention ask request", function()
         assert.equals(1, #session.attention.pending)
         assert.is_nil(session.attention.active)
         assert.are.same({ count = 1, ask = 1 }, Attention.session_kinds(session))
+        -- ... and it is a minimized one: the statusline can tell the difference
+        -- between "not opened yet" and "hidden by the user".
+        local state = Attention.state()
+        assert.equals(1, state.hidden_count)
+        assert.equals(1, state.tabs[vim.api.nvim_get_current_tabpage()].hidden)
+    end)
+
+    it("carries a minimized ask's draft into the reopen", function()
+        local session = make_session({ id = "sess-ask-draft" })
+        session.tab = vim.api.nvim_get_current_tabpage()
+        Sessions._register_for_test(session)
+
+        assert.is_true(Attention.present(session, ask_event(ask_body())))
+        local draft = { { id = "q1", answered = true, selected = { 2 }, labels = { "SQLite" } } }
+        calls.open[1].opts.on_hide(draft)
+
+        -- The queued entry remembers the draft ...
+        assert.are.same(draft, session.attention.pending[1].draft)
+
+        -- ... and hands it to the float when :PiAttention reopens it, so a
+        -- hide/show cycle costs no typing.
+        assert.is_true(Attention.open_next())
+        assert.equals(2, #calls.open)
+        assert.are.same(draft, calls.open[2].opts.answers)
     end)
 
     it("shows a queued ask when its own tab comes back on screen", function()

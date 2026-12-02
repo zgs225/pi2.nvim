@@ -78,7 +78,8 @@ local KEY_DEFAULTS = {
     clear = "x",
     free_text = "i",
     submit = "ZZ",
-    cancel = { "<Esc>", "q", "ZQ" },
+    hide = "q",
+    cancel = { "<Esc>", "ZQ" },
 }
 
 --- Options the float honours, read at call time (never cached at load).
@@ -330,11 +331,14 @@ end
 ---
 --- `opts.on_done` fires exactly once when the user answers, cancels, or the ask
 --- times out. `opts.on_hide` fires instead when the float is closed some other
---- way (`:q`, `<C-w>c`, an overlay collapsing it): the backend is still waiting,
---- so the caller is expected to re-queue the request. It never fires when `open`
---- itself refuses to open (another ask already owns this tab's screen).
+--- way (`hide`, `:q`, `<C-w>c`, an overlay collapsing it): the backend is still
+--- waiting, so the caller is expected to re-queue the request — and to hand the
+--- draft it receives back as `opts.answers` when it reopens, so a minimized ask
+--- comes back with the answers already given instead of a blank form. It never
+--- fires when `open` itself refuses to open (another ask already owns this tab's
+--- screen).
 ---@param req pi.AskRequest
----@param opts { timeout?: integer, on_done: fun(result: table), on_hide?: fun() }
+---@param opts { timeout?: integer, answers?: pi.AskAnswer[], on_done: fun(result: table), on_hide?: fun(draft: pi.AskAnswer[]) }
 ---@return boolean opened
 ---@return string? reason `"busy"` when another float already owns this tab's
 --- screen, `"empty"` when the request carries no questions.
@@ -345,6 +349,22 @@ function M.open(req, opts)
     end
 
     local cfg = float_cfg()
+
+    -- A `cancel` spec that still lists the `hide` key wins: configurations
+    -- written before `hide` existed keep their `q` (and any other overlap)
+    -- cancelling, and the hint stays silent about a hide key that cannot fire.
+    local hide_keys = {} ---@type pi.KeySpec[]
+    do
+        local cancel_lhs = {}
+        for _, key in ipairs(Keys.resolve(cfg.keys.cancel)) do
+            cancel_lhs[Keys.normalize_lhs(Keys.lhs(key))] = true
+        end
+        for _, key in ipairs(Keys.resolve(cfg.keys.hide)) do
+            if not cancel_lhs[Keys.normalize_lhs(Keys.lhs(key))] then
+                hide_keys[#hide_keys + 1] = key
+            end
+        end
+    end
     local questions = {} ---@type pi.AskFloatQuestion[]
     for _, question in ipairs(req.questions or {}) do
         local options = question.options or {}
@@ -380,6 +400,29 @@ function M.open(req, opts)
     local answers = {} ---@type table<string, pi.AskAnswer>
     for _, question in ipairs(questions) do
         answers[question.id] = { id = question.id, answered = false, selected = {}, labels = {} }
+    end
+
+    -- Reopening a minimized ask: restore the draft the float handed back with
+    -- `on_hide` and land on the first question that still needs an answer (the
+    -- review page when everything is answered), so a hide/show cycle costs no
+    -- typing and no re-navigation.
+    for _, draft in ipairs(opts.answers or {}) do
+        local target = type(draft) == "table" and draft.id ~= nil and answers[draft.id] or nil
+        if target then
+            target.selected = vim.deepcopy(draft.selected or {})
+            target.labels = vim.deepcopy(draft.labels or {})
+            target.custom = draft.custom
+            target.answered = draft.answered == true
+        end
+    end
+    if opts.answers ~= nil then
+        for index, question in ipairs(questions) do
+            if not answers[question.id].answered then
+                state.tab = index
+                break
+            end
+            state.tab = multi_question and review_tab or index
+        end
     end
 
     -- `Prompt:focus` defers a `startinsert` for the window it focused; opening
@@ -465,8 +508,13 @@ function M.open(req, opts)
 
     ---@return string
     local function hint()
+        local hide_hint = #hide_keys > 0 and Strings.t("hint_hide", Keys.lhs(hide_keys[1])) or nil
         if state.tab > #questions then
-            return Strings.t("hint_review")
+            local text = Strings.t("hint_review")
+            if hide_hint then
+                text = text .. " · " .. hide_hint
+            end
+            return text
         end
         local question = questions[state.tab]
         local parts = { Strings.t("hint_move") }
@@ -486,6 +534,9 @@ function M.open(req, opts)
         end
         parts[#parts + 1] = Strings.t("hint_submit")
         parts[#parts + 1] = Strings.t("hint_cancel")
+        if hide_hint then
+            parts[#parts + 1] = hide_hint
+        end
         return table.concat(parts, " · ")
     end
 
@@ -855,6 +906,43 @@ function M.open(req, opts)
         end
     end
 
+    --- The answers so far, in the shape `on_done` would encode them: what a
+    --- hidden float hands back so `:PiAttention` can restore it.
+    ---@return pi.AskAnswer[]
+    local function draft()
+        local list = {} ---@type pi.AskAnswer[]
+        for _, question in ipairs(questions) do
+            local answer = answer_of(question)
+            list[#list + 1] = {
+                id = answer.id,
+                answered = answer.answered,
+                selected = vim.deepcopy(answer.selected),
+                labels = vim.deepcopy(answer.labels),
+                custom = answer.custom,
+            }
+        end
+        return list
+    end
+
+    --- Close the float without answering (`hide`): the caller re-queues the
+    --- request with this draft, so the model keeps waiting and `:PiAttention`
+    --- reopens this very questionnaire with the answers already given. Answering
+    --- on the user's behalf here would fabricate a decision they never made.
+    ---@return nil
+    local function hide()
+        if state.done then
+            return
+        end
+        state.done = true
+        close_window()
+        local snapshot = draft()
+        if opts.on_hide then
+            opts.on_hide(snapshot)
+        else
+            opts.on_done(M.encode(nil, true))
+        end
+    end
+
     -- Bindings: single-character keys through Keys.bind (the same path every
     -- other pi float uses), multi-character vim sequences directly so `gg`/`ZZ`
     -- are not swallowed by a nowait mapping.
@@ -918,6 +1006,9 @@ function M.open(req, opts)
     bind(keys.cancel, function()
         finish(true)
     end)
+    -- `hide` closes the window and `cancel` decides; they are different answers
+    -- and a configuration that makes them the same key keeps the deciding one.
+    bind_sequence(hide_keys, hide)
     for digit = 1, 9 do
         vim.keymap.set("n", tostring(digit), function()
             pick(digit)
@@ -925,23 +1016,12 @@ function M.open(req, opts)
     end
 
     -- Closing the float by other means (`:q`, `<C-w>c`, a plugin's cleanup) is
-    -- not an answer: hand it back to the caller, which re-queues the request so
-    -- the user can reopen it with :PiAttention. Answering for the user here
-    -- would be the fabricated-answer bug the design note warns about.
+    -- not an answer either: it takes the same path as `hide`.
     vim.api.nvim_create_autocmd("WinClosed", {
         pattern = tostring(win),
         once = true,
         callback = function()
-            if state.done then
-                return
-            end
-            state.done = true
-            close_window()
-            if opts.on_hide then
-                opts.on_hide()
-            else
-                opts.on_done(M.encode(nil, true))
-            end
+            hide()
         end,
     })
 

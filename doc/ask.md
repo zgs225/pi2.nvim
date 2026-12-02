@@ -21,7 +21,7 @@ The questionnaire is a float over the chat window (filetype `pi-ask`):
 │    2. Local     no dependencies, per-node cold starts           │
 │    3. Type your own answer…                                     │
 │                                                                 │
-│  j/k move · h/l question · ⏎ confirm · i type · ZZ submit · Esc  │
+│  j/k move · h/l question · ⏎ confirm · i type · ZZ submit · q      │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -51,10 +51,13 @@ All keys are **buffer-local** to the ask float and only fire while it has focus.
 | Clear | `x` | Clear every selection of the current question |
 | Free text | `i` | Answer the current question with your own text instead of an option |
 | Submit | `ZZ` | Send the whole questionnaire; if any question is still unanswered it asks first |
-| Cancel | `<Esc>` / `q` / `ZQ` | Cancels the whole ask |
-| Collapse | closing the float (`:q`, `<C-w>c`) | Hides it **without** answering for you: the request goes back into the [attention queue](attention.md#immediate-vs-queued) and stays there — it does not pop back up on its own, `:PiAttention` reopens it |
+| Minimize | `q` | Hides the float **without** answering for you: the request goes back into the [attention queue](attention.md#immediate-vs-queued) and stays there, the model keeps waiting, and `:PiAttention` reopens this very questionnaire with the answers already given — it does not pop back up on its own |
+| Cancel | `<Esc>` / `ZQ` | Cancels the whole ask |
+| Close (any other route) | `:q`, `<C-w>c`, a plugin closing floats | Same as Minimize |
 
 The float is a normal-mode window: it refuses insert mode (typing `i` opens the free-text dialog instead), and answering it hands insert mode back to the window that had it.
+
+`q` only closes the window, like `q` in `:help` or a quickfix list, and like `q` in the [diff review](diff-review.md) — the keys that **decide** are Vim's quit pair, `ZZ` (submit) and `ZQ` (cancel). A cancel spec that still lists `q` (`ask.keys.cancel = { "<Esc>", "q", "ZQ" }`, the default before `ask.keys.hide` existed) keeps cancelling: the deciding key wins over the closing one, so an older configuration behaves exactly as before.
 
 Differences by shape: a single-question ask hides the progress line and chips, and `h`/`l` do nothing; a multi-question ask advances on `<CR>` and ends on the review page, where `<CR>` or `ZZ` submits and `h`/`l` walk back to a question you want to change. `ZZ` submits from any page (with a confirmation when something is still unanswered); `Esc` always cancels.
 
@@ -99,7 +102,7 @@ The ask is an [attention request](attention.md), but a stricter one: because the
 Entering a session that is already blocked reopens the questionnaire with the float focused, in normal mode (the float never keeps insert mode, and answering hands insert back to the prompt).
 
 - **It did not pop up.** Its session lives in a tab you are not looking at, so switch to that tab — a queued `ask` opens there on its own, without waiting for the prompt. A detached background session has no tab to switch to; `:PiAttention` (or `pi.attention()` from Lua) opens the oldest queued request wherever you are.
-- **I closed it by accident.** Closing the window (`:q`, `<C-w>c`, a plugin cleaning floats up) only hides it — the request goes back to the queue, stops popping back up, and `:PiAttention` reopens it. Switching windows does not close it. Only `<Esc>`, `q`, `ZQ` or `ask.timeout_ms` actually cancel it.
+- **I closed it by accident.** Closing the window (`q`, `:q`, `<C-w>c`, a plugin cleaning floats up) only minimizes it — the request goes back to the queue, stops popping back up, and `:PiAttention` reopens it **with the answers you already gave**: the float hands its draft back when it is hidden, and reopening lands on the first question that still needs one (the review page when none does). Switching windows does not close it. Only `<Esc>`, `ZQ` or `ask.timeout_ms` actually cancel it.
 - **It waits forever.** That is the default (`ask.timeout_ms = nil`). Set a number of milliseconds to have the ask cancelled automatically; the model is then told no answers were provided and has to proceed on a stated assumption — the same outcome as cancelling by hand.
 - **One dialog per question instead of the float.** The host did not understand the payload, so the extension degraded to one plain `ctx.ui.select` per question (rendered by the host's own select dialog, with a free-text escape hatch). Nothing is lost; the tool result carries `details.degraded = true`.
 - **No UI at all** (`pi -p`, JSON mode): the tool answers immediately with a one-line "no interactive UI" instruction and the model continues — it never blocks.

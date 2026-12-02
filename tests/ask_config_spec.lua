@@ -64,18 +64,21 @@ describe("ask config defaults", function()
         assert.are.equal("x", keys.clear)
         assert.are.equal("i", keys.free_text)
         assert.are.equal("ZZ", keys.submit)
+        assert.are.equal("q", keys.hide)
     end)
 
-    it("makes cancel a list that contains <Esc>", function()
+    it("makes cancel a list that contains <Esc> and ZQ but not the hide key", function()
         local cancel = Config.options.ask.keys.cancel
         assert.are.equal("table", type(cancel))
-        local found = false
+        local seen = {}
         for _, key in ipairs(cancel) do
-            if key == "<Esc>" then
-                found = true
-            end
+            seen[key] = true
         end
-        assert.is_true(found, "expected <Esc> among the cancel keys")
+        assert.is_true(seen["<Esc>"], "expected <Esc> among the cancel keys")
+        assert.is_true(seen["ZQ"], "expected ZQ among the cancel keys")
+        -- `q` closes the window (hide); cancelling decides, so it moved to the
+        -- ZQ side of Vim's quit family.
+        assert.is_nil(seen["q"], "q must not cancel by default")
     end)
 
     it("restores the defaults after a user setup()", function()

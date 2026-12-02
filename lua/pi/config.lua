@@ -156,6 +156,7 @@
 ---@class pi.StatusLineAttentionConfig
 ---@field icon? string|false Prefix icon rendered before the component text. Use false to disable.
 ---@field counter? boolean Show the pending attention count next to the icon.
+---@field hidden_icon? string Glyph used instead of `icon` when every pending request in the tab was minimized (an `ask` hidden with `q` / `:PiAttention` reopens it) — the same question bubble the sessions row uses (default "󰆆"). Ignored by `counter` and `icon = false`.
 
 ---@class pi.StatusLineModelConfig
 ---@field icon? string|false Prefix icon rendered before the component text. Use false to disable.
@@ -391,7 +392,8 @@
 ---@field clear pi.KeySpecs Clear every selection of the current question
 ---@field free_text pi.KeySpecs Answer the current question with free text instead of an option
 ---@field submit pi.KeySpecs Send the answers to the model (only when every question is answered)
----@field cancel pi.KeySpecs Cancel the ask; the model then gets "no answers" and must state its assumption
+---@field hide? pi.KeySpecs Close the float without answering: the request stays queued (the model keeps waiting) and `:PiAttention` reopens it with every answer already given (default "q")
+---@field cancel pi.KeySpecs Cancel the ask; the model then gets "no answers" and must state its assumption (default `<Esc>` / `ZQ`). A cancel spec that lists `hide`'s key wins over it, so an older configuration that kept `q` in `cancel` keeps cancelling instead of hiding
 
 ---@class pi.AskConfig
 ---@field enabled? boolean Inject the bundled ask extension (the `ask` tool) into parent RPC processes (default true). Sub-sessions never get it
@@ -625,7 +627,7 @@ local defaults = {
             cost = { icon = "" },
             compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
-            attention = { icon = "󰵚", counter = false },
+            attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
             model = { icon = "󰚩", provider = "ambiguous" },
             thinking = {
                 icon = "󰌵",
@@ -864,7 +866,13 @@ local defaults = {
             clear = "x",
             free_text = "i",
             submit = "ZZ",
-            cancel = { "<Esc>", "q", "ZQ" },
+            -- `q` closes the float without answering (the same "close the window"
+            -- `q` the diff review binds, and the key Vim's own special buffers
+            -- use); `ZZ`/`<Esc>`/`ZQ` are the keys that decide. A cancel spec
+            -- that still lists `q` wins, for configurations written before
+            -- `hide` existed.
+            hide = "q",
+            cancel = { "<Esc>", "ZQ" },
         },
     },
     zen = {

@@ -192,7 +192,7 @@ The shipped groups are `left = { context, attention, queue, compaction }`, `cent
 | Component | Config keys (`statusline.components.*`) | Shows |
 | --- | --- | --- |
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
-| `attention` / `queue` | `attention.icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`) / queued steer and follow-up messages |
+| `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
 | `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status |
 | `model` / `thinking` | `icon`, `provider = "ambiguous"` / `icon`, `colored = false`, `levels.<level>.{icon,text}` | Active model — `"ambiguous"` appends `[provider]` only when the id is served by several providers — and the active thinking level as a letter (`H`, `MIN`, `X`, `MAX`, or the off icon) |

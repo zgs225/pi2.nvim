@@ -116,7 +116,10 @@ require("pi").setup({
             cost = { icon = "" },
             compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
-            attention = { icon = "󰵚", counter = false },
+            -- `hidden_icon` replaces the bell when every pending request was
+            -- minimized (an ask closed with `q`): still blocked, but nothing
+            -- reopens it on its own — :PiAttention does.
+            attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
             -- provider: "ambiguous" (default) appends a [provider] suffix
             -- when the same model id is served by several providers/endpoints,
             -- "always" appends it unconditionally, "never" keeps the bare id.
@@ -641,7 +644,11 @@ require("pi").setup({
             clear = "x",
             free_text = "i",
             submit = "ZZ",
-            cancel = { "<Esc>", "q", "ZQ" },
+            -- Close the float without answering: the request stays queued and
+            -- :PiAttention reopens it. A cancel spec that lists this key wins
+            -- (an older config keeping `q` in `cancel` still cancels).
+            hide = "q",
+            cancel = { "<Esc>", "ZQ" },
         },
     },
 
@@ -829,6 +836,7 @@ The side layout is **three columns**: the chat column, a left column and a right
 | `statusline.components.compaction.near` | `80` | Percentage at which `countdown = "near"` starts showing the distance. |
 | `statusline.components.context.warn` / `.error` | `70` / `90` | Percentage thresholds for the warning/error highlight. |
 | `statusline.components.attention.counter` | `false` | Show the pending attention count next to the icon. |
+| `statusline.components.attention.hidden_icon` | `󰆆` | Glyph used instead of `icon` when every pending request in the tab was minimized (an [`ask`](ask.md) closed with `q`) — the question bubble `:PiSessions` uses for a session blocked on an ask. `counter` and `icon = false` ignore it. |
 | `statusline.components.model.provider` | `"ambiguous"` | Provider suffix: `"never"`, `"ambiguous"` (only when the id exists under several providers), `"always"`. |
 | `statusline.components.thinking.colored` | `false` | Colour the thinking indicator per level. |
 | `statusline.components.thinking.levels.<level>` | `off`…`max`, see the example | Per-level `icon`, `text` and optional `hl` override. |

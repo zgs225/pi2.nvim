@@ -35,19 +35,25 @@ describe("ask float", function()
 
     --- Open a request and collect what the float reports back.
     ---@param questions pi.AskQuestion[]
+    ---@param opts? { answers?: pi.AskAnswer[] } Extra `Ask.open` options (a draft to restore)
     ---@return boolean opened
-    ---@return { done: integer, hidden: integer, payload: table? }
-    local function open(questions)
+    ---@return { done: integer, hidden: integer, payload: table?, draft: pi.AskAnswer[]? }
+    local function open(questions, opts)
         local calls = { done = 0, hidden = 0 }
-        local opened = Ask.open({ questions = questions }, {
+        local base = {
             on_done = function(result)
                 calls.done = calls.done + 1
                 calls.payload = result
             end,
-            on_hide = function()
+            on_hide = function(draft)
                 calls.hidden = calls.hidden + 1
+                calls.draft = draft
             end,
-        })
+        }
+        for key, value in pairs(opts or {}) do
+            base[key] = value
+        end
+        local opened = Ask.open({ questions = questions }, base)
         return opened, calls
     end
 
@@ -137,6 +143,121 @@ describe("ask float", function()
         local win = vim.api.nvim_get_current_win()
         pcall(vim.api.nvim_win_close, win, true)
         vim.wait(20)
+        assert.equals(0, calls.done)
+        assert.equals(1, calls.hidden)
+    end)
+
+    it("minimizes with q instead of cancelling", function()
+        -- `q` is the key that closes a window everywhere else (the diff review,
+        -- Vim's own :help and quickfix); the deciding keys are ZZ and ZQ/<Esc>.
+        local opened, calls = open(single)
+        assert.is_true(opened)
+        press("q")
+        assert.equals(0, calls.done)
+        assert.equals(1, calls.hidden)
+        -- The buffer and its answers survive for :PiAttention to reopen.
+        assert.equals(0, #floats())
+    end)
+
+    it("keeps q cancelling when the configured cancel spec still lists it", function()
+        -- A configuration written before `hide` existed keeps its behaviour:
+        -- the deciding key wins over the closing one, and nothing is re-queued.
+        Config.setup({ ask = { keys = { cancel = { "<Esc>", "q", "ZQ" } } } })
+        local opened, calls = open(single)
+        assert.is_true(opened)
+        press("q")
+        assert.equals(1, calls.done)
+        assert.is_true(calls.payload.cancelled)
+        assert.equals(0, calls.hidden)
+    end)
+
+    it("hands the answers given so far back when minimized", function()
+        local opened, calls = open({
+            {
+                id = "q1",
+                header = "DB",
+                question = "Which database?",
+                options = { { label = "SQLite" }, { label = "Postgres" } },
+            },
+            {
+                id = "q2",
+                header = "Ext",
+                question = "Which extension?",
+                options = { { label = ".db" }, { label = ".sqlite" } },
+            },
+        })
+        assert.is_true(opened)
+        press("2")
+        press("q")
+        assert.equals(1, calls.hidden)
+        assert.equals(0, calls.done)
+        -- The draft is what :PiAttention hands back to `open` as `answers`.
+        assert.is_table(calls.draft)
+        assert.are.equal("q1", calls.draft[1].id)
+        assert.is_true(calls.draft[1].answered)
+        assert.are.same({ 2 }, calls.draft[1].selected)
+        assert.are.same({ "Postgres" }, calls.draft[1].labels)
+        assert.is_false(calls.draft[2].answered)
+    end)
+
+    it("reopens a minimized ask with its answers and the first open question", function()
+        local opened, calls = open({
+            {
+                id = "q1",
+                header = "DB",
+                question = "Which database?",
+                options = { { label = "SQLite" }, { label = "Postgres" } },
+            },
+            {
+                id = "q2",
+                header = "Ext",
+                question = "Which extension?",
+                options = { { label = ".db" }, { label = ".sqlite" } },
+            },
+        })
+        assert.is_true(opened)
+        press("2")
+        press("q")
+        local draft = calls.draft
+
+        -- :PiAttention reopens the same request with that draft.
+        local reopened, second = open({
+            {
+                id = "q1",
+                header = "DB",
+                question = "Which database?",
+                options = { { label = "SQLite" }, { label = "Postgres" } },
+            },
+            {
+                id = "q2",
+                header = "Ext",
+                question = "Which extension?",
+                options = { { label = ".db" }, { label = ".sqlite" } },
+            },
+        }, { answers = draft })
+        assert.is_true(reopened)
+        -- q1 is still answered (the chip row marks it) and the float landed on
+        -- q2, the first question that still needs one.
+        assert.matches("ask · 2/2", buffer_text())
+        assert.matches("■DB", buffer_text())
+        assert.matches("Which extension?", buffer_text())
+
+        -- Submitting from there sends both answers, not just the new one.
+        press("2")
+        press("ZZ")
+        assert.equals(1, second.done)
+        assert.are.same({ "Postgres" }, second.payload.answers[1].labels)
+        assert.are.same({ ".sqlite" }, second.payload.answers[2].labels)
+    end)
+
+    it("honours a remapped hide key", function()
+        Config.setup({ ask = { keys = { hide = "<C-n>" } } })
+        local opened, calls = open(single)
+        assert.is_true(opened)
+        press("q")
+        assert.equals(0, calls.done)
+        assert.equals(0, calls.hidden)
+        press("<C-n>")
         assert.equals(0, calls.done)
         assert.equals(1, calls.hidden)
     end)
