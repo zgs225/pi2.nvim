@@ -610,7 +610,7 @@ The **center** group is centered in the window and has placement priority: when 
 | `cost` | `$7.665` | Session cost is greater than zero |
 | `context` | `63.9%/200k` / `?/200k` | Current context window usage — percentage + total. Deliberately text-free: the compaction distance lives on the `compaction` marker. It reads `?/200k` while the context is unknown — before the first response, and after a compaction until a response lands, because the retained tail's usage describes the pre-compaction prompt (the same reading pi's own footer and `:PiSessionStats` show) |
 | `compaction` | `󰏗` / `󰏗 37k` | Auto-compaction is enabled — the same icon as the compaction summary label. With `countdown` on it also carries the distance to pi's automatic compaction threshold — see [Compaction countdown](#compaction-countdown) |
-| `attention` | `󰵚` / `󰵚 2` | There's at least one pending attention request |
+| `attention` | `󰵚` / `󰵚 2` / `󰆆` | There's at least one pending attention request. `󰆆` (the `hidden_icon`) means every one of them was minimized — an [`ask`](ask.md) closed with `q` keeps the model blocked, but nothing reopens it on its own except `:PiAttention` |
 | `model` | `claude-opus-4-6` / `claude-opus-4-6  [anthropic]` | A model is active. The `[provider]` suffix appears when the same model id is served by several providers (or by one provider through several base URLs) — see the `provider` option below |
 | `thinking` | `󰌵 H` / `󰹏` | The current model supports reasoning |
 | `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
@@ -649,8 +649,10 @@ statusline = {
         -- `cost` supports the same thresholds as raw numbers.
         -- cost = { icon = "", warn = 5, error = 10 },
 
-        -- `attention` can show a numeric counter instead of the icon.
-        attention = { icon = "󰵚", counter = false },
+        -- `attention` can show a numeric counter instead of the icon, and
+        -- swaps the icon for `hidden_icon` once every pending request of the
+        -- tab was minimized (an ask closed with `q`).
+        attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
 
         -- `thinking` shows a compact letter indicator with level-specific
         -- colors (`colored = true` by default) and customizable `levels`:

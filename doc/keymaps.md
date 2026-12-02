@@ -99,8 +99,9 @@ The [ask](ask.md) questionnaire is the one π window with its own vim-style keym
 | `x` | Clear every selection of the current question |
 | `i` | Answer the current question with free text |
 | `ZZ` | Submit the whole questionnaire (asks first when a question is unanswered) |
-| `<Esc>` / `q` / `ZQ` | Cancel the ask |
-| `<C-w>c` / `:q` | Close the float without cancelling it (the request returns to the attention queue) |
+| `<Esc>` / `ZQ` | Cancel the ask |
+| `q` | Minimize the float without cancelling it: the request returns to the attention queue, the model keeps waiting, and `:PiAttention` reopens it with the answers given so far |
+| `<C-w>c` / `:q` | Same as `q` (any other way of closing the float) |
 
 Every key above except `1`–`9` is configurable through `ask.keys` (see [Configuration](configuration.md)); `1`–`9` are always bound.
 

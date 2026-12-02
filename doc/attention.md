@@ -24,7 +24,7 @@ Both are no-ops when there's nothing queued.
 
 By default (`attention.auto_open_on_prompt_focus = true`), simply focusing the π prompt with an empty draft pulls the next queued request for the current tab automatically.
 
-Requests you dismissed without answering (a hidden [ask](ask.md) float, closed with `:q`) are skipped here on purpose: they stay in the queue — the agent is still blocked on them — but do not pop back up until you run `:PiAttention`. This matches the mental model of "the prompt is the place where the agent talks to you" — when you show up at the prompt ready to interact, π dispatches whatever's pending.
+Requests you dismissed without answering (a minimized [ask](ask.md) float, closed with `q` or `:q` — it keeps its draft, so reopening restores the answers already given) are skipped here on purpose: they stay in the queue — the agent is still blocked on them — but do not pop back up until you run `:PiAttention`. This matches the mental model of "the prompt is the place where the agent talks to you" — when you show up at the prompt ready to interact, π dispatches whatever's pending.
 
 Disable this if you prefer to control the timing manually:
 
@@ -65,6 +65,13 @@ pi.attention_total()         -- pending requests across all tabs
 pi.has_attention()           -- boolean shortcut for the current tab
 pi.attention_state()         -- full state snapshot
 ```
+
+The snapshot carries a minimized breakdown as well, so a custom statusline can
+tell "not opened yet" from "the user put it aside": `state.hidden_count` is the
+minimized share of `state.total_count`, and `state.tabs[tab].hidden` is that tab's
+own share. Both count as pending, because the model is still blocked — the built-in
+`attention` component uses the difference to swap its icon (see
+[Statusline](usage.md#built-in-components)).
 
 pi2.nvim also fires a `User` autocmd when a new request is added to the queue:
 

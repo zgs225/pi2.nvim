@@ -15,6 +15,7 @@ local Notify = require("pi.notify")
 ---@field seq integer Global arrival order across sessions
 ---@field kind pi.AttentionKind
 ---@field expires_at integer?
+---@field draft pi.AskAnswer[]? Answers a minimized `ask` float handed back, restored when it reopens
 ---@field open fun(): boolean opened
 ---@field hidden boolean? Set when the user dismissed the request without answering
 --- it: it stays in the queue (the backend is still blocked) but no longer pops
@@ -22,11 +23,14 @@ local Notify = require("pi.notify")
 
 ---@class pi.AttentionTabState
 ---@field count integer
+---@field hidden integer Requests the user minimized (`hidden`) — kept in the queue, but not
+--- auto-reopened; `count` includes them because the backend is just as blocked.
 
 ---@class pi.AttentionState
 ---@field current_tab pi.TabId
 ---@field current_tab_count integer
 ---@field total_count integer
+---@field hidden_count integer Minimized requests across all tabs (the subset of `total_count`)
 ---@field tabs table<pi.TabId, pi.AttentionTabState>
 
 local uv = vim.uv or vim.loop
@@ -201,6 +205,7 @@ local function build_state(current_tab)
         current_tab = resolve_tab(current_tab),
         current_tab_count = 0,
         total_count = 0,
+        hidden_count = 0,
         tabs = {},
     }
 
@@ -210,15 +215,23 @@ local function build_state(current_tab)
         for _, entry in ipairs(pending_entries(session)) do
             if is_visible(session, entry, now) then
                 state.total_count = state.total_count + 1
+                local minimized = entry.hidden == true
+                if minimized then
+                    state.hidden_count = state.hidden_count + 1
+                end
                 if session.tab ~= nil then
                     local tab_state = state.tabs[session.tab]
                     if not tab_state then
                         tab_state = {
                             count = 0,
+                            hidden = 0,
                         }
                         state.tabs[session.tab] = tab_state
                     end
                     tab_state.count = tab_state.count + 1
+                    if minimized then
+                        tab_state.hidden = tab_state.hidden + 1
+                    end
                 end
             end
         end
@@ -342,10 +355,12 @@ end
 
 ---@param session pi.Session
 ---@param msg pi.RpcEvent
+---@param opts? { draft?: pi.AskAnswer[] } A draft a minimized `ask` handed back
 ---@return pi.AttentionEntry?
-local function build_entry(session, msg)
+local function build_entry(session, msg, opts)
     local id = tostring(msg.id or "")
     local expires_at = type(msg.timeout) == "number" and (now_ms() + msg.timeout) or nil
+    local draft = type(opts) == "table" and type(opts.draft) == "table" and opts.draft or nil
 
     if msg.method == "select" then
         if msg.title == "__pi_ask__" then
@@ -379,6 +394,9 @@ local function build_entry(session, msg)
                     local finished = false
                     local ok, opened, reason = pcall(Ask.open, req, {
                         timeout = timeout,
+                        -- A draft from a previous minimize: the float reopens with
+                        -- the answers already given instead of a blank form.
+                        answers = draft,
                         on_done = function(result)
                             finished = true
                             clear_active(session, id)
@@ -391,11 +409,12 @@ local function build_entry(session, msg)
                         -- Hiding the float (closed by any other means) must not
                         -- answer for the user: put the request back in the queue
                         -- so :PiAttention can reopen it, and the backend keeps
-                        -- waiting exactly as it did before.
-                        on_hide = function()
+                        -- waiting exactly as it did before. The draft rides along
+                        -- so reopening restores what was already answered.
+                        on_hide = function(draft)
                             finished = true
                             clear_active(session, id)
-                            M.present(session, msg, { force_queue = true, hidden = true })
+                            M.present(session, msg, { force_queue = true, hidden = true, draft = draft })
                         end,
                     })
                     if not ok then
@@ -668,16 +687,18 @@ M._prune_stale_queue = prune_stale_queue
 --- while the π prompt has focus and no draft. Anything else is queued.
 ---@param session pi.Session
 ---@param msg pi.RpcEvent
----@param opts? { force_queue?: boolean, hidden?: boolean, quiet?: boolean } When
+---@param opts? { force_queue?: boolean, hidden?: boolean, quiet?: boolean, draft?: pi.AskAnswer[] } When
 --- `force_queue` is set the request is queued even if the prompt is focused, so
 --- a float the user just dismissed does not immediately reopen. `hidden`
 --- additionally keeps it out of the auto-open-on-prompt-focus path: only
---- :PiAttention reopens it. `quiet` skips the in-editor notice — used when the
---- request is re-queued behind a questionnaire that is already on screen, where a
---- second toast would only repeat what the reader can see.
+--- :PiAttention reopens it. `draft` carries the answers a minimized `ask` float
+--- handed back, so `:PiAttention` restores them. `quiet` skips the in-editor
+--- notice — used when the request is re-queued behind a questionnaire that is
+--- already on screen, where a second toast would only repeat what the reader can
+--- see.
 ---@return boolean handled
 function M.present(session, msg, opts)
-    local entry = build_entry(session, msg)
+    local entry = build_entry(session, msg, opts)
     if not entry then
         return false
     end
@@ -685,6 +706,9 @@ function M.present(session, msg, opts)
     local force_queue = type(opts) == "table" and opts.force_queue == true
     if type(opts) == "table" and opts.hidden == true then
         entry.hidden = true
+    end
+    if type(opts) == "table" and type(opts.draft) == "table" then
+        entry.draft = opts.draft
     end
     -- A blocking `ask` is not a dialog that can wait: the model cannot continue
     -- until it is answered, so gating it on prompt focus stalled the turn behind
@@ -910,6 +934,18 @@ end
 ---@return integer
 function M.total_count()
     return build_state().total_count
+end
+
+--- Count the requests in a tab that the user minimized (an `ask` closed with
+--- `hide`). They count as pending — the backend is blocked — but nothing
+--- reopens them except `:PiAttention`.
+--- Pass nil or 0 for the current tab.
+---@param tab? pi.TabId|0
+---@return integer
+function M.hidden_count(tab)
+    local state = build_state(tab)
+    local current = state.tabs[state.current_tab]
+    return current and current.hidden or 0
 end
 
 --- Pending requests of ONE session, counted by kind.

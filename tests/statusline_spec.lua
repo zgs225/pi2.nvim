@@ -121,6 +121,45 @@ describe("statusline", function()
         assert.is_nil(status_row():find("⏵", 1, true))
     end)
 
+    it("attention: a minimized request swaps the icon for the hidden glyph", function()
+        local Attention = require("pi.attention")
+        local real_count, real_hidden = Attention.count, Attention.hidden_count
+        local count, minimized = 1, 0
+        Attention.count = function()
+            return count
+        end
+        Attention.hidden_count = function()
+            return minimized
+        end
+
+        local ok, err = pcall(function()
+            local cfg = Config.options.statusline.components.attention
+            sl:render()
+            assert.is_not_nil(status_row():find(cfg.icon, 1, true), "an unopened request keeps the bell icon")
+
+            -- Every pending request minimized (an ask closed with `q`): nothing
+            -- will reopen it on its own, so the glyph says "waiting for you".
+            minimized = 1
+            sl:render()
+            local icon = status_row()
+            assert.is_not_nil(icon:find(cfg.hidden_icon, 1, true))
+            assert.is_nil(icon:find(cfg.icon, 1, true))
+
+            -- One of two minimized is not "all minimized": the bell stays.
+            count, minimized = 2, 1
+            sl:render()
+            assert.is_not_nil(status_row():find(cfg.icon, 1, true))
+
+            -- counter mode reports the number, whatever the glyph would be.
+            Config.options.statusline.components.attention = { counter = true }
+            sl:render()
+            assert.is_not_nil(status_row():find("2", 1, true))
+        end)
+
+        Attention.count, Attention.hidden_count = real_count, real_hidden
+        assert.is_true(ok, tostring(err))
+    end)
+
     it("compaction is in the default layout and shows the label icon when auto-compaction is on", function()
         local icon = Config.options.labels.compaction
         assert.is_not_nil(icon)

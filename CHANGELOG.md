@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-02
+
+- **BREAKING:** `q` in the [`ask`](doc/ask.md) float now **minimizes** instead of cancelling. It closes the window the way `q` closes `:help`, a quickfix list and the diff review: the request goes back into the attention queue, the model keeps waiting, and `:PiAttention` reopens the same questionnaire with the answers already given — so a long review no longer has to pick between "block my whole screen" and "throw the question away". Cancelling is still one explicit key away (`<Esc>` / `ZQ`, Vim's quit-without-writing pair), matching `ZZ` for submit. New `ask.keys.hide` (default `"q"`) and the default `ask.keys.cancel` is now `{ "<Esc>", "ZQ" }`; a cancel spec that still lists `q` wins over `hide`, so an existing configuration keeps cancelling exactly as before.
+
+- **ADDED:** `statusline.components.attention.hidden_icon` (default `󰆆`, the question bubble `:PiSessions` uses for a session blocked on an ask) replaces the attention bell once **every** pending request in the tab was minimized. The state snapshot grew `hidden_count` / `tabs[tab].hidden` for custom statuslines, tablines and extension widgets; both still count as pending, because the model is blocked either way.
+
 ## 2026-12-01
 
 - **BREAKING:** `layout.side.full_tab` now defaults to **`"always"`**: `<leader>ap` takes the current tab over — the buffer that was there comes back, with its cursor and window options, when the agent hides — and a tab that shows **several windows** is never taken over, because the agent opens its own tab instead of squeezing into one window of your split. `"auto"` (take over only an unnamed, unmodified single window) and `"never"` (the side-by-side split) are unchanged. Code is viewed on demand: `gf` on a path opens the file in its own tab.

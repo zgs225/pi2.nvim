@@ -169,11 +169,13 @@ local function normalize_chunks(result, hl)
 end
 
 --- Prefix a built-in component's first chunk with its configured icon.
+--- `attention` renders its own glyph: which one depends on whether the pending
+--- requests are on screen or minimized, so it cannot be a prefix added afterwards.
 ---@param name pi.StatusLineBuiltinName
 ---@param chunks pi.StatusLineChunk[]
 ---@return pi.StatusLineChunk[]
 local function prepend_icon(name, chunks)
-    if name == "thinking" then
+    if name == "thinking" or name == "attention" then
         return chunks
     end
     local icon = component_config(name).icon
@@ -282,7 +284,7 @@ function builtin.compaction(state)
     return glyph .. " " .. text, hl
 end
 
---- 󰵚 / 󰵚 2
+--- 󰵚 / 󰵚 2 — or 󰆆 when every pending request was minimized
 ---@param tab pi.TabId
 ---@return pi.StatusLineComponentFn
 local function attention_component(tab)
@@ -301,7 +303,17 @@ local function attention_component(tab)
             return tostring(count), "PiStatusLineAttention"
         end
 
-        return "", "PiStatusLineAttention"
+        -- A minimized request is still blocking the model, but nothing will pop
+        -- it back up: the glyph says "waiting for an answer" (the sessions
+        -- row's question bubble) instead of "something you have not opened".
+        local icon = cfg.icon
+        if type(icon) ~= "string" then
+            icon = "󰵚"
+        end
+        if Attention.hidden_count(tab) >= count and type(cfg.hidden_icon) == "string" and cfg.hidden_icon ~= "" then
+            icon = cfg.hidden_icon
+        end
+        return icon, "PiStatusLineAttention"
     end
 end
 
