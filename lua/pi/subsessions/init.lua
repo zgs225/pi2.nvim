@@ -8,6 +8,7 @@ local Dialog = require("pi.ui.dialog")
 local Manifest = require("pi.subsessions.manifest")
 local Read = require("pi.subsessions.read")
 local Batch = require("pi.subsessions.batch")
+local Message = require("pi.subsessions.message")
 local Sessions = require("pi.sessions.manager")
 local Reaper = require("pi.subsessions.reaper")
 
@@ -2311,6 +2312,19 @@ function M.handle_host(parent, payload, on_done)
             return result
         end
         return
+    end
+
+    if action == "message_subagent" then
+        -- Pre-flight rejections (unknown target, foreign lineage, cap, bad
+        -- message) answer synchronously; an accepted message answers through
+        -- the callback once the child's RPC acknowledges it, so `on_done` is the
+        -- normal shape and the return value is only a convenience for callers
+        -- that pass none.
+        if on_done then
+            Message.handle(parent, params, on_done)
+            return
+        end
+        return Message.handle(parent, params)
     end
 
     local err = { error = "unknown action: " .. action }

@@ -24,6 +24,12 @@ local MANIFEST_FILE = ".pi2-subsessions.json"
 ---@field run_generation? integer Monotonic run counter: 1 on spawn, bumped by every revive/reuse, so a late settle can tell a superseded run from the current one.
 ---@field workspace? string Workspace cwd that owns this row (the parent session's cwd). Recorded so a row found on disk — whose workspace directory name cannot be decoded — still yields a usable base for revive/rebuild.
 ---@field session_file? string pi session transcript file reported by the backend at spawn/revive. Authoritative for a child whose JSONL lives in another workspace (its own worktree).
+---@field message_count_run? integer Messages accepted via `message_subagent` for the child's current run (see `message_generation`).
+---@field message_generation? integer The `run_generation` the count belongs to: a mismatch means the count is stale and reads as zero.
+---@field last_message_at? string ISO8601 time of the last accepted `message_subagent`.
+---@field last_message_mode? "steer"|"queue" Mode the last message was actually sent with (a downgraded steer reads `queue`).
+---@field last_message_disposition? string pi's own answer (`queued` / `handled` / `started`): the message was accepted, never "delivered".
+---@field last_message_downgraded? boolean True when a `steer` had to be re-sent as a queued follow-up.
 ---@field worktree? table Worktree metadata when the child runs in an isolated checkout (recorded by `pi.subsessions.spawn`).
 ---@field assigned_worktree? table Pre-existing linked worktree explicitly assigned to this child. Never owned: close/crash/reaper never release it, and a revive revalidates it instead of falling back.
 

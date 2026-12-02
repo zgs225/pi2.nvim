@@ -55,6 +55,7 @@ local TOOL_ICONS = {
     read_subagent = nf(0xF0229), -- nf-md-file-eye-outline
     list_batches = nf(0xF0CB8), -- nf-md-format-list-numbered
     dispatch_subagents = nf(0xF0E6F), -- nf-md-source-branch
+    message_subagent = nf(0xF036A), -- nf-md-message-text-outline
     poll_subagents = nf(0xF051C), -- nf-md-progress-clock
     wait_subagents = nf(0xF0955), -- nf-md-clock-check-outline
     stop_subagents = nf(0xF0680), -- nf-md-stop-circle-outline
@@ -2168,6 +2169,25 @@ local renderers = {
         end,
         inline_status = function(result)
             return SubToolUi.list_batches_status(SubToolUi.result_details(result))
+        end,
+    },
+    message_subagent = {
+        inline = true,
+        display_name = function()
+            return SubToolUi.display_name("message_subagent")
+        end,
+        inline_text = function(_, args)
+            if type(args) ~= "table" or type(args.target) ~= "string" then
+                return nil
+            end
+            return SubToolUi.child_name(args.target) or SubToolUi.short_id(args.target)
+        end,
+        -- pi's receipt for an *accepted* message (`queued` / `handled` /
+        -- `started`), plus `steer→queue` when the steer had to become a queued
+        -- follow-up: the correction then waits for the child to stop instead of
+        -- landing before its next LLM call, and the row must not hide that.
+        inline_status = function(result)
+            return SubToolUi.message_status(SubToolUi.result_details(result))
         end,
     },
     stop_subagents = {
