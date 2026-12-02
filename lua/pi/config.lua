@@ -452,6 +452,8 @@
 ---@field report_mode? "last_message" Report mode when sub-session completes (default "last_message")
 ---@field default_config? "inherit"|"default" Sub-session model/thinking default (default "inherit")
 ---@field max_batch_size? integer Max items per dispatch_subagents batch (default 5)
+---@field max_messages_per_run? integer Max `message_subagent` messages per child run (default 5; 0 disables the cap)
+---@field message_default_mode? "steer"|"queue" Default delivery mode when `message_subagent` states none (default "steer")
 ---@field batch_timeout_ms? integer Default wait_subagents timeout (default 300000)
 ---@field batch_ttl_hours? integer Hours to retain completed batch records (default 24)
 ---@field tools? string[] Child tool allowlist (default: nil — inherit every tool)
@@ -710,6 +712,8 @@ local defaults = {
         report_mode = "last_message",
         default_config = "inherit",
         max_batch_size = 5,
+        max_messages_per_run = 5,
+        message_default_mode = "steer",
         batch_timeout_ms = 300000,
         batch_ttl_hours = 24,
         show_full_ids = false,

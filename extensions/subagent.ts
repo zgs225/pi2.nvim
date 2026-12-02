@@ -55,6 +55,7 @@ const HOST_TITLE = "__pi_subagent__";
 const ORCHESTRATOR_NOTE = [
 	"You are a coding agent that may spawn subagents. Use them for parallelizable, modular, or context-heavy work: independent modules, broad exploration, large migrations, batch fixes, and separate review/testing. Keep architecture, interfaces, and final integration. Avoid them for small edits, tightly coupled changes, sequential dependencies, or shared runtime context. Give each subagent clear scope, exclusive files, acceptance criteria, and concise reports. Spawn only when coordination cost beats doing it yourself.",
 	'Constrain a read-only child with tools: ["read", "grep", "find", "ls"] so it cannot edit — a prompt alone will not stop it.',
+	"Correct a child that is already running with message_subagent instead of spawning a replacement: mode steer (the default) lands after its current tool calls and before its next LLM call, queue waits until it stops. It never starts a run — a child that is not running belongs in dispatch_subagents({ target, message }).",
 ].join("\n");
 
 const ModelRefSchema = Type.Object(
@@ -550,6 +551,33 @@ export default function subagentBridge(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			return hostRequest(ctx, "stop_subagents", params, signal);
+		},
+	});
+
+	pi.registerTool({
+		name: "message_subagent",
+		label: "Message Sub-agent",
+		promptSnippet: "Send a mid-run instruction to a running sub-agent (steer, or queue for when it stops)",
+		description:
+			"Send one mid-run instruction to a sub-agent that is already running. Use it to correct direction, add a constraint, or answer something a child got wrong — not to start work: a child that is not running is refused with a hint to `dispatch_subagents({ target, message })`, because starting a run keeps its batch accounting, settlement and reporting in one place. `mode` picks the delivery point pi honors: `steer` (default) is delivered after the child's current assistant turn finishes its tool calls and before its next LLM call; `queue` is delivered once the child stops (no more tool calls and no more steers). Returns { ok, target, mode, disposition, downgraded? }, where `disposition` is pi's own answer (`queued` / `handled` / `started`) and means the message was *accepted*, never that it was delivered; a `steer` that had to become a queued follow-up comes back as `mode: 'queue'` with `downgraded: true`, so the correction is known to land later than asked. Refusals are { error, hint? }: an unknown or other-parent target, a target that is not running, `subagent.max_messages_per_run` reached for the current run (default 5), a mode other than `steer` / `queue`, an empty message, or a message over 4000 characters.",
+		parameters: Type.Object({
+			target: Type.String({
+				description:
+					"Sub-agent session id (UUID) from list_subagents, belonging to this session's lineage. A display name is not accepted.",
+			}),
+			message: Type.String({
+				description:
+					"Instruction for the running child. Plain text, at most 4000 characters. Say what to change, not what the whole task is — the child keeps its context and its brief.",
+			}),
+			mode: Type.Optional(
+				Type.String({
+					description:
+						"'steer' (default) delivers after the child's current tool calls, before its next LLM call — a mid-run course correction. 'queue' delivers when the child stops. Omitted: subagent.message_default_mode.",
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			return hostRequest(ctx, "message_subagent", params, signal);
 		},
 	});
 }

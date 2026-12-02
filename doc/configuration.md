@@ -416,6 +416,8 @@ require("pi").setup({
         default_config = "inherit", -- "inherit" parent model/thinking, or "default"
         -- tools = { "read", "grep", "find", "ls" }, -- child tool allowlist: replaces the whole selection (nil = inherit every tool)
         max_batch_size = 5, -- max items per dispatch_subagents batch
+        max_messages_per_run = 5, -- max message_subagent instructions per child run (0 disables the cap)
+        message_default_mode = "steer", -- message_subagent delivery when the call states none: "steer" (mid-run) or "queue" (once the child stops)
         batch_timeout_ms = 300000, -- default wait_subagents timeout (5 min)
         batch_ttl_hours = 24, -- retain completed batch records (hours)
         reap_after_minutes = 30, -- minutes a settled child process idles before it is auto-closed (0 disables event-driven reaping)
@@ -908,6 +910,8 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `subagent.report_mode` | `"last_message"` | The completion report uses the child's last assistant output. |
 | `subagent.default_config` | `"inherit"` | Child model/thinking: `"inherit"` the parent's or `"default"`. |
 | `subagent.max_batch_size` | `5` | Max items per `dispatch_subagents` batch. |
+| `subagent.max_messages_per_run` | `5` | Max `message_subagent` instructions per child **per run**; a revive restarts the budget (`0` disables the cap). |
+| `subagent.message_default_mode` | `"steer"` | Delivery point for `message_subagent` when the call omits `mode`: `"steer"` (after the child's current tool calls, before its next LLM call) or `"queue"` (once the child stops). |
 | `subagent.batch_timeout_ms` | `300000` | Default `wait_subagents` timeout (5 min). |
 | `subagent.batch_ttl_hours` | `24` | How long completed batch records are kept. |
 | `subagent.reap_after_minutes` | `30` | Minutes a settled child idles before it is auto-closed (`0` disables event-driven reaping). |

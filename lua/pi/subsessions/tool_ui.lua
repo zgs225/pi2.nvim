@@ -11,6 +11,7 @@ local SUBAGENT_TOOLS = {
     read_subagent = true,
     list_batches = true,
     dispatch_subagents = true,
+    message_subagent = true,
     poll_subagents = true,
     wait_subagents = true,
     stop_subagents = true,
@@ -23,6 +24,7 @@ local LABELS = {
         read_subagent = "子·读",
         list_batches = "子·批次",
         dispatch_subagents = "子·派发",
+        message_subagent = "子·消息",
         poll_subagents = "子·轮询",
         wait_subagents = "子·等待",
         stop_subagents = "子·停止",
@@ -32,6 +34,7 @@ local LABELS = {
         read_subagent = "sub·read",
         list_batches = "sub·batches",
         dispatch_subagents = "sub·dispatch",
+        message_subagent = "sub·msg",
         poll_subagents = "sub·poll",
         wait_subagents = "sub·wait",
         stop_subagents = "sub·stop",
@@ -785,6 +788,37 @@ function M.list_batches_status(details)
         return ("(%d 个批次，%d 进行中)"):format(#details.batches, running)
     end
     return ("(%d batches, %d running)"):format(#details.batches, running)
+end
+
+--- Delivery receipt of a `message_subagent` call.
+---
+--- `disposition` is pi's own answer and means *accepted*, never delivered, so it
+--- is rendered verbatim (`queued` / `handled` / `started`) rather than smoothed
+--- into a "sent" that would overstate it. A downgrade — the `steer` had to be
+--- re-sent as a queued follow-up — reads `steer→queue`, because the caller asked
+--- for a mid-run correction and did not get one.
+---@param details? table
+---@return string?
+function M.message_status(details)
+    if type(details) ~= "table" then
+        return nil
+    end
+    if type(details.error) == "string" and details.error ~= "" then
+        return "! " .. M.excerpt(details.error, 60)
+    end
+    local parts = {}
+    local mode = details.mode
+    if type(mode) == "string" and mode ~= "" then
+        parts[#parts + 1] = details.downgraded and (mode .. "→queue") or mode
+    end
+    local disposition = details.disposition
+    if type(disposition) == "string" and disposition ~= "" then
+        parts[#parts + 1] = disposition
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return "(" .. table.concat(parts, " · ") .. ")"
 end
 
 --- Status values a worker report may close with. Anything else is not a
