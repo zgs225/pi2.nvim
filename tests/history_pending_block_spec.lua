@@ -6,6 +6,28 @@
 
 local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
+local Text = require("pi.ui.chat.text")
+
+--- True when `s` ends on a complete UTF-8 character (no orphaned leading byte).
+---@param s string
+---@return boolean
+local function utf8_intact(s)
+    local i = 1
+    while i <= #s do
+        local len = Text.utf8_len(s:byte(i))
+        if i + len - 1 > #s then
+            return false
+        end
+        for j = i + 1, i + len - 1 do
+            local b = s:byte(j)
+            if b < 0x80 or b >= 0xc0 then
+                return false
+            end
+        end
+        i = i + len
+    end
+    return true
+end
 
 local ns = vim.api.nvim_create_namespace("pi-chat")
 local TAB = 1320
@@ -142,6 +164,30 @@ describe("history pending block rendering", function()
         assert.are.same(images, entry.images)
 
         teardown(h)
+    end)
+
+    it("truncates a multi-byte preview on a character boundary", function()
+        local h = setup_history({ "content line" })
+        -- 30 CJK chars = 90 bytes but only 60 display columns: nothing to cut,
+        -- and the old byte-based cap cut it anyway.
+        local fits = string.rep("你负责制定计划", 5) -- 6 chars × 5 = 30 chars, 60 cols
+        h:add_pending_queue_entry("steer", fits, fits)
+        local row = block_lines(h)[2]
+        assert.is_true(utf8_intact(row))
+        assert.is_not_nil(row:find(fits, 1, true)) -- kept whole
+        assert.is_nil(row:find("…", 1, true))
+        teardown(h)
+
+        -- Long CJK preview: cut at 80 display columns, mid-character never.
+        local h2 = setup_history({ "content line" })
+        local long = string.rep("你负责制定计划", 20)
+        h2:add_pending_queue_entry("steer", long, long)
+        local row2 = block_lines(h2)[2]
+        assert.is_true(utf8_intact(row2))
+        assert.is_not_nil(row2:find("…", 1, true))
+        assert.is_true(vim.fn.strdisplaywidth(row2) <= 80 + 2 + #Config.options.labels.steer_message)
+        assert.is_true(vim.fn.strdisplaywidth(row2) > 60) -- uses the column budget
+        teardown(h2)
     end)
 
     it("clears the block on clear()", function()

@@ -2,6 +2,8 @@
 
 ## 2026-12-04
 
+- **FIXED:** a pending steer/follow-up row cut a **multi-byte** message mid-character, so the preview showed mojibake for the rest of the session (`你负责制…` became `你负责制<e5><ae>…`) — and a CJK message that fit on screen was truncated anyway, because the 80-character budget was measured in **bytes** (80 bytes ≈ 26 CJK characters). The vision-pending row had the same bug. Both now cut by **display width** through the shared `Text.thinking_head` walker, which never splits a character and gives every row the same 80 columns; `tests/history_pending_block_spec.lua` asserts the row stays valid UTF-8 and keeps a whole preview that fits.
+
 - **FIXED:** streaming into a large session no longer pegs a CPU core. With `render.engine = "render-markdown"`, Neovim's treesitter highlighter re-parsed every visible row on every flush through its `conceal_lines` pass (its memo is wiped on every buffer change) — around 200 ms per flush on a 2 MB session, all on the main thread, so typing and scrolling stalled while the machine looked idle. π² now turns that pass off on the history buffer and re-asserts it after every buffer change; the code-block folding comes from render-markdown's own marks, so nothing visible changes (316 ms → 22 ms per flush on the reproduction fixture). The flag is a private Neovim field, so a release that renames it drops back to the old speed instead of erroring — `tests/render_conceal_line_spec.lua` turns that into a red CI run. See [Troubleshooting](doc/troubleshooting.md#streaming-makes-the-editor-crawl).
 
 ## 2026-12-02
