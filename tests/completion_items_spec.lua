@@ -9,6 +9,7 @@ describe("completion popup items", function()
     local CommandsCache = require("pi.cache.commands")
     local Providers = require("pi.mention_providers")
     local Icons = require("pi.icons")
+    local Matcher = require("pi.completion")
     local Blink = require("pi.completion.blink")
     local Omnifunc = require("pi.completion.omnifunc")
 
@@ -17,6 +18,7 @@ describe("completion popup items", function()
     local orig_files = FilesCache.list
     local orig_commands = CommandsCache.list
     local orig_providers = Providers.list
+    local orig_complete_files = Matcher.complete_files
 
     --- Install a fixed project file list for both sources.
     ---@param files string[]
@@ -61,10 +63,80 @@ describe("completion popup items", function()
         return result.items
     end
 
+    --- Every callback the real matcher makes for a prefix (path, kind,
+    --- is_fuzzy and the presentation context it hands the source).
+    ---@param prefix string
+    ---@return { path: string, kind: "file"|"dir", is_fuzzy: boolean, ctx: pi.CompletionItemCtx }[]
+    local function matcher_items(prefix)
+        local items = {}
+        Matcher.complete_files(prefix, function(path, kind, is_fuzzy, ctx)
+            items[#items + 1] = { path = path, kind = kind, is_fuzzy = is_fuzzy, ctx = ctx }
+            return {}
+        end)
+        return items
+    end
+
+    --- The rank score the real matcher assigns to one fuzzy hit. The number is
+    --- read from `ctx.score` instead of hardcoded so ranking tweaks do not
+    --- silently weaken the ordering assertions.
+    ---@param prefix string
+    ---@param path string
+    ---@return integer score
+    local function fuzzy_score(prefix, path)
+        for _, item in ipairs(matcher_items(prefix)) do
+            if item.is_fuzzy and item.path == path and item.ctx.score then
+                return item.ctx.score
+            end
+        end
+        error(("no fuzzy score for %q under prefix %q"):format(path, prefix))
+    end
+
+    --- Point the source at exactly these fuzzy hits, bypassing the matcher so
+    --- out-of-range scores can be exercised (a real file list cannot produce
+    --- them). `score` may be omitted, mimicking an older caller.
+    ---@param hits { path: string, kind?: "file"|"dir", score?: integer }[]
+    local function stub_fuzzy(hits)
+        Matcher.complete_files = function(_, make_item)
+            local items = {}
+            for _, hit in ipairs(hits) do
+                items[#items + 1] = make_item(hit.path, hit.kind or "file", true, {
+                    dir_first = false,
+                    label = hit.path,
+                    detail = nil,
+                    score = hit.score,
+                })
+            end
+            return items
+        end
+    end
+
+    --- The item that inserts `@<path>`.
+    ---@param items table[]
+    ---@param path string
+    ---@return table item
+    local function item_for(items, path)
+        for _, item in ipairs(items) do
+            if item.insertText == "@" .. path then
+                return item
+            end
+        end
+        error(("no item inserts %q"):format("@" .. path))
+    end
+
+    --- The fuzzy sortText the source must build: "1", a fixed-width
+    --- (99999 - score) tail, then the full path.
+    ---@param score integer
+    ---@param path string
+    ---@return string
+    local function fuzzy_sort_text(score, path)
+        return "1" .. string.format("%06d", 99999 - score) .. path
+    end
+
     after_each(function()
         FilesCache.list = orig_files
         CommandsCache.list = orig_commands
         Providers.list = orig_providers
+        Matcher.complete_files = orig_complete_files
         -- Config is read at call time (G20); reset the flipped knobs.
         Config.setup({})
     end)
@@ -110,7 +182,7 @@ describe("completion popup items", function()
                     kind = Kinds.File,
                     insertText = "@lua/pi/init.lua",
                     filterText = "@lua/pi/init.lua",
-                    sortText = "1lua/pi/init.lua",
+                    sortText = fuzzy_sort_text(fuzzy_score("pi/", "lua/pi/init.lua"), "lua/pi/init.lua"),
                     score_offset = -10,
                     labelDetails = { description = "" },
                 },
@@ -155,6 +227,77 @@ describe("completion popup items", function()
                     labelDetails = { description = "" },
                 },
             }, blink("@lua/"))
+        end)
+    end)
+
+    describe("fuzzy item ordering", function()
+        it("puts a fixed-width 6-digit score tail after the 1 prefix", function()
+            with_files({ "pi/sub/x.lua", "lua/pi/init.lua" })
+            local path = "lua/pi/init.lua"
+            local item = item_for(blink("@pi/"), path)
+            assert.are.equal("1", item.sortText:sub(1, 1))
+            -- "1" + 6 digits = 7 bytes in front of the untouched full path.
+            assert.are.equal(7, #item.sortText - #path)
+            assert.are.equal(path, item.sortText:sub(8))
+            assert.are.equal(-10, item.score_offset)
+            assert.are.equal(Kinds.File, item.kind)
+        end)
+
+        it("gives the higher score the lexicographically smaller sortText", function()
+            with_files({ "z/xinitx.lua", "a/init.lua" })
+            local high = fuzzy_score("init", "a/init.lua")
+            local low = fuzzy_score("init", "z/xinitx.lua")
+            assert.is_true(high > low)
+            local items = blink("@init")
+            local high_item = item_for(items, "a/init.lua")
+            local low_item = item_for(items, "z/xinitx.lua")
+            assert.are.equal(fuzzy_sort_text(high, "a/init.lua"), high_item.sortText)
+            assert.are.equal(fuzzy_sort_text(low, "z/xinitx.lua"), low_item.sortText)
+            assert.is_true(high_item.sortText < low_item.sortText)
+        end)
+
+        it("clamps out-of-range scores into the 6-digit tail", function()
+            with_files({})
+            stub_fuzzy({ { path = "big.lua", score = 99999 }, { path = "neg.lua", score = -5 }, { path = "none.lua" } })
+            local items = blink("@zz")
+            -- score >= 99999 clamps to 99999 -> tail 000000, negative clamps to
+            -- 0 -> tail 099999; a missing score behaves like 0.
+            assert.are.equal("1" .. "000000" .. "big.lua", item_for(items, "big.lua").sortText)
+            assert.are.equal("1" .. "099999" .. "neg.lua", item_for(items, "neg.lua").sortText)
+            assert.are.equal("1" .. "099999" .. "none.lua", item_for(items, "none.lua").sortText)
+        end)
+
+        it("renders a fuzzy directory as a Folder item with the full path", function()
+            with_files({ "lua/pi/ui/chat/init.lua" })
+            local dir = "lua/pi/ui/chat/"
+            local items = blink("@chat")
+            local item = item_for(items, dir)
+            assert.are.equal(Kinds.Folder, item.kind)
+            assert.are.equal("@" .. dir, item.insertText)
+            assert.are.equal("@" .. dir, item.filterText)
+            assert.are.equal(-10, item.score_offset)
+            assert.are.equal(glyph(dir, "dir") .. dir, item.label)
+            assert.same({ description = "" }, item.labelDetails)
+            assert.are.equal("1", item.sortText:sub(1, 1))
+            assert.are.equal(7, #item.sortText - #dir)
+            -- The sibling file hit stays a File item.
+            assert.are.equal(Kinds.File, item_for(items, dir .. "init.lua").kind)
+        end)
+
+        it("leaves prefix items score-less with the 0-prefixed sortText", function()
+            with_files({ "lua/init.lua", "lua/pi/init.lua" })
+            local prefix_items = 0
+            for _, item in ipairs(matcher_items("lua/")) do
+                if not item.is_fuzzy then
+                    prefix_items = prefix_items + 1
+                    assert.is_nil(item.ctx.score)
+                end
+            end
+            assert.is_true(prefix_items > 0)
+            local dir = item_for(blink("@lua/"), "lua/pi/")
+            assert.are.equal("0lua/pi/", dir.sortText)
+            assert.are.equal(Kinds.Folder, dir.kind)
+            assert.are.equal(100, dir.score_offset)
         end)
     end)
 

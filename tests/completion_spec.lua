@@ -93,12 +93,14 @@ describe("completion matcher", function()
             local got = run_files("main")
             assert.same({
                 { "main.lua", "file", false }, -- prefix match first
-                { "src/main2.lua", "file", true }, -- fuzzy, scan order
+                -- Fuzzy matches are ranked, not scan-ordered: both name hits
+                -- score the same, so the shorter path wins.
                 { "docs/MAIN.md", "file", true }, -- fuzzy, case-insensitive
+                { "src/main2.lua", "file", true }, -- fuzzy
             }, got)
         end)
 
-        it("fuzzy results are capped", function()
+        it("fuzzy results are capped to the best 100", function()
             local files = {}
             for i = 1, 250 do
                 files[i] = string.format("dir%03d/needle_%03d.txt", i, i)
@@ -112,9 +114,17 @@ describe("completion matcher", function()
                 end
             end
             assert.same(100, fuzzy)
-            -- Capped results are still the earliest scan-order matches.
+            -- Every candidate scores the same, so the ranking's tie-break
+            -- decides: the best 100 are kept (dir001..dir100) and the worst are
+            -- dropped, instead of the scan being cut off at the 100th hit.
             assert.same({ "dir001/needle_001.txt", "file", true }, got[1])
             assert.same({ "dir100/needle_100.txt", "file", true }, got[100])
+            local kept = {}
+            for _, item in ipairs(got) do
+                kept[item[1]] = true
+            end
+            assert.is_nil(kept["dir101/needle_101.txt"])
+            assert.is_nil(kept["dir250/needle_250.txt"])
         end)
 
         it("lowered-path memo follows cache identity", function()
@@ -164,12 +174,13 @@ describe("completion matcher", function()
             end)
             assert.same({
                 { "pi/sub/", "dir", false, { dir_first = true, label = "sub/", detail = "pi/" } },
-                -- Fuzzy items keep the full path as their label and no detail.
+                -- Fuzzy items keep the full path as their label, no detail,
+                -- and carry their rank score (pass-1 items leave it nil).
                 {
                     "lua/pi/init.lua",
                     "file",
                     true,
-                    { dir_first = true, label = "lua/pi/init.lua", detail = nil },
+                    { dir_first = true, label = "lua/pi/init.lua", detail = nil, score = 72 },
                 },
             }, got)
         end)

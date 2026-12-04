@@ -3,6 +3,7 @@
 local CommandsCache = require("pi.cache.commands")
 local Providers = require("pi.mention_providers")
 local Labels = require("pi.completion.labels")
+local Rank = require("pi.completion.rank")
 
 local M = {}
 
@@ -26,9 +27,9 @@ local function session_cwd()
     return type(cwd) == "string" and cwd ~= "" and cwd or nil
 end
 
---- Stop the fuzzy pass after this many results. Completion menus page
+--- How many fuzzy results the ranked window keeps. Completion menus page
 --- through far fewer than this; on huge repos an unbounded fuzzy scan is
---- the dominant per-keystroke cost.
+--- the dominant per-keystroke cost, so only the BEST this many are kept.
 local MAX_FUZZY_RESULTS = 100
 
 --- Subsequence check on already-lowercased strings.
@@ -57,36 +58,17 @@ function M.fuzzy_match(query, target)
     return fuzzy_match_lower(query:lower(), target:lower())
 end
 
---- Memoized parallel arrays of lowercased paths, keyed weakly by the files
---- array's identity: FilesCache rebuilds its array on every refresh, so the
---- lowered copy is computed once per cache generation and GC'd with the
---- array it belongs to.
----@type table<string[], string[]>
-local lowered_memo = setmetatable({}, { __mode = "k" })
-
----@param files string[]
----@return string[] parallel lowercased array
-local function lowered_paths(files)
-    local lower = lowered_memo[files]
-    if not lower then
-        lower = {}
-        for i, path in ipairs(files) do
-            lower[i] = path:lower()
-        end
-        lowered_memo[files] = lower
-    end
-    return lower
-end
-
 --- Per-item presentation context handed to a `complete_files` callback. The
 --- callback renders it and may ignore it (a 3-argument callback keeps working).
 ---@class pi.CompletionItemCtx
 ---@field dir_first boolean the query ended with "/" — directory items must outrank files
 ---@field label string display label WITHOUT the glyph ("pi/init.lua"); fuzzy items get the full path
 ---@field detail string? parent prefix consumed by the label ("lua/"), nil when nothing was dropped
+---@field score integer? rank score of a fuzzy item (higher is better), nil for prefix matches
 
---- Two-pass file matching: prefix matches (with directory collapsing) then
---- fuzzy matches (full paths, capped at MAX_FUZZY_RESULTS).
+--- Two-pass file matching: prefix matches (with directory collapsing), then the
+--- best MAX_FUZZY_RESULTS ranked fuzzy matches — basenames first, whole paths as
+--- a top-up, directories included alongside files.
 --- Calls make_item(path_or_dir, kind, is_fuzzy, ctx) for each result.
 --- kind is "file" or "dir". Results are returned in priority order.
 ---@param prefix string typed text after @
@@ -181,51 +163,130 @@ function M.complete_files(prefix, make_item)
         end
     end
 
-    -- Pass 2: fuzzy matches on full path (case-insensitive, capped). The
-    -- scan is inlined and anchored on a C-speed find() of the first query
-    -- character so no-match queries reject without a Lua byte loop; paths
-    -- are matched against memoized lowercase copies (one lower() per path
-    -- per cache generation instead of per keystroke).
+    -- Pass 2: ranked fuzzy matches. Tier A scores BASENAMES, so "@init" hits
+    -- every init.lua first; Tier B tops the same window up with whole-path
+    -- matches. Both feed one bounded top-k heap, so the result is the BEST
+    -- MAX_FUZZY_RESULTS rather than the first ones, and everything reads the
+    -- per-cache memo (no path is lowercased per keystroke).
     if plen > 0 then
-        local lprefix = prefix:lower()
-        local lfirst = lprefix:sub(1, 1)
-        local lower = lowered_paths(project_files)
-        local fuzzy_count = 0
-        for i, path in ipairs(project_files) do
-            if not prefix_matched[path] then
-                local lt = lower[i]
-                -- Greedy subsequence scan anchored at the first occurrence
-                -- of the first query char (equivalent to a scan from
-                -- position 1: the earliest anchor is always optimal).
-                local start = lt:find(lfirst, 1, true)
-                if start then
-                    local matched = plen == 1
-                    if not matched then
-                        local qi = 2
-                        for ti = start + 1, #lt do
-                            if lt:byte(ti) == lprefix:byte(qi) then
-                                qi = qi + 1
-                                if qi > plen then
-                                    matched = true
-                                    break
-                                end
-                            end
-                        end
-                    end
-                    if matched then
-                        items[#items + 1] = make_item(path, "file", true, {
-                            dir_first = dir_first,
-                            label = path,
-                            detail = nil,
-                        })
-                        fuzzy_count = fuzzy_count + 1
-                        if fuzzy_count >= MAX_FUZZY_RESULTS then
-                            break
-                        end
+        local memo = Rank.memo(project_files)
+        local sensitive, needle = Rank.needle(prefix)
+        local nlen = #needle
+        local top = Rank.top(MAX_FUZZY_RESULTS)
+        local pushed = {}
+        local has_slash = needle:find("/", 1, true) ~= nil
+        local file_set = memo.files
+        local dir_set = memo.dirs
+
+        --- Append the ranked window, best first.
+        local function emit_ranked()
+            for _, entry in ipairs(top:list()) do
+                items[#items + 1] = make_item(entry.path, entry.path:sub(-1) == "/" and "dir" or "file", true, {
+                    dir_first = dir_first,
+                    label = entry.path,
+                    detail = nil,
+                    score = entry.score,
+                })
+            end
+        end
+
+        --- Offer one candidate to the window. `pushed` guarantees a path never
+        --- shows up twice (Tier B would otherwise re-add every Tier A hit).
+        ---@param path string
+        ---@param score integer
+        local function push(path, score)
+            if pushed[path] then
+                return
+            end
+            pushed[path] = true
+            top:push(path, score)
+        end
+
+        -- Directories pass 1 already emitted, copied once (pairs() order is
+        -- not stable, but the blocking test is).
+        ---@type string[]
+        local emitted_dirs = {}
+        for dir in pairs(seen_dirs) do
+            emitted_dirs[#emitted_dirs + 1] = dir
+        end
+
+        --- Whether a fuzzy directory candidate would only repeat navigation
+        --- pass 1 already offers.
+        ---@param dir string directory path with a trailing "/"
+        ---@param lower string `dir:lower()` from the memo
+        ---@return boolean
+        local function dir_blocked(dir, lower)
+            if has_slash then
+                -- A query with a "/" is a navigation query: pass 1 owns it, and
+                -- the ranked pass must not re-list the levels it already shows.
+                return true
+            end
+            if lower:sub(1, nlen) == needle then
+                -- The user has already typed this directory's own name; pass 1
+                -- shows it (possibly under a different case).
+                return true
+            end
+            for i = 1, #emitted_dirs do
+                local emitted = emitted_dirs[i]
+                if dir:sub(1, #emitted) == emitted then
+                    return true -- equal to, or below, a directory pass 1 emitted
+                end
+            end
+            return false
+        end
+
+        if not has_slash then
+            -- Tier A: the basename is what the user is typing, so a hit there
+            -- earns the name bonus.
+            for i = 1, #file_set.paths do
+                local path = file_set.paths[i]
+                if not prefix_matched[path] then
+                    local name = sensitive and file_set.names[i] or file_set.lnames[i]
+                    local score = Rank.score(name, path, file_set.bstart[i], needle)
+                    if score then
+                        push(path, score + (name == needle and Rank.NAME_EXACT or Rank.NAME_BONUS))
                     end
                 end
             end
+            for i = 1, #dir_set.paths do
+                local dir = dir_set.paths[i]
+                if not dir_blocked(dir, dir_set.lower[i]) then
+                    local name = sensitive and dir_set.names[i] or dir_set.lnames[i]
+                    local score = Rank.score(name, dir, dir_set.bstart[i], needle)
+                    if score then
+                        push(dir, score + (name == needle and Rank.NAME_EXACT or Rank.NAME_BONUS))
+                    end
+                end
+            end
+            if top:full() then
+                emit_ranked()
+                return items
+            end
         end
+
+        -- Tier B: whole-path scan tops the window up. A "/" query never ran
+        -- Tier A, so it is always scanned here.
+        for i = 1, #file_set.paths do
+            local path = file_set.paths[i]
+            if not pushed[path] and not prefix_matched[path] then
+                local score = Rank.score(sensitive and path or file_set.lower[i], path, 0, needle)
+                if score then
+                    push(path, score)
+                end
+            end
+        end
+        for i = 1, #dir_set.paths do
+            local dir = dir_set.paths[i]
+            local lower = dir_set.lower[i]
+            if not pushed[dir] and not dir_blocked(dir, lower) then
+                local score = Rank.score(sensitive and dir or lower, dir, 0, needle)
+                if score then
+                    push(dir, score)
+                end
+            end
+        end
+
+        emit_ranked()
     end
 
     return items

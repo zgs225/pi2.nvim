@@ -113,12 +113,19 @@ function source:get_completions(ctx, callback)
         item_ctx = item_ctx or { dir_first = false, label = path, detail = nil }
         local label, label_details = decorate(path, kind, item_ctx)
         if is_fuzzy then
+            -- Ranked hits keep the full path as label (no compact prefix), sort
+            -- behind every prefix item ("1" vs "0") and, inside that block,
+            -- best score first: blink compares sortText lexicographically, so
+            -- emit (99999 - score) as a fixed-width 6-digit tail. Clamped because
+            -- the score is unbounded and must never spill past 6 digits.
+            local clamped = math.max(0, math.min(item_ctx.score or 0, 99999))
             return {
                 label = label,
-                kind = vim.lsp.protocol.CompletionItemKind.File,
+                kind = kind == "dir" and vim.lsp.protocol.CompletionItemKind.Folder
+                    or vim.lsp.protocol.CompletionItemKind.File,
                 insertText = "@" .. path,
                 filterText = "@" .. path,
-                sortText = "1" .. path,
+                sortText = "1" .. string.format("%06d", 99999 - clamped) .. path,
                 score_offset = -10,
                 labelDetails = label_details,
             }
