@@ -68,9 +68,12 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 
 ## Layer 3 — GUI automation (xdotool + wmctrl + maim + RPC)
 
-**What it's for:** the only layer that exercises real keybindings through the terminal emulator, real insert mode, and **visual rendering**. This is where G1, G2, G3, G11, G12 were actually caught. Like `make smoke`, it boots the user config and loads pi from the **main checkout**, so a GUI run does not see a feature worktree's code (G23) — verify worktree changes via unit / headless-`minimal_init`, or point lazy at the worktree first.
+**What it's for:** the only layer that exercises real keybindings through the terminal emulator, real insert mode, and **visual rendering**. This is where G1, G2, G3, G11, G12 were actually caught. Like `make smoke`, it boots the user config and loads pi from the **main checkout**, so a GUI run does not see a feature worktree's code (G23) — verify worktree changes via unit / headless-`minimal_init`, or point lazy at the worktree first (`PI_DEV_DIR=<worktree>` is honoured by the user's lazy spec; the launcher also passes `--cwd` explicitly, because `wezterm start` otherwise runs the program in WezTerm's own default cwd, not the caller's).
 
-**Topology.** A dedicated WezTerm window runs `nvim --listen <SOCK>` on its own i3 workspace (so it tiles full-screen and screenshots are legible — a shared workspace splits the screen and the UI is tiny). `xdotool` sends keys to that window id; `wmctrl` enumerates windows; `maim -i <WID>` screenshots; the nvim **RPC socket** is ground truth (`nvim --server $SOCK --remote-expr 'luaeval("...")'`).
+**Topology.** A dedicated WezTerm+nvim runs `nvim --listen <SOCK>`. `xdotool` sends keys to that window id; `maim -i <WID>` screenshots; the nvim **RPC socket** is ground truth (`nvim --server $SOCK --remote-expr 'luaeval("...")'`).
+
+**Two display modes — prefer the private one.** `gui_launch.sh` defaults to a **throwaway Xvfb display** (`:97` and up, written to `$RUN.display`, picked up by `gui_harness.sh`): no window appears on the user's screen, no i3 workspace is switched and **no window takes focus**, so a verification run cannot steal the keyboard from whatever the user is doing. WezTerm renders through llvmpipe there — harmless `DRI3`/Vulkan fallback warnings appear in `$RUN.wezterm.log`, and there is no WM, so the first mapped child of the root window is ours (`wmctrl` has no client list on that display).
+`GUI_DISPLAY=:0` opts into the legacy path — a dedicated full-screen WezTerm on its own i3 workspace in the user's real session — which is only needed when the behaviour depends on the real WM/compositor (focus events, fullscreen, multi-monitor). It steals focus for the run.
 
 **Why RPC is ground truth, not the screenshot.** The screenshot proves pixels; RPC proves state (cursor line, buffer text, mode, extmark counts, whether render-markdown attached). Assert state over RPC; capture a screenshot as the human-readable artifact and as the only way to confirm visual rendering.
 
@@ -86,6 +89,7 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 - `check <name> <got> <want>` / `wait_for '<lua-bool>' <tries>`.
 
 **Isolation recipe (do this, every GUI run, or you corrupt the user's data — G17):**
+0. Launch on the private display (the default). Nothing below touches the user's `:0` session, so their screen, focus and windows stay theirs.
 1. Before opening the chat, the user's `~/.local/share/nvim/pi/draft.txt` (if present) is moved to a backup; restored at the end. This stops `restore_once` from pulling a real in-progress draft into the test prompt.
 2. Right after the chat opens, redirect the test instance's storage to `/tmp`:
    ```lua
@@ -104,7 +108,14 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 
 **Reading a screenshot as proof.** Open the `maim` PNG and confirm the *rendered* form, not the source: headings show as styled text with the `##` concealed; `**bold**`/`*italic*` show as bold/italic with markers gone; list lines show bullets; a fenced block shows a language label + box with the fence concealed; links show an icon + label with the `(...)` gone. If any raw markdown punctuation is visible, rendering did not engage for that region.
 
-**Cleanup (`scripts/gui_cleanup.sh`).** Kills *only* processes whose cmdline contains the test socket string (the test wezterm-gui and nvim), never the user's bare `wezterm-gui` (whose child is a shell) or the user's nvim. It is a **script file on purpose**: an inline `bash -c "…pgrep -f 'wezterm-gui.*pi_gui_test'…"` contains the feature string in its own cmdline and `pgrep -f` matches *itself*, so the cleanup kills its own shell mid-run (G16). The `[p]attern` trick also fails if you put the string on the right-hand side of a variable assignment. Keep cleanup/observation in files, or build the pattern so the literal never appears in the process cmdline.
+**Cleanup (`scripts/gui_cleanup.sh`).** Kills *only* processes that belong to the run: the pids recorded in `$RUN.pids` (Xvfb, wezterm, and the nvim found on the socket) — never the user's bare `wezterm-gui` (whose child is a shell) or the user's nvim. Cleanup lives in a **script file on purpose**: an inline `bash -c "…pgrep -f 'wezterm-gui.*pi_gui_test'…"` contains the feature string in its own cmdline and `pgrep -f` matches *itself*, so the cleanup kills its own shell mid-run (G16). The `[p]attern` trick also fails if you put the string on the right-hand side of a variable assignment. Keep cleanup/observation in files, or build the pattern so the literal never appears in the process cmdline. The same trap bites `pkill -f "Xvfb :99"` typed into a shell whose own cmdline contains that string — launch/cleanup from a file, or kill by pid.
+
+**Driving a real completion popup (verified recipe, GUI run of #136).** These five cost hours if you rediscover them:
+- **pi is lazy-loaded.** On a fresh instance `:Pi` and `:PiToggleChat` do not exist yet (`E492`); loading the plugin lazily is the whole point of the `<leader>ap` stub. Load it without a keypress — `:lua require("lazy").load({plugins={"pi2.nvim"}})` — then poll `vim.fn.exists(":Pi") == 2`.
+- **`:PiToggleChat` toggles an *existing* chat**, so it is a no-op on a fresh instance. Open one with `:Pi` (that is `Pi.toggle`), the same thing `<leader>ap` runs.
+- **The prompt buffer is identified by filetype** (`pi-chat-prompt`); its *bufname* is `π-prompt`, so `vim.fn.bufnr("pi-chat-prompt")` is the wrong query and can return a coincidental buffer. Find it by filetype (the harness's `prompt_text` does), and its window by scanning `nvim_list_wins()` — `bufwinid(-1)` returns the *current* window, which silently breaks a naive poll.
+- **Any `--remote-send` that errors leaves a `hit-enter` prompt that blocks every later RPC call** (the client just hangs). Wrap each RPC/client call in `timeout`, and `--remote-send '<CR>'` clears the prompt before the next step.
+- **Capturing the native popup:** set `vim.b[buf].completion = false` to switch blink off for that buffer, then `vim.api.nvim_input("<C-x><C-u>")`; assert order over RPC with `vim.fn.complete_info().items` (the popup is open only until the next input) and `maim` the window right away. `nvim --headless` cannot do this — a pum needs a real UI.
 
 **Templates:** `scripts/gui_harness.sh`, `scripts/gui_launch.sh`, `scripts/gui_cleanup.sh`.
 
