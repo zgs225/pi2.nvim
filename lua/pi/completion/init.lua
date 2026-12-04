@@ -2,6 +2,7 @@
 
 local CommandsCache = require("pi.cache.commands")
 local Providers = require("pi.mention_providers")
+local Labels = require("pi.completion.labels")
 
 local M = {}
 
@@ -77,18 +78,29 @@ local function lowered_paths(files)
     return lower
 end
 
+--- Per-item presentation context handed to a `complete_files` callback. The
+--- callback renders it and may ignore it (a 3-argument callback keeps working).
+---@class pi.CompletionItemCtx
+---@field dir_first boolean the query ended with "/" — directory items must outrank files
+---@field label string display label WITHOUT the glyph ("pi/init.lua"); fuzzy items get the full path
+---@field detail string? parent prefix consumed by the label ("lua/"), nil when nothing was dropped
+
 --- Two-pass file matching: prefix matches (with directory collapsing) then
 --- fuzzy matches (full paths, capped at MAX_FUZZY_RESULTS).
---- Calls make_item(path_or_dir, kind, is_fuzzy) for each result.
+--- Calls make_item(path_or_dir, kind, is_fuzzy, ctx) for each result.
 --- kind is "file" or "dir". Results are returned in priority order.
 ---@param prefix string typed text after @
----@param make_item fun(path: string, kind: "file"|"dir", is_fuzzy: boolean): table
+---@param make_item fun(path: string, kind: "file"|"dir", is_fuzzy: boolean, ctx: pi.CompletionItemCtx): table
 ---@return table[]
 function M.complete_files(prefix, make_item)
     -- Lazy: the file cache belongs to the workspace, so it is only consulted
     -- once there is a query, with the session cwd (not Neovim's).
     local FilesCache = require("pi.cache.files")
     local project_files = FilesCache.list(session_cwd())
+    local completion = require("pi.config").options.completion or {}
+    -- A trailing "/" means the user is navigating INTO a directory, so the
+    -- caller wants directories ranked above files (default on).
+    local dir_first = prefix:sub(-1) == "/" and completion.dir_first ~= false
     local items = {}
     local seen_dirs = {}
     local prefix_matched = {}
@@ -96,7 +108,13 @@ function M.complete_files(prefix, make_item)
     local plen = #prefix
     local first_byte = plen > 0 and prefix:byte(1) or nil
 
-    -- Pass 1: prefix matches with directory collapsing
+    -- Pass 1: prefix matches with directory collapsing. Collected first so the
+    -- labels can be derived from exactly this candidate set and the emitted
+    -- order can be decided (dir-first or collection order) before calling out.
+    ---@type string[]
+    local pass1_paths = {}
+    ---@type boolean[]
+    local pass1_dirs = {}
     for _, path in ipairs(project_files) do
         if plen == 0 or (path:byte(1) == first_byte and path:sub(1, plen) == prefix) then
             if plen > 0 then
@@ -107,11 +125,59 @@ function M.complete_files(prefix, make_item)
                 local dir = path:sub(1, slash)
                 if not seen_dirs[dir] then
                     seen_dirs[dir] = true
-                    items[#items + 1] = make_item(dir, "dir", false)
+                    pass1_paths[#pass1_paths + 1] = dir
+                    pass1_dirs[#pass1_dirs + 1] = true
                 end
             else
-                items[#items + 1] = make_item(path, "file", false)
+                pass1_paths[#pass1_paths + 1] = path
+                pass1_dirs[#pass1_dirs + 1] = false
             end
+        end
+    end
+
+    -- One label pass over the pass-1 candidates (compact_paths off keeps the
+    -- full path and no detail, so the map is not even built).
+    ---@type table<string, pi.CompletionLabel>?
+    local labels
+    if completion.compact_paths ~= false then
+        labels = Labels.unique(pass1_paths)
+    end
+
+    --- Emit one pass-1 candidate in the final order.
+    ---@param index integer
+    local function emit(index)
+        local path = pass1_paths[index]
+        local kind = pass1_dirs[index] and "dir" or "file"
+        local label = path
+        local detail = nil
+        if labels then
+            local info = labels[path]
+            if info then
+                label = info.label
+                detail = info.detail
+            end
+        end
+        items[#items + 1] = make_item(path, kind, false, {
+            dir_first = dir_first,
+            label = label,
+            detail = detail,
+        })
+    end
+
+    if dir_first then
+        for i = 1, #pass1_paths do
+            if pass1_dirs[i] then
+                emit(i)
+            end
+        end
+        for i = 1, #pass1_paths do
+            if not pass1_dirs[i] then
+                emit(i)
+            end
+        end
+    else
+        for i = 1, #pass1_paths do
+            emit(i)
         end
     end
 
@@ -147,7 +213,11 @@ function M.complete_files(prefix, make_item)
                         end
                     end
                     if matched then
-                        items[#items + 1] = make_item(path, "file", true)
+                        items[#items + 1] = make_item(path, "file", true, {
+                            dir_first = dir_first,
+                            label = path,
+                            detail = nil,
+                        })
                         fuzzy_count = fuzzy_count + 1
                         if fuzzy_count >= MAX_FUZZY_RESULTS then
                             break

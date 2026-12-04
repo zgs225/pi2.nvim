@@ -39,6 +39,9 @@ describe("completion matcher", function()
     after_each(function()
         FilesCache.list = orig_list
         CommandsCache.list = orig_commands_list
+        -- Config is read at call time (G20); specs that flip a completion knob
+        -- must not leak it into the next example.
+        require("pi.config").setup({})
     end)
 
     describe("fuzzy_match", function()
@@ -121,6 +124,93 @@ describe("completion matcher", function()
             with_files(files)
             assert.same({ { "Foo/BAR.txt", "file", true } }, run_files("bar"))
             assert.same({ { "Foo/BAR.txt", "file", true } }, run_files("bar"))
+        end)
+
+        it("a trailing-slash query lists directories before files", function()
+            -- Collection order is file, dir, file today; dir-first reorders only
+            -- the pass-1 block, and only for a trailing-slash query.
+            with_files({ "lua/init.lua", "lua/pi/init.lua", "lua/util.lua" })
+            assert.same({
+                { "lua/pi/", "dir", false },
+                { "lua/init.lua", "file", false },
+                { "lua/util.lua", "file", false },
+            }, run_files("lua/"))
+        end)
+
+        it("dir_first = false keeps the collection order byte-identical", function()
+            with_files({ "lua/init.lua", "lua/pi/init.lua", "lua/util.lua" })
+            require("pi.config").options.completion.dir_first = false
+            assert.same({
+                { "lua/init.lua", "file", false },
+                { "lua/pi/", "dir", false },
+                { "lua/util.lua", "file", false },
+            }, run_files("lua/"))
+        end)
+
+        it("a prefix without a trailing slash keeps collection order", function()
+            with_files({ "luax.txt", "lua/pi/init.lua" })
+            assert.same({
+                { "luax.txt", "file", false },
+                { "lua/", "dir", false },
+            }, run_files("lua"))
+        end)
+
+        it("keeps the fuzzy pass for a trailing-slash query", function()
+            with_files({ "pi/sub/x.lua", "lua/pi/init.lua" })
+            local got = {}
+            Matcher.complete_files("pi/", function(path, kind, is_fuzzy, ctx)
+                got[#got + 1] = { path, kind, is_fuzzy, ctx }
+                return { path = path }
+            end)
+            assert.same({
+                { "pi/sub/", "dir", false, { dir_first = true, label = "sub/", detail = "pi/" } },
+                -- Fuzzy items keep the full path as their label and no detail.
+                {
+                    "lua/pi/init.lua",
+                    "file",
+                    true,
+                    { dir_first = true, label = "lua/pi/init.lua", detail = nil },
+                },
+            }, got)
+        end)
+
+        it("passes compact labels and their consumed prefix as ctx", function()
+            with_files({ "lua/pi/init.lua", "lua/other/x.lua" })
+            local got = {}
+            Matcher.complete_files("lua/", function(path, _kind, _is_fuzzy, ctx)
+                got[#got + 1] = { path, ctx }
+                return { path = path }
+            end)
+            assert.same({
+                { "lua/pi/", { dir_first = true, label = "pi/", detail = "lua/" } },
+                { "lua/other/", { dir_first = true, label = "other/", detail = "lua/" } },
+            }, got)
+        end)
+
+        it("ctx.dir_first is false without a trailing slash and top-level labels drop nothing", function()
+            with_files({ "luax.txt", "lua/pi/init.lua" })
+            local got = {}
+            Matcher.complete_files("lua", function(path, _kind, _is_fuzzy, ctx)
+                got[#got + 1] = { path, ctx }
+                return { path = path }
+            end)
+            assert.same({
+                { "luax.txt", { dir_first = false, label = "luax.txt", detail = nil } },
+                { "lua/", { dir_first = false, label = "lua/", detail = nil } },
+            }, got)
+        end)
+
+        it("compact_paths = false labels every pass-1 item with the full path", function()
+            with_files({ "lua/pi/init.lua" })
+            require("pi.config").setup({ completion = { compact_paths = false } })
+            local got = {}
+            Matcher.complete_files("lua/", function(path, _kind, _is_fuzzy, ctx)
+                got[#got + 1] = { path, ctx }
+                return { path = path }
+            end)
+            assert.same({
+                { "lua/pi/", { dir_first = true, label = "lua/pi/", detail = nil } },
+            }, got)
         end)
     end)
 

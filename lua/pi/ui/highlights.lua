@@ -159,6 +159,12 @@ local function set_defaults()
     vim.api.nvim_set_hl(0, "PiAbortHint", { default = true, fg = warning.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiAborted", { default = true, fg = warning.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiMention", { default = true, fg = normal.fg, underline = true })
+    -- @-mention completion labels: a glyph in the function hue (the directory
+    -- glyph takes PiCommand's bold accent so a folder still reads as a folder).
+    -- The detail column itself (blink's `labelDetails`, Vim's `menu`) is
+    -- highlighted by the completion client, so it needs no group of ours.
+    vim.api.nvim_set_hl(0, "PiPathIcon", { default = true, fg = func.fg })
+    vim.api.nvim_set_hl(0, "PiPathIconDir", { default = true, fg = func.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiCommand", { default = true, fg = func.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiAttachmentFilename", { default = true, fg = normal.fg })
     vim.api.nvim_set_hl(0, "PiAttachmentIcon", { default = true, fg = comment.fg })

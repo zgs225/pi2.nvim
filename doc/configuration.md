@@ -670,6 +670,26 @@ require("pi").setup({
     -- in history, or nil to ignore. Not called for `:startup` widgets.
     on_widget = nil,
 
+    -- @-mention completion (`@` in the prompt): glyphs, compact labels and the
+    -- directory-first ordering of a trailing-slash query. A label is the
+    -- shortest unique trailing path (`pi/init.lua`, detail `lua/`), and a
+    -- directory keeps its trailing slash.
+    completion = {
+        -- Glyph before the label, in the completion popup and in the prompt
+        -- label (nvim-web-devicons, then mini.icons, then a built-in table;
+        -- both need a Nerd Font).
+        icons = true,
+        -- Basename plus level-by-level parent disambiguation instead of the
+        -- full path. false labels every candidate with its whole path.
+        compact_paths = true,
+        -- A query ending in "/" lists matching directories before files.
+        dir_first = true,
+        -- Draw a finished @mention in the prompt as glyph + compact label. An
+        -- display only: the buffer text, yanks and the sent message keep the
+        -- real path.
+        prompt_labels = true,
+    },
+
     -- Custom dynamic @-mention providers (see doc/usage.md, "Dynamic mentions").
     -- name -> function returning context text, or a spec table
     -- { fn = ..., description = ..., lang = ... }.
@@ -960,6 +980,10 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `title.enabled` | `true` | Give an unnamed session a display name after its first turn. |
 | `title.max_chars` | `40` | Hard cap on generated titles (truncated with `…`). |
 | `title.lang` | `nil` | `nil` follows the conversation's language; or pin e.g. `"zh-CN"`. |
+| `completion.icons` | `true` | Glyph before a `@`-mention label, in the completion popup and in the prompt label. Resolved through nvim-web-devicons, then mini.icons, then a built-in extension table. |
+| `completion.compact_paths` | `true` | Label candidates with the shortest unique trailing path (`pi/init.lua`, detail `lua/`) instead of the full path; a directory keeps its trailing `/`. |
+| `completion.dir_first` | `true` | A `@` query ending in `/` lists directories before files. |
+| `completion.prompt_labels` | `true` | Draw a finished `@mention` in the prompt as glyph + compact label by concealing the path and inserting it inline, so the line closes up (needs `conceallevel=2`; the mention being edited, the buffer text, yanks and the sent message keep the real path). |
 | `prompt.history.enabled` | `true` | Record submissions and allow `<C-p>`/`<C-n>`, `<Up>`/`<Down>` recall. |
 | `prompt.history.max` | `500` | Entries kept per workspace; oldest dropped first. |
 | `prompt.draft.enabled` | `true` | Persist the unsent prompt and restore it once after a restart. |
@@ -986,6 +1010,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 
 A few of these need more than a table row:
 
+- `completion.compact_paths` disambiguates level by level: two `init.lua` candidates become `pi/init.lua` and `ui/init.lua`, and only the pair that still collides grows another parent segment. `completion.prompt_labels` disambiguates against the mentions **of that prompt**, never the project file list, and the label is skipped while the cursor is inside the mention — so the mention you are editing always shows its real path. Neither key ever changes what is sent: the message, a yank of it and the transcript all carry the real path.
 - `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
 - `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
 - The 15 built-in verb pairs: `rm -rf'ing /` · `Cooking spaghetti` · `Burning tokens` · `Shaving yaks` · `Racking up debt` · `Mining bitcoins` · `Stacking overflow` · `Deploying on Friday` (Saturdays only) · `Jiggling wiggling` · `Rewriting in Rust` · `Git blaming` · `Tail-recursing` · `Making no mistakes` · `Dangerously skipping permissions` · `Agently replacing you`.

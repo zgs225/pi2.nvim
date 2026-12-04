@@ -333,7 +333,7 @@ Trailing punctuation works the way you'd expect: `(@lua/pi/init.lua)` and `Look 
 
 Your own messages are shown back **as you wrote them**. Pi stores the *expanded* text in the session transcript, so a replayed message (a resumed session, or a compaction rebuild) would otherwise put `[directory: lua/pi]` in the middle of your sentence — and markdown even colours `[...]` as a link reference. The history renders pi's expansion back as `@lua/pi`, `@lua/pi/init.lua#L42`, `@lua/pi/init.lua#L10-40`, and `gy` / `:PiCopy` return that same form, which re-expands when you paste it into the prompt. Fenced code blocks in the message are left byte-identical, since a pasted snippet may contain that syntax on purpose.
 
-While typing, `@mentions` are highlighted in the prompt buffer so you can see at a glance which references will expand.
+While typing, `@mentions` are highlighted in the prompt buffer so you can see at a glance which references will expand. A finished mention is additionally drawn as its glyph plus a compact label instead of the full path — `@lua/pi/init.lua` reads `@󰢱 init.lua` — using the same shortest-unique-trailing-path rule as the [completion popup](#completion) and scoped to the mentions **of this prompt**, never the project file list. The substitution is display only: the path bytes are concealed (an extmark with `conceal = ""`, at `conceallevel = 2`) so those cells collapse, and the glyph plus label is inserted as `inline` virtual text, so the sentence closes up around the label instead of leaving a blank gap where the path was — the buffer text, a yank, the sent message and the transcript all still carry the real path. The mention your cursor is inside (or at either end of) keeps its real path so you can edit it, the `@` and any `#L12-20` suffix are never concealed and always stay visible, and a label is drawn only when it is not wider than the path it replaces, so a line never grows. Concealing needs `conceallevel >= 2` in the window showing the prompt: π sets it on every chat window, and a prompt window left at `0` (an autocmd of your own, a colourscheme or `vim.opt` change) deliberately gets no label rather than the path drawn twice — see [Troubleshooting](troubleshooting.md#the-mention-label-does-not-appear). [Dynamic mentions](#dynamic-mentions) (`@git-diff`, `@quickfix`, a custom `mention_providers` entry) keep the plain highlight and get no label, because they are not paths. `completion.prompt_labels = false` turns the label off; `completion.compact_paths = false` turns it off too, since there is no compact label left to draw. See [Configuration](configuration.md) and [Highlight groups](highlight-groups.md#-mention-completion).
 
 `:PiSendMention` inserts an `@mention` for the current buffer at the cursor position in the π prompt, opening the chat if needed. In normal mode it mentions the buffer as a whole; in visual mode (or with a `:'<,'>PiSendMention` range) it mentions just the selected lines. The command handles spacing around the insertion so you don't end up with double spaces or missing separators. It's also exposed as `pi.send_mention(args, opts)` from Lua — see the [Keymaps](keymaps.md) example for typical bindings.
 
@@ -361,7 +361,7 @@ The two git providers run in the **session's workspace**, not Neovim's cwd: `@gi
 
 Unlike file mentions, a dynamic mention is lifted out of your sentence: its content is appended to the end of the message as a fenced `<context>` block. _"review @git-diff please"_ reaches the agent as `review please` followed by a block with the actual diff. A mention whose provider produces nothing (clean tree, empty quickfix, no errors) vanishes silently. Mentioning the same provider twice attaches it only once.
 
-Dynamic mentions appear in `@`-completion ahead of file matches and are highlighted in the prompt exactly like file mentions.
+Dynamic mentions appear in `@`-completion ahead of file matches and are highlighted in the prompt exactly like file mentions, but they get no compact label there — the label only ever replaces a path (see [Mentions](#mentions)).
 
 You can register your own providers — any `name → function returning text` pair becomes an `@name` mention:
 
@@ -471,6 +471,16 @@ require("blink.cmp").setup({
 ```
 
 Other completion plugins (nvim-cmp, etc.) aren't shipped as first-class sources, but they can usually bridge the built-in `completefunc` via their `omni`/`completefunc` source adapters. If you'd like a native source for another plugin, please open an issue.
+
+### Labels and directory order
+
+Both popups present a candidate the same way, and it is rarely the full path. A query that ends with `/` lists the matching **directories before the files** — `@lua/` puts `lua/pi/` above `lua/a.lua` — while any other query keeps the plain match order. A directory item always carries its trailing `/` in the inserted text, so accepting `@lua/pi/` already scopes the next level of completion instead of leaving a partial name to finish.
+
+Each candidate is labelled with a glyph plus the **shortest unique trailing path**: a basename that occurs once in the candidate list is just `init.lua`, and two candidates that share a basename grow one parent segment at a time — `pi/init.lua` and `ui/init.lua`, and only a pair that still collides grows another parent, up to the whole path. The prefix a label dropped is the item's detail: blink.cmp shows it right-aligned (`labelDetails.description`), and the built-in `<C-x><C-u>` popup puts it in the `menu` column as `[Pi] lua/`, displaying the item's `abbr` while inserting the unchanged `@lua/init.lua` (`word`). The label itself does not repeat the `@`; insertion still does. Fuzzy matches deliberately keep the full path so you can see why they matched.
+
+Glyphs come from [nvim-web-devicons](https://github.com/nvim-tree/nvim-web-devicons) when it is installed, then [mini.icons](https://github.com/echasnovski/mini.icons), then a built-in extension table; a directory always gets the built-in folder glyph. A Nerd Font is assumed, and the popup and the [prompt label](#mentions) use the same one.
+
+Everything here is configurable and on by default: `completion.dir_first = false` restores the match order for a trailing-slash query, `completion.compact_paths = false` labels every candidate with its whole path and no detail, and `completion.icons = false` drops the glyph and the space after it. See [Configuration](configuration.md) and [Highlight groups](highlight-groups.md#-mention-completion).
 
 ## Attachments
 

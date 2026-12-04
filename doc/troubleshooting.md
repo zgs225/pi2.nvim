@@ -95,6 +95,10 @@ Expectations, so this is not chased as a bug: **steering is a hint layer, not a 
 
 Finally, the extension lives in the **RPC** process pi2.nvim spawns: a CLI session (`pi`, `pi -p "…"`) has no steering at all. There the escape hatch is pi's own `pi --append-system-prompt "<text or file>"` (repeatable, see `pi --help`) — pi2.nvim does not add it for you.
 
+## The mention label does not appear
+
+The prompt's `@mention` labels need `conceallevel >= 2` in the window that shows the prompt: the path bytes are concealed so the glyph and the compact label can sit inline in their cells, and at `conceallevel = 0` π draws no label at all rather than read the path out twice. π sets the option on every chat window it opens (`lua/pi/ui/chat/layout.lua`), so the usual cause is an autocmd of your own — a `FileType pi-chat-prompt` or `WinEnter` handler that sets `conceallevel=0` — or a colourscheme or `vim.opt` change the window inherited. Nothing else is lost while it is off: the mention keeps its highlight, still expands to `[file: …]` on send, and the buffer text, a yank and the sent message carry the real path either way. Set those windows back to `conceallevel = 2` and the labels return on the next decoration pass. See [Mentions](usage.md#mentions) and [Configuration](configuration.md).
+
 ## Process lifecycle
 
 Each π session owns an underlying `pi --mode rpc` subprocess. One tab = one session = one process. The lifecycle is:

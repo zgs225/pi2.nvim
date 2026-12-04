@@ -64,6 +64,13 @@
 ---@class pi.PromptDraftConfig
 ---@field enabled? boolean Persist the unsent prompt and restore it once after a restart (default: true)
 
+--- Completion rendering for `@` mentions: the popup and the prompt overlay.
+---@class pi.CompletionConfig
+---@field icons? boolean Glyph before the label, in the completion popup and in the prompt overlay (default: true)
+---@field compact_paths? boolean Basename plus level-by-level parent disambiguation instead of the full path (default: true)
+---@field dir_first? boolean A query ending in "/" lists matching directories before files (default: true)
+---@field prompt_labels? boolean Render `@mentions` in the prompt buffer with the compact label (overlay; the buffer text keeps the full path, default: true)
+
 ---@class pi.CopyConfig
 ---@field key pi.KeySpecs|false Key(s) that copy the message or block under the cursor as source text in the history buffer (default: "gy"). Bound in normal mode (a `[count]` copies that many consecutive messages) and in visual mode (the selected range, like `:PiCopy`). Set `false` to bind nothing and drive the copy from `:PiCopy` or your own mapping of `pi` chat API only.
 
@@ -514,6 +521,7 @@
 ---@field zen pi.ZenConfig
 ---@field copy pi.CopyConfig Copy-source-text keymap (`yy` is deliberately left native)
 ---@field prompt pi.PromptConfig
+---@field completion pi.CompletionConfig @-mention completion: glyphs, compact labels, directories first
 ---@field render pi.RenderConfig
 ---@field dialog pi.DialogConfig
 ---@field ask pi.AskConfig The bundled ask tool: a bounded set of multiple-choice questions the model blocks on (see doc/ask.md)
@@ -906,6 +914,14 @@ local defaults = {
             tool = "auto",
             scope = "all",
         },
+    },
+    -- @-mention completion (`@` in the prompt): glyphs, compact labels and the
+    -- directory-first ordering of a trailing-slash query.
+    completion = {
+        icons = true,
+        compact_paths = true,
+        dir_first = true,
+        prompt_labels = true,
     },
     render = {
         engine = "render-markdown",
