@@ -67,6 +67,33 @@ Two costs are still expected:
 
 If the first open still takes seconds, the rebuild — not the chat UI — is what to measure: time `require("pi.sessions.manager")` (which lazy-loads the plugin) and `require("pi").setup({})` under your config, then report the numbers. Pushing the first open back into the seconds range is a bug: the budget is an iron rule (`AGENTS.md` → *Startup cost is a hard budget*), and `tests/subsessions_rebuild_spec.lua` / `tests/subsessions_read_spec.lua` pin it.
 
+## Streaming makes the editor crawl
+
+A long session streams its answer and the whole editor slows to a crawl — typing lags, scrolling
+stutters — while the machine itself is idle and the `pi` process is not the busy one. It is worse
+the bigger the history buffer is, and it stops as soon as the run finishes.
+
+Cause: a treesitter highlighter attached to the history buffer whose markdown query carries
+`conceal_lines`. Neovim re-parses every *visible* row on each redraw for that decoration and wipes
+its memo on every buffer change, so each streamed flush re-parses the lot — a couple of hundred
+milliseconds per flush on a large session, all on the main thread. That is Neovim-side work, not
+render-markdown's.
+
+What π² does about it: with `render.engine = "render-markdown"` it turns that per-row pass off on
+the history buffer's highlighter, and re-asserts it after every buffer change (a parse can switch
+it back on). Nothing visible changes — the conceal extmarks are created regardless of the flag and
+render-markdown's code-block folding comes from its own marks.
+
+To check, run this inside the history buffer:
+
+```vim
+:lua =vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()]._conceal_line
+```
+
+`false` means the pass is off and something else is slow. `true` means it is still on: the field is
+private to Neovim, so a renamed field degrades π² to doing nothing rather than erroring, and this is
+where that shows up ([#137](https://git.yuez.me/yuez/pi2.nvim/issues/137)).
+
 ## Sub-agent wait stuck after children finish
 
 `wait_subagents` / `dispatch_subagents({ wait = true })` blocks the parent pi process on a host `select` until Neovim replies with `extension_ui_response`. The tunneled sub-agent tools forward the tool `AbortSignal` to that select, so `:PiAbort` interrupts a pending wait immediately instead of hanging until `subagent.batch_timeout_ms`. If a reply is dropped (encode/send failure), the parent may still stay busy even though the child row looks idle and `.pi2-sub-batches.json` already says `completed` — abort the parent (`:PiAbort`) and retry the wait. With `debug = true` or `:PiToggleDebug`, `rpc.log` should show the `extension_ui_response` (or `Failed to encode RPC command` / `Failed to send RPC command`).

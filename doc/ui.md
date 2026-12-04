@@ -272,6 +272,13 @@ render-markdown.nvim is therefore a dependency of the default configuration — 
 spec ([Getting started](getting-started.md#install)). If it is missing while
 `engine = "render-markdown"`, π² warns once and falls back to the built-in renderer, and
 `:checkhealth pi` names the mismatch.
+
+With `"render-markdown"` π² also turns off Neovim's per-row `conceal_lines`
+re-highlight pass on the history buffer's treesitter highlighter, once one is
+attached (`conceal_lines` otherwise re-parses every visible row on every streamed
+flush). Nothing visible changes — the code-block folding comes from
+render-markdown's own marks, not from that pass — and no option is involved.
+
 ## Icons and highlights
 
 Every glyph comes from `labels.*`, so a different icon set means editing this table instead of

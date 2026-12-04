@@ -18,6 +18,10 @@ local Ft = require("pi.filetypes")
 
 local warned_missing = false
 
+--- Buffers with a change watcher installed (see M.attach_history).
+---@type table<integer, boolean>
+local attached = {}
+
 ---@return string engine "builtin"|"render-markdown"
 function M.engine()
     local render = Config.options.render
@@ -65,6 +69,44 @@ local function ensure_render_markdown()
     return true
 end
 
+--- Turn off Neovim's per-row `conceal_lines` re-highlight pass on a buffer.
+---
+-- When a treesitter highlighter is attached and its language's highlight query
+-- carries `conceal_lines`, Neovim re-parses every *visible* row on each redraw
+-- (`decor_conceal_line` -> `_on_conceal_line`: one `tree:parse({row,row+1})` plus
+-- a full highlight query per row), and it wipes its `_conceal_checked` memo on
+-- every buffer change. While pi streams into a large markdown history buffer
+-- that means every flush re-parses every visible row: ~200 ms per flush on a
+-- 2 MB session, against ~19 ms with the pass off.
+--
+-- The conceal extmarks themselves are created in `on_range_impl` and are *not*
+-- gated by this flag; render-markdown's code-block folding comes from its own
+-- marks. So the rendered result is unchanged (identical `nvim_win_text_height`,
+-- 18126 screen rows both ways) and only the wasted pass disappears.
+--
+-- `_conceal_line` is a private field: a future Neovim may rename it. That
+-- degrades to `"unsupported"` instead of silently exploding, and the pinning
+-- spec in tests/ turns the change into a red CI run rather than a slow editor.
+-- Issue #137.
+---@param buf integer
+---@return "applied"|"no-highlighter"|"unsupported"
+function M.disable_conceal_line_rehighlight(buf)
+    if not vim.api.nvim_buf_is_valid(buf) then
+        return "no-highlighter"
+    end
+    local ok, ts_hl = pcall(require, "vim.treesitter.highlighter")
+    local hl = ok and ts_hl.active and ts_hl.active[buf] or nil
+    if not hl then
+        return "no-highlighter"
+    end
+    if type(hl._conceal_line) ~= "boolean" then
+        return "unsupported"
+    end
+    hl._conceal_line = false
+    hl._conceal_checked = {}
+    return "applied"
+end
+
 --- Attach the configured render engine to a freshly created history buffer.
 --- No-op for the builtin engine.
 ---@param buf integer
@@ -94,7 +136,34 @@ function M.attach_history(buf)
         if ok then
             pcall(manager.attach, buf)
         end
+        -- The highlighter usually appears only after this first render pass.
+        M.disable_conceal_line_rehighlight(buf)
     end)
+
+    -- Independent of render-markdown's own attach: keep Neovim's per-row
+    -- conceal_lines pass off for this buffer. Re-asserted on every buffer
+    -- change because a parse can re-enable the flag, and a change always lands
+    -- before the redraw that pays for the pass. `on_bytes` rather than
+    -- TextChanged: TextChanged fires *after* that redraw, one full pass too
+    -- late (measured).
+    M.disable_conceal_line_rehighlight(buf)
+    if not attached[buf] then
+        attached[buf] = true
+        local ok_attach = pcall(vim.api.nvim_buf_attach, buf, false, {
+            on_bytes = function()
+                M.disable_conceal_line_rehighlight(buf)
+            end,
+            on_detach = function()
+                attached[buf] = nil
+            end,
+            on_reload = function()
+                attached[buf] = nil
+            end,
+        })
+        if not ok_attach then
+            attached[buf] = nil
+        end
+    end
 end
 
 ---@return any? manager the render-markdown core manager, if usable
@@ -148,6 +217,7 @@ end
 --- Reset module state (used by tests).
 function M._reset()
     warned_missing = false
+    attached = {}
 end
 
 return M
