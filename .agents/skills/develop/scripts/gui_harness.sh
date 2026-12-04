@@ -24,6 +24,9 @@
 
 RUN=${RUN:-/tmp/pi_dev_test}
 SOCK=${SOCK:-$RUN.sock}
+# A private-display launch (gui_launch.sh default) records its X display here,
+# so the run script does not have to export DISPLAY by hand.
+[ -f "$RUN.display" ] && export DISPLAY=$(cat "$RUN.display")
 WIN=${WIN:-$(cat "$RUN.WIN" 2>/dev/null)}
 SHOTDIR=${SHOTDIR:-$RUN/shots}
 CMD=${RUN}.cmd.lua
