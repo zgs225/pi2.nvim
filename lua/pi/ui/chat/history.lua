@@ -979,6 +979,12 @@ function History:_pick_spinner()
     self._spinner_rate = s.refresh_rate
 end
 
+-- Display width of a pending-row preview. A hard cap in DISPLAY COLUMNS, not
+-- bytes: cutting at a byte offset splits a multi-byte character and the buffer
+-- then shows mojibake (`<e8><ae>…`) for the rest of the session. `Text.thinking_head`
+-- walks whole UTF-8 characters, so a CJK preview stays readable.
+local PENDING_PREVIEW_WIDTH = 80
+
 --- Rebuild the pending-queue preview as REAL buffer lines at the buffer end.
 --- Unlike the old virt_lines rendering, real lines can hold the cursor, so a
 --- queued message can be targeted with `dd`. The cost is re-anchoring: every
@@ -1012,9 +1018,7 @@ function History:_update_status_extmark()
             if preview == "" and self._vision_pending.image_count and self._vision_pending.image_count > 0 then
                 preview = format_attachment_info(self._vision_pending.image_count)
             end
-            if #preview > 80 then
-                preview = preview:sub(1, 77) .. "…"
-            end
+            preview = Text.thinking_head(preview, PENDING_PREVIEW_WIDTH)
             local suffix = " → " .. self._vision_pending.model .. "…"
             local prefix = "  " .. label
             local line = prefix .. preview .. suffix
@@ -1036,9 +1040,7 @@ function History:_update_status_extmark()
             if preview == "" and entry.image_count and entry.image_count > 0 then
                 preview = format_attachment_info(entry.image_count)
             end
-            if #preview > 80 then
-                preview = preview:sub(1, 77) .. "…"
-            end
+            preview = Text.thinking_head(preview, PENDING_PREVIEW_WIDTH)
             local prefix = "  " .. label
             local text = prefix .. preview
             rows[#rows + 1] = {
