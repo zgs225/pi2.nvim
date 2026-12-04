@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04
+
+- **FIXED:** streaming into a large session no longer pegs a CPU core. With `render.engine = "render-markdown"`, Neovim's treesitter highlighter re-parsed every visible row on every flush through its `conceal_lines` pass (its memo is wiped on every buffer change) — around 200 ms per flush on a 2 MB session, all on the main thread, so typing and scrolling stalled while the machine looked idle. π² now turns that pass off on the history buffer and re-asserts it after every buffer change; the code-block folding comes from render-markdown's own marks, so nothing visible changes (316 ms → 22 ms per flush on the reproduction fixture). The flag is a private Neovim field, so a release that renames it drops back to the old speed instead of erroring — `tests/render_conceal_line_spec.lua` turns that into a red CI run. See [Troubleshooting](doc/troubleshooting.md#streaming-makes-the-editor-crawl).
+
 ## 2026-12-02
 
 - **BREAKING:** `q` in the [`ask`](doc/ask.md) float now **minimizes** instead of cancelling. It closes the window the way `q` closes `:help`, a quickfix list and the diff review: the request goes back into the attention queue, the model keeps waiting, and `:PiAttention` reopens the same questionnaire with the answers already given — so a long review no longer has to pick between "block my whole screen" and "throw the question away". Cancelling is still one explicit key away (`<Esc>` / `ZQ`, Vim's quit-without-writing pair), matching `ZZ` for submit. New `ask.keys.hide` (default `"q"`) and the default `ask.keys.cancel` is now `{ "<Esc>", "ZQ" }`; a cancel spec that still lists `q` wins over `hide`, so an existing configuration keeps cancelling exactly as before.
