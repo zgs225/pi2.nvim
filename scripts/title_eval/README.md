@@ -5,9 +5,9 @@ one **with the prompt/basis code currently in `extensions/title-core.ts`**, and
 compares six metrics against the audited baseline of the old (40-character era)
 implementation. Any metric that gets worse fails the run.
 
-This is the L2 gate of `.agents/notes/title-research/DESIGN-title-v2.md` §8:
-L1 (`make test-ts`) proves the pure functions behave, L2 proves the *prompt*
-still produces names at least as good as the ones the audit measured.
+This is the second of two layers (`doc/sessions.md#auto-session-titles`):
+`make test-ts` proves the pure functions behave, `make title-eval` proves the
+*prompt* still produces names at least as good as the ones the audit measured.
 
 ## Why it is not in CI
 
@@ -77,11 +77,11 @@ Everything lives under `PI_TITLE_EVAL_DIR` (`/tmp/pi-title-eval`): `fixtures.jso
 
 ## The six metrics
 
-Baselines are from `.agents/notes/title-research/current-quality-audit.md`
-(§3 for ellipsis/language/leak/empty, §4 for width, §5 for near-duplicates).
-They describe the **old** code, so passing means "not worse than what we had";
-the design's own targets (≤10% over-width, ≤2% language mismatch) are stricter
-and live in DESIGN-title-v2.md §8-L2.
+Baselines describe the **old** (40-character era) implementation and are
+reproduced in `doc/sessions.md#auto-session-titles`; `report.ts` holds the same
+constants with their provenance. They describe the **old** code, so passing
+means "not worse than what we had"; the stricter targets (≤10% over-width,
+≤2% language mismatch) are the ones the design set for itself.
 
 | metric | definition | baseline |
 |---|---|---|

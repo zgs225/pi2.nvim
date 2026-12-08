@@ -3,9 +3,10 @@
  * Score a title-eval run: six metrics over `results.jsonl`, compared with the
  * audited baseline of the 40-character era, plus an exit code.
  *
- * Baselines come from `.agents/notes/title-research/current-quality-audit.md`
- * (§3 leak/language/empty, §4 width, §5 near-duplicates, §3 ellipsis) and are
- * reproduced in `BASELINE` below with their provenance. They describe the OLD
+ * Baselines describe the OLD (40-character era) implementation and come from
+ * the audit reproduced in `doc/sessions.md#auto-session-titles` (leak/language/
+ * empty, over-width, near-duplicates, ellipsis); they are repeated in
+ * `BASELINE` below with their provenance. They describe the OLD
  * code, so "no regression" means "the new prompt is not worse than the thing it
  * replaces" — the design's per-metric targets (≤10% over-width, ≤2% language
  * mismatch) are stricter and live in DESIGN-title-v2.md §8-L2.

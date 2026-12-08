@@ -8,7 +8,7 @@
  * session_info_changed into :PiSessions / :PiResume, so the name shows up with
  * no extra plumbing.
  *
- * Two phases (design: `.agents/notes/title-research/DESIGN-title-v2.md` §3):
+ * Two phases (see `doc/sessions.md#auto-session-titles`):
  *
  *  T1 `turn_end` with `turnIndex === 0` — a draft, built from the *cleaned user
  *  text only*. The first assistant turn is deliberately ignored: 28.5% of them

@@ -53,7 +53,7 @@
 #   make title-eval — offline title-quality eval gate: samples real sessions, regenerates
 #                  titles with the CURRENT prompt/basis code, and compares 6 metrics
 #                  against the audited baseline (see
-#                  .agents/notes/title-research/DESIGN-title-v2.md §8-L2).
+#                  doc/sessions.md#auto-session-titles).
 #                  Needs the pi binary AND a provider account, so it stays out of
 #                  CI (same reasoning as e2e-bg-delivery). A metric that regresses
 #                  beyond 5% exits non-zero.  See scripts/title_eval/README.md.
@@ -107,7 +107,7 @@ test-ts:
 
 # Offline title-quality eval gate: samples real sessions, regenerates titles with
 # the CURRENT prompt/basis code, and compares 6 metrics against the audited
-# baseline (see .agents/notes/title-research/DESIGN-title-v2.md §8-L2).
+# baseline (see doc/sessions.md#auto-session-titles).
 # Needs the pi binary AND a provider account, so it stays out of CI (same
 # reasoning as e2e-bg-delivery). A metric that regresses beyond 5% exits non-zero.
 title-eval:

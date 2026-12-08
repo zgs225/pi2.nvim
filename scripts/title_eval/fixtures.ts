@@ -3,7 +3,7 @@
  * Turn a slice of the real session library into a reusable title-eval fixture
  * file (JSONL, one line per sampled session).
  *
- * Why this exists (`.agents/notes/title-research/DESIGN-title-v2.md` §8-L2):
+ * Why this exists (see `doc/sessions.md#auto-session-titles`):
  * the title prompt can only be judged against the conversations it will actually
  * see, and those live in `~/.pi/agent/sessions/--<checkout>--/*.jsonl`. Running
  * the generator over that library requires the material the generator would

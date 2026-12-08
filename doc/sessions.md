@@ -278,7 +278,20 @@ Behavior and knobs (`title.*`, see [Configuration](configuration.md)):
 
 Requires **pi 0.44.0+**. The refinement phase additionally needs the `agent_settled` event (pi 0.80.4+); on older versions it never fires, so sessions get the draft title only — no crash, no error.
 
-Two ways to check it without opening a session: `make test-ts` proves the prompt/cleaning/truncation logic, and `make title-eval` (needs a provider account, not part of CI) regenerates titles for a sample of real sessions and compares six quality metrics against the audit baseline — a metric that regresses exits non-zero. See `.agents/notes/title-research/DESIGN-title-v2.md`.
+Two ways to check it without opening a session: `make test-ts` proves the prompt/cleaning/truncation logic, and `make title-eval` (needs a provider account, not part of CI) regenerates titles for a sample of real sessions and compares six quality metrics against the baseline below — a metric that regresses exits non-zero.
+
+The baseline is the measurement that motivated this design: 3 925 named sessions from a real library, as the pre-two-phase implementation left them (`scripts/title_eval/report.ts` holds these constants and is what the gate compares against).
+
+| metric | baseline | now |
+|---|---:|---:|
+| ends in `…` (model-side truncation) | 23.6% | 16.9% |
+| over 32 display columns | 37.9% | 0.0% |
+| intra-project near duplicate (Dice ≥ 0.80) | 7.7% | 0.0% |
+| language mismatch (CJK vs. the user's message) | 6.5% | 3.4% |
+| markdown / prompt-echo / control leakage | 0.4% | 0.0% |
+| no title at all | 7.3% | 1.7% |
+
+The "now" column is a 60-session run of the shipped code (19 projects, 12 of them contributing two or more samples). It is a trend, not a guarantee: the model decides part of the outcome, so re-measure with `make title-eval` rather than trusting the number.
 
 ## Compaction
 

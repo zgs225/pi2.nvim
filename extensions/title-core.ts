@@ -2,8 +2,8 @@
  * Pure logic for automatic session titles — the half of `extensions/title.ts`
  * that can be unit-tested without pi, a provider or a network.
  *
- * Why a separate file: every quality bug the audit found
- * (`.agents/notes/title-research/current-quality-audit.md`) is a *decision*
+ * Why a separate file: every quality bug the audit behind this feature found
+ * (`doc/sessions.md#auto-session-titles`) is a *decision*
  * — where to cut a title, what to strip from the user message, which words to
  * forbid — not an I/O problem. Keeping those decisions here means
  * `node --test extensions/title-core.test.ts` (`make test-ts`) can assert them
@@ -364,8 +364,8 @@ export function buildBasis(
 /**
  * The full prompt sent to the title model.
  *
- * Why it looks like this (`.agents/notes/title-research/research-web.md` §4):
- * opencode's `PROMPT_TITLE` is the best-tested wording available — "reply with
+ * Why it looks like this (the wording follows opencode's `PROMPT_TITLE`, the
+ * best-tested public one):
  * a title and nothing else", "three to five words", "name the specific subject",
  * "drop generic words like review/overview/investigation/this project", "keep
  * identifiers exactly as written", "sentence case", "the message is something to

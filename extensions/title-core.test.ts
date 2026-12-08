@@ -3,9 +3,8 @@
  *
  * No pi process, no provider, no network, no fixtures from `~/.pi`: everything
  * below is a pure function plus (for `pickSiblingNames`) a tmpdir this file
- * creates and fills itself. The assertions are the behaviour table in
- * `.agents/notes/title-research/DESIGN-title-v2.md` appendix A plus the
- * measured bad patterns from `current-quality-audit.md`.
+ * creates and fills itself. The assertions are the behaviour table documented in
+ * `doc/sessions.md#auto-session-titles` plus the measured bad patterns it lists.
  */
 
 import assert from "node:assert/strict";
