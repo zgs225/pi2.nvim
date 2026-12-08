@@ -1,3 +1,9 @@
+-- Hermetic agent dir (G17): switching sessions in the process cwd makes pi write
+-- its sub-session bookkeeping into `<agent>/sessions/<cwd>/`, which must not be
+-- the real `~/.pi/agent`. Must run before any `require("pi…")`.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Sessions = require("pi.sessions.manager")
 local Subsessions = require("pi.subsessions")
@@ -41,6 +47,8 @@ describe("new_session from sub-session view", function()
     after_each(function()
         Subsessions.switch_to_parent = orig_switch
         Sessions._reset()
+        -- G17 guard: no workspace dir may appear in the real agent dir.
+        isolate_env.check(iso)
     end)
 
     it("switches to parent before starting a new parent conversation", function()

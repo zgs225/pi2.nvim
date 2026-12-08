@@ -2043,13 +2043,25 @@ local function lookup_session_path(scope, id, cache)
     return cache.deep[id]
 end
 
---- Rebuild one workspace's statuses (manifest + batches that live beside it).
---- The manifest is only written back when something actually changed: a rebuild
---- that finds every entry already consistent must not rewrite a potentially
---- large file on every startup (write amplification + mtime churn for backup
---- tools).
+--- One workspace's status rebuild, resumable across event-loop chunks.
+---
+--- `rebuild_scope` runs a fresh state to completion (the full synchronous
+--- rebuild). The deferred sweep drives the same state with a deadline instead,
+--- because a single manifest can be oversized: the author's tree has an 8.8 MB
+--- one with 909 rows, whose row loop alone measured 40–60 ms — several chunk
+--- budgets in one uninterruptible stretch.
+---@class pi.RebuildScopeState
+---@field scope pi.SubsessionScope
+---@field manifest table<string, pi.SubsessionManifestEntry>
+---@field ids string[] Manifest keys to visit (snapshot taken when the state opens)
+---@field index integer Next index in `ids`
+---@field changed boolean
+---@field cache? pi.SessionIndexCache
+
+--- Open a rebuild for one scope.
 ---@param scope pi.SubsessionScope
-local function rebuild_scope(scope)
+---@return pi.RebuildScopeState? nil when the manifest is corrupt (reported, never overwritten)
+local function start_rebuild_scope(scope)
     local manifest = Manifest.load_at(scope.path)
     if Manifest.decode_failed_at(scope.path) then
         -- The on-disk manifest did not decode: the in-memory table is not
@@ -2061,90 +2073,160 @@ local function rebuild_scope(scope)
                 scope.path
             )
         )
-        return
+        return nil
     end
-    local index_cache ---@type pi.SessionIndexCache?
+    local ids = {}
+    for id in pairs(manifest) do
+        ids[#ids + 1] = id
+    end
+    return { scope = scope, manifest = manifest, ids = ids, index = 1, changed = false }
+end
+
+--- Rebuild one manifest row in place.
+---@param state pi.RebuildScopeState
+---@param id string
+---@param entry pi.SubsessionManifestEntry
+---@return boolean changed
+local function rebuild_entry(state, id, entry)
     local changed = false
-    for id, entry in pairs(manifest) do
-        if Manifest.is_entry_id(id) and type(entry) == "table" and entry.parent_id ~= nil then
-            -- The transcript recorded at spawn/revive wins: a child running in a
-            -- leftover checkout keeps its JSONL there, not in the parent's
-            -- workspace.
-            local path = manifest_session_file(entry)
-            if not path then
-                index_cache = index_cache or {}
-                path = lookup_session_path(scope, id, index_cache)
+    local scope = state.scope
+    -- The transcript recorded at spawn/revive wins: a child running in a
+    -- leftover checkout keeps its JSONL there, not in the parent's
+    -- workspace.
+    local path = manifest_session_file(entry)
+    if not path then
+        state.cache = state.cache or {}
+        path = lookup_session_path(scope, id, state.cache)
+    end
+    if not path then
+        if entry.status == "active" then
+            entry.status = "dormant"
+            changed = true
+        end
+        return changed
+    end
+    local mtime = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ", vim.fn.getftime(path)))
+    local stale = entry.last_active_at ~= mtime
+    if stale then
+        entry.last_active_at = mtime
+        changed = true
+    end
+    -- Decode the transcript only when it moved since the last
+    -- rebuild: an unchanged file still ends with the same entry, so
+    -- the status booked from it still holds. Decoding every row's
+    -- whole JSONL is what froze startup (startup-cost iron rule in
+    -- `AGENTS.md`). A row still marked `active` is the exception —
+    -- an unclean shutdown left it unsettled, and only the
+    -- transcript can say whether the run finished.
+    if stale or entry.status == "active" then
+        local inferred = Read.infer_run_status(path)
+        if inferred == "completed" then
+            if entry.status ~= "completed" then
+                entry.status = "completed"
+                changed = true
             end
-            if not path then
-                if entry.status == "active" then
-                    entry.status = "dormant"
-                    changed = true
-                end
-            else
-                local mtime = tostring(os.date("!%Y-%m-%dT%H:%M:%SZ", vim.fn.getftime(path)))
-                local stale = entry.last_active_at ~= mtime
-                if stale then
-                    entry.last_active_at = mtime
-                    changed = true
-                end
-                -- Decode the transcript only when it moved since the last
-                -- rebuild: an unchanged file still ends with the same entry, so
-                -- the status booked from it still holds. Decoding every row's
-                -- whole JSONL is what froze startup (startup-cost iron rule in
-                -- `AGENTS.md`). A row still marked `active` is the exception —
-                -- an unclean shutdown left it unsettled, and only the
-                -- transcript can say whether the run finished.
-                if stale or entry.status == "active" then
-                    local inferred = Read.infer_run_status(path)
-                    if inferred == "completed" then
-                        if entry.status ~= "completed" then
-                            entry.status = "completed"
-                            changed = true
-                        end
-                    elseif inferred == "interrupted" then
-                        if entry.status ~= "interrupted" then
-                            entry.status = "interrupted"
-                            changed = true
-                        end
-                    elseif inferred == "failed" then
-                        -- A run that died on a provider/auth/quota error: the settle
-                        -- handler never got to patch it (Neovim was closed, or the
-                        -- pi backend died with it). Keep the reason readable too.
-                        if entry.status ~= "failed" then
-                            entry.status = "failed"
-                            changed = true
-                        end
-                        local turn = Read.last_turn(path)
-                        local reason = turn and turn.error_message or nil
-                        if reason and entry.last_error ~= reason then
-                            entry.last_error = reason
-                            changed = true
-                        end
-                    end
-                end
-                local live = Sessions.get_by_id(id)
-                if live and live.rpc:is_running() then
-                    if entry.status ~= "active" then
-                        entry.status = "active"
-                        changed = true
-                    end
-                elseif entry.status == "active" then
-                    entry.status = "dormant"
-                    changed = true
-                end
+        elseif inferred == "interrupted" then
+            if entry.status ~= "interrupted" then
+                entry.status = "interrupted"
+                changed = true
+            end
+        elseif inferred == "failed" then
+            -- A run that died on a provider/auth/quota error: the settle
+            -- handler never got to patch it (Neovim was closed, or the
+            -- pi backend died with it). Keep the reason readable too.
+            if entry.status ~= "failed" then
+                entry.status = "failed"
+                changed = true
+            end
+            local turn = Read.last_turn(path)
+            local reason = turn and turn.error_message or nil
+            if reason and entry.last_error ~= reason then
+                entry.last_error = reason
+                changed = true
+            end
+        end
+    end
+    local live = Sessions.get_by_id(id)
+    if live and live.rpc:is_running() then
+        if entry.status ~= "active" then
+            entry.status = "active"
+            changed = true
+        end
+    elseif entry.status == "active" then
+        entry.status = "dormant"
+        changed = true
+    end
+    return changed
+end
+
+--- Visit rows until the manifest is done, then write it back and reconcile the
+--- batches that live beside it. With a `deadline` it returns `false` mid-way and
+--- the same state can be resumed next chunk; the write stay deferred until the
+--- last row so a half-swept manifest is never persisted.
+---@param state pi.RebuildScopeState
+---@param deadline? integer hrtime value (ns) to stop at; nil runs to completion
+---@return boolean done
+local function rebuild_scope_step(state, deadline)
+    local manifest = state.manifest
+    while state.index <= #state.ids do
+        local id = state.ids[state.index]
+        state.index = state.index + 1
+        local entry = manifest[id]
+        if Manifest.is_entry_id(id) and type(entry) == "table" and entry.parent_id ~= nil then
+            if rebuild_entry(state, id, entry) then
+                state.changed = true
             end
             manifest[id] = entry
         end
+        if deadline and vim.uv.hrtime() >= deadline then
+            return false
+        end
     end
-    if changed then
-        Manifest.save_at(manifest, scope.path)
+    if state.changed then
+        Manifest.save_at(manifest, state.scope.path)
     end
     -- Batches live next to the manifest; a known workspace goes through the
     -- cwd API (which honours any path override), a discovered one by path.
+    local scope = state.scope
     if scope.cwd then
         pcall(Batch.rebuild, scope.cwd)
     else
         pcall(Batch.rebuild_at, Batch.path_for_manifest(scope.path))
+    end
+    return true
+end
+
+--- Rebuild one workspace's statuses (manifest + batches that live beside it).
+--- The manifest is only written back when something actually changed: a rebuild
+--- that finds every entry already consistent must not rewrite a potentially
+--- large file on every startup (write amplification + mtime churn for backup
+--- tools).
+---@param scope pi.SubsessionScope
+local function rebuild_scope(scope)
+    local state = start_rebuild_scope(scope)
+    if state then
+        rebuild_scope_step(state, nil)
+    end
+end
+
+--- Manifest paths already rebuilt in this Neovim session. The deferred sweep
+--- skips them: work the synchronous startup path did must not be repeated by the
+--- background sweep over the same file.
+---@type table<string, boolean>
+local rebuilt_paths = {}
+
+--- Rebuild every scope in `scopes` once, recording each path as rebuilt.
+--- A corrupt manifest is a per-scope failure (`pcall`), never a reason to abort
+--- the remaining workspaces.
+---@param scopes pi.SubsessionScope[]
+local function rebuild_scopes(scopes)
+    local seen = {}
+    for _, scope in ipairs(scopes) do
+        if not seen[scope.path] then
+            seen[scope.path] = true
+            rebuilt_paths[scope.path] = true
+            pcall(rebuild_scope, scope)
+        end
     end
 end
 
@@ -2154,16 +2236,341 @@ end
 --- workspace (a tab may run in a worktree checkout), and every manifest found on
 --- disk — a workspace whose sessions are all dormant still gets its statuses and
 --- batches reconciled, which a process-cwd-only rebuild silently skipped.
+---
+--- This is the full synchronous rebuild: over a large session store the disk
+--- backstop is thousands of manifests (hundreds of milliseconds), so the startup
+--- path must not use it — see `M.rebuild_visible_statuses`.
 function M.rebuild_statuses()
     -- Setup entry (invoked once from pi.setup): start the periodic idle sweep.
     pcall(Reaper.start)
-    local seen = {}
-    for _, scope in ipairs(Manifest.scopes({ disk = true })) do
-        if not seen[scope.path] then
-            seen[scope.path] = true
-            pcall(rebuild_scope, scope)
+    rebuild_scopes(Manifest.scopes({ disk = true }))
+end
+
+--- Synchronous rebuild of only the scopes the UI can show right now: Neovim's
+--- cwd and every live session's workspace (`Manifest.scopes({ disk = false })`).
+---
+--- This is the startup entry point. A tab can only display rows of a workspace it
+--- has a session in (or of the cwd), so every other workspace on disk cannot
+--- affect this keypress — it belongs to the deferred sweep
+--- (`M.schedule_background_rebuild`), not to the editor's first frame.
+function M.rebuild_visible_statuses()
+    pcall(Reaper.start)
+    rebuild_scopes(Manifest.scopes({ disk = false }))
+end
+
+--- Wall-clock budget for one deferred-sweep chunk, in milliseconds. Each chunk
+--- must stay far below a frame so the sweep never postpones a redraw.
+local SWEEP_CHUNK_BUDGET_MS = 8
+
+--- Sweep timer interval, in milliseconds. The first tick is immediate but
+--- `vim.schedule_wrap`'d, so the chunk lands after the keypress that triggered
+--- `setup()`; the interval keeps the following chunks out of the redraw path.
+local SWEEP_INTERVAL_MS = 25
+
+--- Background sweep timer, held at module scope so libuv cannot GC it (G26).
+---@type uv.uv_timer_t?
+local sweep_timer
+
+--- Workspaces examined by one deferred chunk. The scan unit is a *name*: one
+--- pull from the cursor plus one `fs_stat` of its manifest (~7 µs), so the bound
+--- is what keeps a chunk's wall-clock cost predictable.
+local SWEEP_MAX_SCOPES_PER_CHUNK = 200
+
+--- A manifest above this size is treated as *heavy*: its read+decode (or
+--- encode+write, when it changed) is one uninterruptible call — the author's
+--- tree has an 8.6 MB manifest where `io.read` + `vim.json.decode` measure 6–8 ms
+--- + 13–19 ms (up to ~40 ms under GC pressure) and the encode+write another
+--- 26 ms. A heavy scope therefore gets a chunk to itself.
+local SWEEP_HEAVY_SCOPE_BYTES = 1024 * 1024
+
+--- A *heavy* scope is only opened as the first work of a chunk (before this much
+--- time was spent on it), so its read+decode can never stack on top of a chunk's
+--- worth of row work.
+local SWEEP_HEAVY_OPEN_WINDOW_MS = 0.5
+
+--- A chunk slower than this is counted in `pi.SweepStats.over_budget`.
+local SWEEP_SLOW_CHUNK_MS = 20
+
+--- Sweep lifecycle: `idle` (no timer), `armed` (timer started, cursor not opened
+--- yet), `sweeping` (cursor open, chunks in flight).
+---@type "idle"|"armed"|"sweeping"
+local sweep_state = "idle"
+
+--- Incremental enumeration of the workspace directories, open only while
+--- `sweep_state == "sweeping"`.
+---@type pi.DiskScopeCursor?
+local sweep_cursor
+
+--- Resumable rebuild of the workspace the sweep is currently working on (`nil`
+--- between scopes). One scope's row loop can exceed a whole chunk budget, so it
+--- is driven across chunks instead of run to completion inside one.
+---@type pi.RebuildScopeState?
+local sweep_current
+
+--- True when `sweep_current`'s manifest is oversized (`SWEEP_HEAVY_SCOPE_BYTES`).
+local sweep_current_heavy = false
+
+--- A heavy scope found in the chunk, held for the next one so its read+decode
+--- cannot stack on work already done in this chunk.
+---@type string?
+local sweep_pending_path
+
+--- True once the cursor returned no more workspace directories.
+local sweep_exhausted = false
+
+--- Diagnostic counters for the deferred sweep (tests and startup probes): how
+--- many chunks ran, how long the slowest one blocked the loop, how many
+--- workspaces one chunk examined at most, and the sweep's cumulative chunk time.
+---@class pi.SweepStats
+---@field chunks integer
+---@field max_chunk_ms number
+---@field max_chunk_units integer
+---@field total_ms number
+---@field over_budget integer Chunks slower than the 20 ms per-chunk target.
+---@field max_chunk_kind string Which unit the slowest chunk ended on (`open`, `rows`, `finish`).
+---@field max_chunk_scope? string Manifest path of the slowest chunk's scope.
+---@field rows integer Manifest rows visited so far.
+---@field max_chunk_rows integer Most manifest rows one chunk visited (structural bound:
+--- a chunk must never walk a whole manifest).
+
+---@type pi.SweepStats
+local sweep_stats = {
+    chunks = 0,
+    max_chunk_ms = 0,
+    max_chunk_units = 0,
+    total_ms = 0,
+    over_budget = 0,
+    max_chunk_kind = "",
+    rows = 0,
+    max_chunk_rows = 0,
+}
+
+local sweep_leave_autocmd_registered = false
+
+--- Stop the deferred sweep and drop its progress. Idempotent.
+local function stop_background_rebuild()
+    local timer = sweep_timer
+    sweep_timer = nil
+    sweep_state = "idle"
+    sweep_exhausted = false
+    sweep_current = nil
+    sweep_current_heavy = false
+    sweep_pending_path = nil
+    local cursor = sweep_cursor
+    sweep_cursor = nil
+    if cursor then
+        Manifest.close_disk_scope_cursor(cursor)
+    end
+    if not timer then
+        return
+    end
+    pcall(function()
+        timer:stop()
+        if not timer:is_closing() then
+            timer:close()
+        end
+    end)
+end
+
+--- Keep `M._sweep_stats` accurate for one unit of deferred work.
+---@param ms number Wall-clock milliseconds the unit blocked the loop for.
+---@param kind string Short label of the unit (`open`, `rows`, `finish`).
+local function record_chunk(ms, kind)
+    sweep_stats.chunks = sweep_stats.chunks + 1
+    sweep_stats.total_ms = sweep_stats.total_ms + ms
+    if ms > sweep_stats.max_chunk_ms then
+        sweep_stats.max_chunk_ms = ms
+        sweep_stats.max_chunk_kind = kind
+        local scope = sweep_current and sweep_current.scope or nil
+        if scope then
+            sweep_stats.max_chunk_scope = scope.path
+        elseif sweep_pending_path then
+            sweep_stats.max_chunk_scope = sweep_pending_path
         end
     end
+    if ms > SWEEP_SLOW_CHUNK_MS then
+        sweep_stats.over_budget = sweep_stats.over_budget + 1
+    end
+end
+
+--- Process one bounded chunk of the deferred sweep, then stop the timer when the
+--- enumeration is exhausted. Runs on the main loop (`vim.schedule_wrap`), never
+--- in the libuv fast event the timer callback itself is.
+---
+--- Every unit here is bounded: the cursor opens with one `fs_opendir`
+--- (~0.02 ms), a name costs one `fs_readdir` batch of at most 128 entries
+--- (~0.1 ms, worst 0.32 ms over 10 050 entries) plus one manifest stat (~7 µs),
+--- and a manifest's rows are visited against the same chunk deadline (a single
+--- 8.8 MB manifest carries 909 rows worth 40–60 ms). The old version built the
+--- scope list with one `vim.fn.glob` (128–987 ms) and rebuilt each manifest in
+--- one go.
+local function sweep_chunk()
+    if sweep_state == "idle" then
+        return
+    end
+    local started = vim.uv.hrtime()
+    local deadline = started + SWEEP_CHUNK_BUDGET_MS * 1e6
+    if sweep_state == "armed" then
+        -- Opening the cursor is deferred to here on purpose: doing it in
+        -- `M.schedule_background_rebuild` would put the first readdir on the
+        -- keypress path.
+        sweep_cursor = Manifest.open_disk_scope_cursor()
+        sweep_exhausted = sweep_cursor == nil
+        sweep_state = "sweeping"
+    end
+    local units = 0
+    local rows = 0
+    local kind = "open"
+    while units < SWEEP_MAX_SCOPES_PER_CHUNK do
+        local current = sweep_current
+        if current then
+            -- Resume the scope in flight before opening another one, so a
+            -- manifest never sits half-rebuilt behind new work.
+            kind = "rows"
+            local before = current.index
+            local done = rebuild_scope_step(current, deadline)
+            rows = rows + (current.index - before)
+            if done then
+                kind = "finish"
+                rebuilt_paths[current.scope.path] = true
+                local heavy = sweep_current_heavy
+                sweep_current = nil
+                sweep_current_heavy = false
+                -- Its write-back (encode + write of a big table) just ran: give
+                -- the loop back instead of stacking another scope on top.
+                if heavy then
+                    break
+                end
+            else
+                break
+            end
+        elseif not sweep_exhausted then
+            local path = sweep_pending_path
+            local heavy = path ~= nil
+            if not path then
+                local cursor = sweep_cursor
+                local name = cursor and Manifest.next_disk_scope_name(cursor)
+                if not name then
+                    sweep_exhausted = true
+                    break
+                end
+                units = units + 1
+                -- A workspace without a manifest has nothing to reconcile (most
+                -- session directories are transcript-only), so one stat per
+                -- name decides it.
+                path = Manifest.disk_scope_path(name)
+                local stat = vim.uv.fs_stat(path)
+                if not stat or rebuilt_paths[path] then
+                    path = nil
+                    heavy = false
+                else
+                    heavy = stat.size > SWEEP_HEAVY_SCOPE_BYTES
+                end
+            end
+            if path then
+                if heavy and (vim.uv.hrtime() - started) / 1e6 >= SWEEP_HEAVY_OPEN_WINDOW_MS then
+                    -- Defer it: an oversized manifest's read+decode is one
+                    -- uninterruptible call and gets a chunk of its own.
+                    sweep_pending_path = path
+                    break
+                end
+                sweep_pending_path = nil
+                local state = start_rebuild_scope({ path = path })
+                if state then
+                    sweep_current = state
+                    sweep_current_heavy = heavy
+                else
+                    -- Corrupt manifest: already reported by
+                    -- `start_rebuild_scope`; never retry it here.
+                    rebuilt_paths[path] = true
+                end
+            end
+        else
+            break
+        end
+        if vim.uv.hrtime() >= deadline then
+            break
+        end
+    end
+    local chunk_ms = (vim.uv.hrtime() - started) / 1e6
+    record_chunk(chunk_ms, kind)
+    if units > sweep_stats.max_chunk_units then
+        sweep_stats.max_chunk_units = units
+    end
+    sweep_stats.rows = sweep_stats.rows + rows
+    if rows > sweep_stats.max_chunk_rows then
+        sweep_stats.max_chunk_rows = rows
+    end
+    if sweep_exhausted and not sweep_current and not sweep_pending_path then
+        stop_background_rebuild()
+    end
+end
+
+--- Sweep the remaining disk backstop off the keypress path.
+---
+--- The synchronous startup rebuild (`M.rebuild_visible_statuses`) covers the
+--- scopes on screen; every other workspace on disk is only a backstop for rows a
+--- live session or the cwd cannot reach, so it is reconciled in small chunks on
+--- a timer instead of blocking the first frame. Idempotent: a second call while
+--- a sweep is pending does nothing.
+function M.schedule_background_rebuild()
+    if sweep_timer or sweep_state ~= "idle" then
+        return
+    end
+    local timer = vim.uv.new_timer()
+    if not timer then
+        return
+    end
+    sweep_timer = timer
+    sweep_state = "armed"
+    if not sweep_leave_autocmd_registered then
+        sweep_leave_autocmd_registered = true
+        vim.api.nvim_create_autocmd("VimLeavePre", {
+            group = vim.api.nvim_create_augroup("pi-subsession-sweep", { clear = false }),
+            desc = "Stop the deferred sub-session status sweep before exit",
+            callback = function()
+                stop_background_rebuild()
+            end,
+        })
+    end
+    timer:start(
+        SWEEP_INTERVAL_MS,
+        SWEEP_INTERVAL_MS,
+        vim.schedule_wrap(function()
+            sweep_chunk()
+        end)
+    )
+end
+
+--- Test helper: stop the deferred sweep, drop its progress and forget which
+--- scopes were rebuilt, so a spec can drive the sweep from a clean state.
+function M._reset_background_rebuild()
+    stop_background_rebuild()
+    rebuilt_paths = {}
+    sweep_stats = {
+        chunks = 0,
+        max_chunk_ms = 0,
+        max_chunk_units = 0,
+        total_ms = 0,
+        over_budget = 0,
+        max_chunk_kind = "",
+        rows = 0,
+        max_chunk_rows = 0,
+    }
+end
+
+--- Test / probe helper: what the deferred sweep did so far (chunk count, the
+--- slowest single chunk in milliseconds, the most workspaces one chunk examined).
+--- Read-only: the returned table is the live counter set.
+---@return pi.SweepStats
+function M._sweep_stats()
+    return sweep_stats
+end
+
+--- Test helper: whether a deferred sweep is armed or running.
+---@return boolean
+function M._background_rebuild_running()
+    return sweep_state ~= "idle"
 end
 
 --- Host bridge for subagent.ts (`__pi_subagent__` select tunnel).

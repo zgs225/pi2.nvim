@@ -707,6 +707,17 @@ require("pi").setup({
     -- Defaults to $PI_CODING_AGENT_DIR or ~/.pi/agent.
     agent_dir = nil,
 
+    -- Backend prewarming. The `pi --mode rpc` child costs 1.3-2.8 s to boot
+    -- (bun, pi core, the bundled extensions) while the chat UI is interactive
+    -- in ~110-150 ms, so `"vim_enter"`spawns one for the current tab after
+    -- startup and the first session adopts it. `"on_first_open"` keeps the
+    -- old behaviour (the boot lands on the keypress), `"off"` disables it.
+    -- An unadopted warm process is stopped after 120 s or at exit.
+    startup = {
+        prewarm = "vim_enter",
+        prewarm_delay_ms = 0,
+    },
+
     -- Models and thinking level for new sessions. `cycle` is what
     -- :PiCycleModel and the :PiSelectModel picker walk through; each entry is
     -- either a string (exact ID or "provider/modelId") or a table:
@@ -1014,6 +1025,17 @@ Behaviour of a running session is also covered by [Usage](usage.md) (turns, atte
 | `rpc.map_event` | `nil` | `fun(msg, ctx): msg\|nil` — rewrite an incoming RPC event. |
 | `debug` | `false` | Write RPC debug logs to `stdpath("log")/pi/<session>/rpc.log`. |
 | `agent_dir` | `nil` | Agent directory used for session lookup; `nil` = `$PI_CODING_AGENT_DIR` or `~/.pi/agent`. |
+
+### Startup
+
+| Option | Default | What it does |
+|---|---|---|
+| `startup.prewarm` | `"vim_enter"` | When to spawn the warm `pi` backend: `"vim_enter"` spawns one for the current tab right after startup so the first session adopts it instead of paying the boot on the keypress; `"on_first_open"` spawns nothing ahead of time (the boot happens when a session opens, as it did before); `"off"` disables prewarming. An unknown value falls back to the default. |
+| `startup.prewarm_delay_ms` | `0` | Milliseconds to wait after `VimEnter` before spawning the warm process. The spawn is already deferred one event-loop tick; raise it to let a heavy `init.lua` settle first. Negative values are treated as `0`. |
+
+Prewarming can only happen **before** the keypress, so it needs the plugin to be loaded before the key: with the recommended lazy `keys` install `pi.setup()` runs *inside* the first `<leader>ap`, `VimEnter` is already gone and the first open still boots its own backend (it just no longer blocks the UI — the prompt is usable at ~80–170 ms). Install with `event = "VeryLazy"` (or `lazy = false`) instead and the first open adopts the warm process: measured keypress → backend ready 1.9–4.0 s → **60–80 ms**. Loading the plugin at startup costs ~20 ms there (`require` chain ~11 ms + `setup()` ~10 ms) plus the background boot.
+
+A warm process is plain (`pi --mode rpc`, the current cwd, no extra args) and is adopted only by a session opened in the **same tab** with the **same cwd**; child sessions, tool allowlists, `--fork`/`--session` args and worktrees always cold-start, because their command line or environment differs. Spawning it starts no turn and writes no session file, so prewarming never adds an empty row to your history. An unadopted process is stopped after two minutes or at `VimLeavePre`; measure the effect with `make bench`.
 | `models.cycle` | `nil` | Models walked by `:PiCycleModel` and the model picker; `nil` = the engine's own scope. |
 | `models.default` | `nil` | Model applied to new sessions: `"provider/modelId"` or a bare model id. |
 | `models.thinking` | `nil` | Thinking level applied to new sessions: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. |

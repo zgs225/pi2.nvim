@@ -15,6 +15,12 @@
 -- Paths are compared, never parsed: a transcript recorded in another directory
 -- is not handed worktree metadata it never had.
 
+-- Hermetic agent dir (G17): this spec opens sessions in temp cwds, so pi's
+-- manifest/batch bookkeeping would otherwise create one workspace directory per
+-- cwd inside the real `~/.pi/agent/sessions`. Must run before any `require("pi…")`.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Rpc = require("pi.rpc")
 local Sessions = require("pi.sessions.manager")
@@ -258,7 +264,11 @@ describe(":PiContinue into a session whose worktree is gone", function()
         Subsessions.on_parent_resumed = function() end
     end)
 
-    after_each(restore)
+    after_each(function()
+        restore()
+        -- G17 guard: no temp workspace dir may appear in the real agent dir.
+        isolate_env.check(iso)
+    end)
 
     it("recovers the checkout instead of resuming in place", function()
         local ctx = dead_checkout()

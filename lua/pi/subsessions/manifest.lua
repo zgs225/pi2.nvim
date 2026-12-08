@@ -159,6 +159,163 @@ end
 ---@field path string Manifest file path.
 ---@field cwd? string Workspace cwd when known (nil for a workspace discovered on disk).
 
+--- Entries one `vim.uv.fs_readdir` call may return: the largest unit of work the
+--- incremental enumeration (`M.open_disk_scope_cursor`) can be asked for at
+--- once. 128 entries measure ~0.1 ms (worst 0.32 ms) over a 10 000-workspace
+--- store, so a caller can bound a directory scan the same way it bounds stats.
+local DISK_READDIR_BATCH = 128
+
+--- Incremental enumeration of the workspace directories under the sessions root.
+---
+--- `M.scopes({ disk = true })` asks `vim.fn.glob` for every manifest path at
+--- once: 108 ms warm and up to ~1 s cold over 10 000 workspaces, which is fine
+--- for a one-off sweep and unusable for anything that must stay inside a frame
+--- budget. A cursor drains the same tree through the libuv directory API, one
+--- `fs_readdir` batch (or one `fs_scandir_next` pull on an older luv) at a time.
+---@class pi.DiskScopeCursor
+---@field dir? uv.uv_dir_t Directory handle (`vim.uv.fs_opendir`).
+---@field scan? uv.uv_fs_t Scan handle (fallback when `fs_opendir` is missing).
+---@field names string[] Names from the last `fs_readdir` batch, not yet handed out.
+---@field index integer Next index in `names`.
+---@field done boolean True once the directory is exhausted or closed.
+
+--- Path of a workspace's manifest, from a directory name under the sessions root.
+---@param name string workspace directory name (as returned by the cursor)
+---@return string
+function M.disk_scope_path(name)
+    return sessions_root() .. "/" .. name .. "/" .. MANIFEST_FILE
+end
+
+--- Open a cursor over the workspace directories under the sessions root.
+---
+--- Costs one `fs_opendir` (~0.02 ms) — the directory entries are read by the
+--- caller's `fs_readdir` batches, never in one go. Returns nil when the root does
+--- not exist or cannot be read.
+---@return pi.DiskScopeCursor?
+function M.open_disk_scope_cursor()
+    local cursor = { names = {}, index = 1, done = false } --[[@as pi.DiskScopeCursor]]
+    local root = sessions_root()
+    if type(vim.uv.fs_opendir) == "function" then
+        local ok_dir, dir = pcall(vim.uv.fs_opendir, root, nil, DISK_READDIR_BATCH)
+        if ok_dir and dir then
+            cursor.dir = dir
+            return cursor
+        end
+        if not ok_dir then
+            return nil
+        end
+    end
+    local ok_scan, handle = pcall(vim.uv.fs_scandir, root)
+    if not ok_scan or not handle then
+        return nil
+    end
+    cursor.scan = handle
+    return cursor
+end
+
+--- Load the next batch of usable names into `cursor.names`.
+---@param cursor pi.DiskScopeCursor
+---@return boolean loaded True when the batch held at least one workspace directory
+local function cursor_load_batch(cursor)
+    cursor.names = {}
+    cursor.index = 1
+    local dir = cursor.dir
+    if not dir then
+        return false
+    end
+    local ok, entries = pcall(vim.uv.fs_readdir, dir, nil)
+    if not ok or type(entries) ~= "table" then
+        cursor.done = true
+        return false
+    end
+    for _, entry in ipairs(entries) do
+        local typ = type(entry) == "table" and entry.type or nil
+        -- `typ` is nil on filesystems that do not report it; the caller's stat of
+        -- the manifest settles those. A symlinked workspace directory counts.
+        if typ == nil or typ == "directory" or typ == "link" then
+            cursor.names[#cursor.names + 1] = entry.name
+        end
+    end
+    return #cursor.names > 0
+end
+
+--- Next workspace directory name, or nil when the enumeration is exhausted.
+---
+--- One call does at most one `fs_readdir` batch of `DISK_READDIR_BATCH` entries
+--- (or one in-memory `fs_scandir_next` pull on the fallback path), so a caller
+--- can stop between calls and stay inside a budget.
+---@param cursor pi.DiskScopeCursor
+---@return string? name
+function M.next_disk_scope_name(cursor)
+    if type(cursor) ~= "table" or cursor.done then
+        return nil
+    end
+    while true do
+        if cursor.names and cursor.index <= #cursor.names then
+            local name = cursor.names[cursor.index]
+            cursor.index = cursor.index + 1
+            return name
+        end
+        if cursor.scan then
+            local ok, name, typ = pcall(vim.uv.fs_scandir_next, cursor.scan)
+            if not ok or not name then
+                cursor.done = true
+                return nil
+            end
+            if typ == nil or typ == "directory" or typ == "link" then
+                return name
+            end
+        elseif not cursor_load_batch(cursor) then
+            -- An exhausted directory and a batch that held nothing but plain
+            -- files look the same here; `cursor_load_batch` sets `done` on
+            -- exhaustion, so only a real end of the enumeration returns nil.
+            if cursor.done then
+                return nil
+            end
+        end
+    end
+end
+
+--- Release a cursor's directory handle. Idempotent; safe on a nil cursor.
+---@param cursor pi.DiskScopeCursor?
+function M.close_disk_scope_cursor(cursor)
+    if type(cursor) ~= "table" then
+        return
+    end
+    local dir = cursor.dir
+    cursor.dir = nil
+    cursor.scan = nil
+    cursor.names = {}
+    cursor.index = 1
+    cursor.done = true
+    if dir then
+        pcall(vim.uv.fs_closedir, dir)
+    end
+end
+
+--- Every workspace directory name under the sessions root, in one pass.
+---
+--- Convenience wrapper over the incremental API for callers with no frame
+--- budget (and for specs). Costs ~10–16 ms at 10 000 workspaces; a caller on a
+--- budget must drive `M.open_disk_scope_cursor` in bounded batches instead.
+---@return string[]
+function M.disk_scope_names()
+    local names = {}
+    local cursor = M.open_disk_scope_cursor()
+    if not cursor then
+        return names
+    end
+    while true do
+        local name = M.next_disk_scope_name(cursor)
+        if not name then
+            break
+        end
+        names[#names + 1] = name
+    end
+    M.close_disk_scope_cursor(cursor)
+    return names
+end
+
 --- Manifests worth consulting, in order of authority.
 ---
 --- The caller's workspace comes first, then every live session's workspace,
