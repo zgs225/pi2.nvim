@@ -21,6 +21,12 @@ local M = {
     -- since 0.18.0, extension events before 0.44.0). Below the floor the
     -- extension fails to load and sessions stay unnamed (first-message
     -- fallback) — no crash.
+    --
+    -- The settle-time refinement (T2) additionally listens for agent_settled,
+    -- which only exists since pi 0.80.4. Registering an event that does not
+    -- exist does not throw, so on older pi T2 simply never fires and the
+    -- extension degrades to the first-turn draft only — which is why the floor
+    -- stays at 0.44.0 rather than rising for an optional improvement.
     title_min_supported = "0.44.0",
     -- The model-scope bridge reads ctx.scopedModels, exposed in pi 0.83.0+
     -- (upstream #7191/#7215). Below the floor the property is absent and the

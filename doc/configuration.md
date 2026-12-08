@@ -555,21 +555,28 @@ require("pi").setup({
     },
 
     -- Auto session titles. When enabled (default), the bundled pi extension
-    -- (extensions/title.ts) gives an unnamed session a display name: right
-    -- after its first turn it asks the session's own model for a short title
-    -- and persists it via pi.setSessionName(). The name then appears in
-    -- :PiSessions / :PiResume — while it is being generated, the session's
-    -- row in :PiSessions animates a spinner. Generation is fire-and-forget
-    -- (never blocks the agent loop) and runs at most once per session;
-    -- user-set names (:PiSessionName / `r`) are never overwritten. Failures
-    -- stay silent and the session keeps the first-message fallback.
-    -- See doc/sessions.md#auto-title; the config is re-read live, so setup()
-    -- changes apply without restarting a session.
+    -- (extensions/title.ts) gives an unnamed session a display name in two
+    -- phases: right after the first turn of a run it asks a model for a short
+    -- draft title from the cleaned user message, and once the run settles it
+    -- refines that title from the tail of the conversation (the last messages
+    -- plus the files/commands the agent touched). The name is persisted via
+    -- pi.setSessionName() and then appears in :PiSessions / :PiResume — while
+    -- it is being generated, the session's row in :PiSessions animates a
+    -- spinner. Generation is fire-and-forget (never blocks the agent loop) and
+    -- user-set names (:PiSessionName / `r`) are never overwritten, including
+    -- when a rename lands while a title request is in flight. Failures are
+    -- recorded on the session rather than swallowed.
+    -- See doc/sessions.md#auto-session-titles; the config is re-read live, so
+    -- setup() changes apply without restarting a session.
     title = {
         enabled = true,
-        max_chars = 40, -- hard cap on generated titles (truncated with …)
+        max_chars = 40, -- codepoint ceiling (a backstop behind max_width)
+        max_width = 32, -- display-column ceiling: a CJK title gets ~16 characters
         lang = nil, -- nil (default) = title language follows the conversation, e.g. "zh-CN"
         model = nil, -- pinned generation model ("provider/modelId"); nil = the session's own model
+        refine = true, -- refine the draft once, when the run settles
+        refine_after_turns = 2, -- ...but not before the session has this many turns
+        avoid_siblings = 12, -- recent titles of this project fed in as "do not reuse" examples; 0 = off
     },
 
     -- Prompt buffer behavior.
@@ -957,9 +964,13 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `compaction.extension.prune.high_water` | `0.7` | Context fill at which pruning starts. |
 | `compaction.extension.prune.min_turns` | `8` | Never prune inside the last N turns. |
 | `compaction.extension.owner.detect` | `true` | Notice a third-party compaction extension taking over and say so once. |
-| `title.enabled` | `true` | Give an unnamed session a display name after its first turn. |
-| `title.max_chars` | `40` | Hard cap on generated titles (truncated with `…`). |
+| `title.enabled` | `true` | Give an unnamed session a display name. |
+| `title.max_chars` | `40` | Codepoint ceiling for a generated title; a backstop behind `max_width`. |
+| `title.max_width` | `32` | Display-column ceiling: a CJK title gets ~16 characters, a Latin one all 32. |
 | `title.lang` | `nil` | `nil` follows the conversation's language; or pin e.g. `"zh-CN"`. |
+| `title.refine` | `true` | Refine the draft title once, when the run settles (`agent_settled`). |
+| `title.refine_after_turns` | `2` | Do not refine before the session has this many turns; `0` = refine at the first settlement. |
+| `title.avoid_siblings` | `12` | Recent titles of the same project, fed in as "do not reuse these"; `0` disables that hint. |
 | `prompt.history.enabled` | `true` | Record submissions and allow `<C-p>`/`<C-n>`, `<Up>`/`<Down>` recall. |
 | `prompt.history.max` | `500` | Entries kept per workspace; oldest dropped first. |
 | `prompt.draft.enabled` | `true` | Persist the unsent prompt and restore it once after a restart. |

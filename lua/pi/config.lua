@@ -212,10 +212,14 @@
 ---@field status_message? string Statusline text shown while the description is being generated (default: "Describing images…"); may contain %s for the vision model id
 
 ---@class pi.TitleConfig
----@field enabled? boolean Inject the bundled auto-title extension and generate display names for unnamed sessions (default: true). The extension names a session once, after its first turn, via pi.setSessionName() — user-set names (:PiSessionName) are never overwritten. Requires pi 0.44.0+ (see doc/sessions.md#auto-session-titles)
----@field max_chars? integer Maximum length of a generated title in characters, truncated with an ellipsis when exceeded (default: 40)
+---@field enabled? boolean Inject the bundled auto-title extension and generate display names for unnamed sessions (default: true). The extension names a session in two phases — a draft after its first turn, then one refinement when the run settles — via pi.setSessionName(); user-set names (:PiSessionName) are never overwritten, including a rename that lands while a request is in flight. Requires pi 0.44.0+ (the settle-time refinement additionally needs pi 0.80.4+; below that only the draft runs — see doc/sessions.md#auto-session-titles)
+---@field max_chars? integer Maximum length of a generated title in characters, truncated with an ellipsis when exceeded (default: 40); the code-point fall-back for `max_width`, kept because not every model obeys a column budget
+---@field max_width? integer Maximum display width of a generated title in columns, truncated with an ellipsis when exceeded (default: 32). Measured in display columns rather than code points because a CJK character is two columns wide, so a 40-code-point cap silently allowed 80 columns — 67.9% of measured titles overflowed 24 columns despite respecting `max_chars`
 ---@field lang? string|nil Language of generated titles (e.g. "zh-CN", "en"). When nil, the title language follows the conversation (default: nil)
 ---@field model? string Model used for title generation as "provider/modelId". When unset the session's own model is used (default: nil); the pinned model is a fall-back to the session model if it cannot be resolved
+---@field refine? boolean Re-generate the title once when the agent settles, so a session first named from its opening message ends up named for what it became (default: true). The first turn is the wrong moment to look at: 28.5% of turn-0 assistant messages carry no text at all, and most of the rest are "I'll start by…" — the summary only exists many turns later. Only auto-generated names are ever re-generated (a :PiSessionName rename is final), and only once per session — no frontend in this field re-titles every turn
+---@field refine_after_turns? integer Minimum number of completed turns before that settle-time refinement may run (default: 2); sessions that end earlier keep their first draft rather than pay for a second model call
+---@field avoid_siblings? integer Number of already-used titles from the same project handed to the model as names to avoid, so a new title is steered away from the neighbours (default: 12); 0 disables it. Near-duplicate clusters inside one project covered 7.7% of measured titles, which makes the session list hard to scan; the count is a read budget, not a retention policy
 
 ---@class pi.SearchToolsConfig
 ---@field enabled boolean Inject the bundled search-tools extension: search discipline in the system prompt plus a bash description that stops advertising grep/find (default: true)
@@ -747,8 +751,12 @@ local defaults = {
     title = {
         enabled = true,
         max_chars = 40,
+        max_width = 32,
         lang = nil,
         model = nil,
+        refine = true,
+        refine_after_turns = 2,
+        avoid_siblings = 12,
     },
     todo = {
         enabled = true,

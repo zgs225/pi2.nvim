@@ -44,6 +44,19 @@
 #   make e2e-search-tools — real-pi e2e: the bundled search-tools extension rewrites the bash snippet/description and adds grep/find/ls guidelines (needs pi; fake provider, no account)
 #   make e2e-subagent-failure — real-pi e2e: a failed child run reaches the parent as a failed item (needs pi; not CI)
 #   make e2e-subagent-worktree — real-pi e2e: a spawn item's assigned worktree is the child's real cwd (needs pi; not CI)
+#   make test-ts — TypeScript pure-logic unit tests for `extensions/*.ts`
+#                  (`node --test`, Node 22.6+ native type stripping). Hermetic: no
+#                  pi process, no provider, no network, no fixtures from `~/.pi`.
+#                  This is the ONLY gate that sees the TS extensions at all —
+#                  `make test` runs Lua, `make lint`/`make check` are Lua and
+#                  Python — so a break here is a break no other gate can catch.
+#   make title-eval — offline title-quality eval gate: samples real sessions, regenerates
+#                  titles with the CURRENT prompt/basis code, and compares 6 metrics
+#                  against the audited baseline (see
+#                  .agents/notes/title-research/DESIGN-title-v2.md §8-L2).
+#                  Needs the pi binary AND a provider account, so it stays out of
+#                  CI (same reasoning as e2e-bg-delivery). A metric that regresses
+#                  beyond 5% exits non-zero.  See scripts/title_eval/README.md.
 #   make smoke   — headless end-to-end smoke check (loads the user config, opens the chat)
 #   make format  — reformat in place: stylua (Lua) + ruff format (Python under scripts/)
 #   make style   — check formatting only (stylua --check + ruff format --check); for CI/hooks
@@ -55,6 +68,7 @@
 # it stays fast and deterministic; PLENARY_PATH overrides the plenary location.
 
 NVIM_BIN ?= nvim
+NODE_BIN ?= node
 PYTHON_BIN ?= python3
 LUAJIT_BIN ?= luajit
 PLENARY_PATH ?= $(HOME)/.local/share/nvim/lazy/plenary.nvim
@@ -79,12 +93,25 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test smoke format style lint docs-links check check-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
+.PHONY: test test-ts title-eval smoke format style lint docs-links check check-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
 		NVIM_BIN=$(NVIM_BIN) MIN_INIT=$(MIN_INIT) TEST_JOBS=$(TEST_JOBS) TEST_TIMEOUT=$(TEST_TIMEOUT) \
 		$(NVIM_BIN) --headless -u NONE -l scripts/run_tests.lua
+
+# TS pure-logic unit tests (node:test, Node 22.6+ native type stripping).
+# Hermetic: no pi process, no provider, no network.
+test-ts:
+	$(NODE_BIN) --test extensions/title-core.test.ts
+
+# Offline title-quality eval gate: samples real sessions, regenerates titles with
+# the CURRENT prompt/basis code, and compares 6 metrics against the audited
+# baseline (see .agents/notes/title-research/DESIGN-title-v2.md §8-L2).
+# Needs the pi binary AND a provider account, so it stays out of CI (same
+# reasoning as e2e-bg-delivery). A metric that regresses beyond 5% exits non-zero.
+title-eval:
+	$(NODE_BIN) scripts/title_eval/run.ts
 
 # Every script runs; the summary — never a single script's line — is the verdict.
 # Exit codes are the protocol (`tests/e2e_deps.lua`): 0 pass, 1 assertion failure,
