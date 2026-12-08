@@ -149,7 +149,7 @@ Two boundaries keep that honest, and both are deliberate. The parse is **lenient
 A child's label — its row in `:PiSessions`, the entries of the `:PiSubSwitch` / `:PiSubView` pickers, its `dispatch_subagents` row, and the completion notice above — resolves in this order:
 
 1. **Explicit**: the `name` you pass on a `dispatch_subagents` `{ task }` item, or a name you actually type in the `:PiSubNew` dialog. Always wins and is **never overwritten**.
-2. **Generated**: otherwise the child names *itself* — the bundled [auto session titles](#auto-session-titles) extension asks the child's model for a short title after its first turn and persists it. Because that is the same label a top-level session gets, an unnamed child ends up readable instead of being stuck at its task prefix.
+2. **Generated**: otherwise the child names *itself* — the bundled [auto session titles](#auto-session-titles) extension gives it a draft title after its first turn and refines it once when the run settles, persisting each. Because that is the same label a top-level session gets, an unnamed child ends up readable instead of being stuck at its task prefix.
 3. **Derived**: until the generated title arrives (and whenever `title.enabled = false`), the label is the first 40 characters of the task.
 
 The distinction between 1 and 2/3 is recorded in the manifest (`name_source`), so accepting the prefilled default in `:PiSubNew` stays replaceable while a typed name does not. Set `title = { enabled = false }` to opt out of generation — children then stay on the task prefix unless you name them.
@@ -238,7 +238,7 @@ require("pi").setup({
 
 The dot colors are driven by `PiSessionsList*` highlight groups (`Busy`, `Compacting`, `Pending` (attention), `Ask`, `Done`, `Error`, `Exited`, `Idle`, `DotDim`, `Current`, `Worktree`) — see [Highlight groups](highlight-groups.md#sessions-overview). `Ask` is the steady colour of the `󰆆` glyph, the row blocked on a questionnaire; it outranks the busy/compacting/attention/done colours (an unseen error still wins, since a failed turn must never be hidden behind a pending question). The `ask` count a row shows is the **session's own** queue, not its tab's, so a parent running detached while you view one of its sub-sessions keeps its marker.
 
-While the backend is generating a session name (see [Auto session titles](#auto-session-titles)), the session's row animates a spinner between the status dot and the displayed name. The label under the dot stays provisional (the pending placeholder or `(unnamed)`) — the first-message fallback is held back during generation, so the row makes exactly **one** visible change: `(unnamed)` → the generated title (or → the fallback, when generation fails).
+While the backend is generating a session name (see [Auto session titles](#auto-session-titles)), the session's row animates a spinner between the status dot and the displayed name. The label under the dot stays provisional (the pending placeholder or `(unnamed)`) — the first-message fallback is held back during generation, so the row does not flash a placeholder it is about to replace. The row can change **twice** by design: `(unnamed)` → the draft title, and then — once, when the run settles — the draft → the refined title. Refinement never runs again after that, so a row cannot churn.
 
 ### Inside the viewer
 
@@ -248,19 +248,37 @@ Those records land in the same task table that backs `:PiTasks`, but stamped wit
 
 ## Auto session titles
 
-pi itself does not name sessions: `session_info.name` is only written when someone calls `setSessionName`. With `title` enabled (on by default), pi2.nvim injects a small extension (`extensions/title.ts`) into every RPC process that closes this gap: once per session, right after the **first turn** of a run, it asks the session's own model for a short title and persists it with `pi.setSessionName()`. The name then flows through the normal `session_info_changed` path — `:PiSessions` / `:PiResume` pick it up with no extra plumbing.
+pi itself does not name sessions: `session_info.name` is only written when someone calls `setSessionName`. With `title` enabled (on by default), pi2.nvim injects a small extension (`extensions/title.ts`) into every RPC process that closes this gap in **two phases**:
+
+1. **Draft** — right after the **first turn** of a run, from the user message alone.
+2. **Refine** — once per session, when the run settles, from the **tail** of the conversation.
+
+The name flows through the normal `session_info_changed` path — `:PiSessions` / `:PiResume` pick it up with no extra plumbing.
+
+Why two phases: the first turn is a poor naming moment on its own. Measured over 3 925 real sessions, **28.5%** of first assistant turns carry no text at all (pure tool calls) and **99%** of the rest open with narration (`I'll start by…`), while the sentence that actually summarizes the work first appears much later. Titling by the head locks in the opening framing; titling by the tail names what the session became. So the draft is built from the cleaned **request**, and the refinement from the **outcome**.
+
+What the model sees:
+
+- **The request, cleaned** — role preambles (`你是…` / `You are…` / `READ-ONLY` / `Repo:`), absolute paths, `@file` references, code fences and XML tags are stripped, because **51.5%** of first messages open with a preamble and **66.7%** carry a path in their first 200 characters. Budget: 800 characters.
+- **The tool trail** (refine only) — `read …/a.ts`, `edit …/b.lua`, `bash pnpm test`, from the assistant's tool calls. This is the signal the draft phase cannot have, and the one that tells two similar sessions apart.
+- **Recent sibling titles** (both phases) — up to `title.avoid_siblings` names of other sessions in the same project, framed as "do not reuse these". **7.7%** of sessions used to land in an intra-project near-duplicate cluster (`提交并推送` ×4, `设计文档修订` ×3), which is indistinguishable in a 30-column list.
+
+What it is told to produce: 3–5 words (8–20 characters for CJK), the specific subject, generic words dropped, identifiers kept verbatim, sentence case, no quotes/markdown/trailing period, in the **language of the conversation**, within `title.max_width` **display columns** — a CJK title is half as many characters as a Latin one at the same width, which is why the column budget is the primary constraint and `title.max_chars` is only a backstop.
 
 Behavior and knobs (`title.*`, see [Configuration](configuration.md)):
 
-- **Generates at most once per session** — the extension skips sessions that already have a name, which also means **user-set names are never overwritten** (`:PiSessionName` / `r` in the sessions list).
-- **Language follows the conversation** — the prompt tells the model to title in the language of the user's message; set `title.lang` (e.g. `"zh-CN"`) to pin a language instead.
-- **Generation model** — by default the session's own model titles the session; set `title.model` (e.g. `"openai/gpt-4o-mini"`) to pin a separate (e.g. cheaper/faster) model. An unresolvable pin silently falls back to the session model.
-- **Length hard-capped** — `title.max_chars` (default 40) is enforced in code: the model hint asks for a short title, the completion is token-capped conservatively, and the final clamp truncates by character with an ellipsis.
-- **Never blocks the agent** — generation is fire-and-forget: the `turn_end` handler only schedules the model call and returns, so the agent loop is not stalled between turns.
-- **Silent** — no toasts or notifications; progress is visible only as the spinner in `:PiSessions`. Failures keep the session unnamed, falling back to the first user message.
-- **Live config** — the options travel through a runtime file re-read on every `turn_end`, so a `setup()` change applies to already-running RPC processes.
+- **User-set names always win** — `:PiSessionName` / `r` in the sessions list is never overwritten, and that includes a rename landing **while a title request is in flight**: every write records itself as a `pi2_title` entry on the session, and the extension only overwrites a name that still equals the one it last wrote. The rule needs no memory, so it also holds across resume, reload and session replacement.
+- **Refines once, then stops** — `title.refine` (default on) plus `title.refine_after_turns` (default 2) bound the second phase: no per-turn regeneration, no churn in `:PiSessions`. A session that never settles (or never reaches the turn count) simply keeps its draft.
+- **Language follows the conversation** — `title.lang` (e.g. `"zh-CN"`) pins it instead. The prompt states the detected language explicitly, because a small model otherwise drifts to English (**6.5%** of audited titles were in the wrong language).
+- **Generation model** — by default the session's own model titles the session; `title.model` (e.g. `"openai/gpt-4o-mini"`) pins a separate, cheaper one. An unresolvable pin falls back to the session model — it never silently upgrades to the main model.
+- **Length hard-capped** — the model is asked for `title.max_width` columns, and the reply is clamped in code by **display width** with a word-boundary cut, so a title is never sliced mid-word (**84%** of the old truncated titles were).
+- **Never blocks the agent** — both phases are fire-and-forget: the handlers only schedule the model call and return, so the agent loop and the next provider request are not stalled. Each request is bounded by a 10s timeout and the turn's abort signal.
+- **Observable** — progress is the spinner in `:PiSessions`. A failure (timeout, provider error, unusable reply) clears the spinner and records a `pi2_title` entry with `status: "failed"` and the reason on the session, instead of vanishing; the session keeps the first-message fallback until a later attempt succeeds.
+- **Live config** — the options travel through a runtime file re-read on every trigger, so a `setup()` change applies to already-running RPC processes.
 
-Requires **pi 0.44.0+** (the `turn_end` extension event and `setSessionName` were introduced there; on older versions the extension fails to load and sessions stay unnamed — no crash).
+Requires **pi 0.44.0+**. The refinement phase additionally needs the `agent_settled` event (pi 0.80.4+); on older versions it never fires, so sessions get the draft title only — no crash, no error.
+
+Two ways to check it without opening a session: `make test-ts` proves the prompt/cleaning/truncation logic, and `make title-eval` (needs a provider account, not part of CI) regenerates titles for a sample of real sessions and compares six quality metrics against the audit baseline — a metric that regresses exits non-zero. See `.agents/notes/title-research/DESIGN-title-v2.md`.
 
 ## Compaction
 
