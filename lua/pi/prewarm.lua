@@ -27,8 +27,9 @@ local M = {}
 
 --- How long an unadopted warm process may live, in milliseconds.
 ---
---- A warm backend is a full `pi` process (tens of MB of RSS plus its bundled
---- extensions) sitting idle, so a user who starts Neovim and never opens the
+--- A warm backend is a full `pi` process — measured 90 MB RSS with no
+--- extensions and 137 MB with pi.nvim's own ten (peak 174 MB) — sitting idle,
+--- so a user who starts Neovim and never opens the
 --- agent must not leak one for the lifetime of the editor. Two minutes is long
 --- enough for "open nvim, read something, then open the agent" — the case
 --- prewarming exists for — and short enough that a forgotten prewarm is gone
