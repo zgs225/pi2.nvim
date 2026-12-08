@@ -40,7 +40,15 @@ function M.setup(opts)
     require("pi.ui.winfix").setup()
     require("pi.paste").setup()
     pcall(function()
-        require("pi.subsessions").rebuild_statuses()
+        local Subsessions = require("pi.subsessions")
+        -- Only the scopes a tab can show now are rebuilt on this path; the disk
+        -- backstop (one manifest per workspace ever used) is swept on a timer so
+        -- the editor's first frame never waits for it.
+        Subsessions.rebuild_visible_statuses()
+        Subsessions.schedule_background_rebuild()
+    end)
+    pcall(function()
+        require("pi.prewarm").setup()
     end)
 end
 

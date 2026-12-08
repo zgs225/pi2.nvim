@@ -1,3 +1,9 @@
+-- Hermetic agent dir (G17): the sub-session bookkeeping these cases drive is
+-- keyed by the process cwd, so it must land in a temp agent dir instead of the
+-- real `~/.pi/agent`. Must run before any `require("pi…")`.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Sessions = require("pi.sessions.manager")
 local Extension = require("pi.ui.extension")
 local Subsessions = require("pi.subsessions")
@@ -34,6 +40,8 @@ describe("subsessions detached protocol handling", function()
         Manifest._reset()
         pcall(os.remove, batch_tmp)
         pcall(os.remove, manifest_tmp)
+        -- G17 guard: no workspace dir may appear in the real agent dir.
+        isolate_env.check(iso)
     end)
 
     it(

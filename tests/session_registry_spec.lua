@@ -1,5 +1,11 @@
 -- P0 session registry: id-indexed registry, tab detach without killing RPC.
 
+-- Hermetic agent dir (G17): creating a session in the process cwd makes pi write
+-- its sub-session bookkeeping into `<agent>/sessions/<cwd>/`, which must not be
+-- the real `~/.pi/agent`. Must run before any `require("pi…")`.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Rpc = require("pi.rpc")
 local Sessions = require("pi.sessions.manager")
@@ -76,6 +82,8 @@ describe("session registry (P0)", function()
 
     after_each(function()
         restore_stub()
+        -- G17 guard: no workspace dir may appear in the real agent dir.
+        isolate_env.check(iso)
     end)
 
     it("registers sessions by id and captures pinned_config from get_state", function()

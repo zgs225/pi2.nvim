@@ -2304,6 +2304,27 @@ function M.new_tab()
     end
 end
 
+--- Take a pre-warmed `pi` process for this tab when the pool has one matching
+--- the session's cwd/args, else nil (cold start).
+---
+--- The pool is optional: it is armed from `pi.setup` inside a pcall, so a
+--- missing or broken `pi.prewarm` must degrade to a normal start instead of
+--- breaking session creation.
+---@param tab pi.TabId
+---@param spec { cwd: string, worktree_path: string?, extra_args: string[]?, subagent: boolean?, tools: string[]? }
+---@return pi.Rpc?
+local function take_prewarmed_rpc(tab, spec)
+    local ok, prewarm = pcall(require, "pi.prewarm")
+    if not ok or type(prewarm) ~= "table" or type(prewarm.take) ~= "function" then
+        return nil
+    end
+    local ok_take, rpc = pcall(prewarm.take, tab, spec)
+    if not ok_take then
+        return nil
+    end
+    return rpc
+end
+
 --- Get or create a session for the current tab.
 ---@param opts? pi.SessionCreateOpts
 ---@return pi.Session?
@@ -2320,11 +2341,19 @@ function M.get_or_create(opts)
         end
     end
 
-    local rpc = Rpc.new(tab)
-
     local cwd = resolve_session_cwd(opts)
     local explicit_cwd = type(opts.cwd) == "string" and opts.cwd ~= ""
     local worktree = opts.worktree
+    -- A warm process is already started with exactly these arguments, so
+    -- `rpc:start` below is a no-op for it (`_job_id` is set).
+    local rpc = take_prewarmed_rpc(tab, {
+        cwd = cwd,
+        worktree_path = type(worktree) == "table" and worktree.path or nil,
+        extra_args = opts.args,
+        subagent = opts.subagent,
+        tools = opts.tools,
+    }) or Rpc.new(tab)
+
     if
         not rpc:start({
             cwd = cwd,
@@ -2360,10 +2389,10 @@ function M.get_or_create(opts)
     }
 
     registry[session.id] = session
+    -- `bind_chat_to_session` already points the chat at this session's cwd
+    -- (workspace-scoped prompt history / drafts / path shortening); calling
+    -- `chat:set_cwd` again here only repeated that work.
     bind_chat_to_session(session, chat, tab)
-
-    -- Prompt history is scoped per workspace: anchor it to the session cwd.
-    chat:set_cwd(session.cwd)
 
     rpc:set_handler(function(msg)
         M.handle_event(session, msg)

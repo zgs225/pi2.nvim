@@ -51,8 +51,15 @@ Optional, each only enabling one convenience:
 ```
 
 `keys` is what keeps the startup cost at zero: nothing of π² is loaded until you press
-`<leader>ap`, and that press loads it *and* opens the chat. Drop the `keys` line only if you would
-rather pay the load cost at startup.
+`<leader>ap`, and that press loads it *and* opens the chat (the prompt is usable in ~80–170 ms).
+
+The one thing it costs is the backend's own boot: `pi --mode rpc` takes 1.3–2.8 s to answer its
+first request, and with `keys` that boot lands on the first press. `startup.prewarm` can only
+spawn ahead of the key if the plugin is already loaded, so if you want the **first** open warm,
+replace `keys` with `event = "VeryLazy"`: π² then loads at startup (~20 ms, nothing visible) and
+the first `<leader>ap` adopts the process that booted in the background (measured keypress →
+backend ready 4.0 s → 60–80 ms). Either way the editor never freezes — the status-rebuild stall
+that used to cost 0.6–1.8 s on a large session tree is gone.
 
 ### vim.pack (Neovim 0.11+)
 

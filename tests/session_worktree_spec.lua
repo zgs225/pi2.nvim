@@ -11,6 +11,12 @@
 -- The specs drive real manager code against stubbed Rpc + a stubbed
 -- pi.worktree module: no pi process and no git checkouts.
 
+-- Hermetic agent dir (G17): this spec opens sessions in temp cwds, so pi's
+-- manifest/batch bookkeeping would otherwise create one workspace directory per
+-- cwd inside the real `~/.pi/agent/sessions`. Must run before any `require("pi…")`.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Rpc = require("pi.rpc")
 local Cli = require("pi.cli")
@@ -167,6 +173,8 @@ local function restore()
     require("pi.quickfix").on_tool_end = real.quickfix_tool_end
     require("pi.reload").on_file_changed = real.reload_file_changed
     Config.setup({})
+    -- G17 guard: no temp workspace dir may appear in the real agent dir.
+    isolate_env.check(iso)
 end
 
 ---@param cmd string[]

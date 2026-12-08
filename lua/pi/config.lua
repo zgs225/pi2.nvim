@@ -478,9 +478,21 @@
 ---@field collapse_children? boolean Collapse sub-sessions by default (alias for sessions_list.collapse_subsessions)
 ---@field collapsed? boolean Alias for collapse_children
 
+--- Prewarming of the pi backend process: the `pi --mode rpc` child every
+--- session talks to. Booting it costs 1.3-2.8 s on a warm machine (bun startup,
+--- pi core, the bundled extensions) while the chat UI is interactive in
+--- ~110-150 ms, so the first `<leader>ap` used to spend that boot on the
+--- keypress. Spawning the backend starts no turn and writes no session file, so
+--- prewarming cannot pollute the session history; a warm process is adopted by
+--- the session that opens in the same tab/cwd and stopped otherwise.
+---@class pi.StartupOptions
+---@field prewarm "vim_enter"|"on_first_open"|"off" When to spawn the warm backend: "vim_enter" (default) spawns one for the current tab right after startup (after `prewarm_delay_ms`), so the first session creation in that tab adopts it instead of paying the boot; "on_first_open" spawns nothing at startup — the process starts when a session opens, as it always did; "off" disables prewarming (and stops a process an earlier setup() warmed). An unknown value falls back to the default.
+---@field prewarm_delay_ms integer Milliseconds to wait after VimEnter before spawning (default 0: the spawn is already deferred one event-loop tick, which keeps it off the startup path). Increase it to let the editor settle first; negative values are treated as 0.
+
 ---@class pi.Options
 ---@field cli pi.CliConfig
 ---@field rpc pi.RpcConfig
+---@field startup pi.StartupOptions Backend prewarming (see doc/configuration.md)
 ---@field agent_dir? string Override the π agent directory (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)
 ---@field debug boolean Enable RPC debug logging to stdpath("log")/pi/<session>/rpc.log
 ---@field models pi.ModelsConfig|pi.ModelEntry[]|string Preferred models for cycling and :PiSelectModel. The array and bare-string shorthands (`{ "a", "b" }` / `"a"`) are normalised to `{ cycle = <value> }` by `setup()`
@@ -545,6 +557,12 @@ local defaults = {
     },
     agent_dir = nil,
     debug = false,
+    -- Warm backend process: spawn it right after startup so the first session
+    -- adopts it instead of paying ~1.3-2.8 s of boot on the keypress.
+    startup = {
+        prewarm = "vim_enter",
+        prewarm_delay_ms = 0,
+    },
     -- Model / thinking preferences. `cycle` may also be written as the
     -- top-level shorthand `models = { "a", "b" }` or `models = "a"`; setup()
     -- normalises both to `{ cycle = <value> }`.

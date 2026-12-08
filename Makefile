@@ -58,6 +58,19 @@
 #                  CI (same reasoning as e2e-bg-delivery). A metric that regresses
 #                  beyond 5% exits non-zero.  See scripts/title_eval/README.md.
 #   make smoke   — headless end-to-end smoke check (loads the user config, opens the chat)
+#   make bench   — startup benchmark: press <leader>ap in a fresh headless Neovim
+#                  booted with the REAL user config (`-u ~/.config/nvim/init.lua`)
+#                  and time the path until the chat prompt is usable and the
+#                  backend has reported its state, per phase: plugin module load,
+#                  `pi.setup`, the subsession status rebuild, session create, the
+#                  `pi` process spawn, and the first get_state / get_commands /
+#                  get_available_models round trips. `BENCH_RUNS` runs (default 5)
+#                  are aggregated to min/median/max in one table.
+#                  Measures THIS checkout (`PI_DEV_DIR=$(CURDIR)`; set
+#                  `BENCH_PI_DIR` to measure another one — G23).
+#                  Needs a real `pi` binary on PATH and the user's Neovim config,
+#                  so it is NOT a CI gate; it takes a few seconds per run and
+#                  makes NO model call (nothing is ever submitted).
 #   make format  — reformat in place: stylua (Lua) + ruff format (Python under scripts/)
 #   make style   — check formatting only (stylua --check + ruff format --check); for CI/hooks
 #   make lint    — static analysis: lua-language-server over lua/ (strict, .luarc.json)
@@ -85,6 +98,13 @@ MIN_INIT := tests/minimal_init.lua
 # Concurrent child editors for `make test` (see scripts/run_tests.lua). Raise it
 # locally for speed; CI keeps it low so timing-sensitive specs are not raced.
 TEST_JOBS ?= 8
+# Runs `make bench` aggregates (see the header). A startup number from a single
+# run is noise: one cold `pi` boot or a GC pause moves it by hundreds of ms.
+BENCH_RUNS ?= 5
+# The checkout the benchmark loads, matching the user's `dir = vim.env.PI_DEV_DIR`
+# lazy spec (G23). `make smoke` loads the installed lazy copy; the bench must load
+# the tree under test, or it measures the wrong code.
+BENCH_PI_DIR ?= $(CURDIR)
 # Per-child budget in seconds; a child that hangs is killed and reported red.
 TEST_TIMEOUT ?= 300
 STYLUA_BIN ?= stylua
@@ -93,7 +113,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke format style lint docs-links check check-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
+.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -272,6 +292,23 @@ e2e-subagent-worktree:
 
 smoke:
 	$(NVIM_BIN) --headless -u $(HOME)/.config/nvim/init.lua -l scripts/smoke.lua
+
+# Startup benchmark (see the header). Each run is its own Neovim process — a warm
+# process cannot answer "what does the first keypress cost" — and keeps its stdout
+# (one JSON line), its stderr (the per-phase table) and its JSONL detail log in a
+# temp dir until the aggregate is printed, so a failed run can be read instead of
+# guessed at. Nothing here is a gate: no exit code says "slow", the table is the
+# output, and a phase the current tree does not have shows up as `null`.
+bench:
+	@tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/pi-bench.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	for i in $$(seq 1 $(BENCH_RUNS)); do \
+		printf 'bench: run %d/%d\n' "$$i" $(BENCH_RUNS); \
+		PI_DEV_DIR=$(BENCH_PI_DIR) PI_BENCH_LOG="$$tmp/run-$$i.jsonl" \
+			$(NVIM_BIN) --headless -u $(HOME)/.config/nvim/init.lua -l scripts/bench/startup.lua \
+			>"$$tmp/run-$$i.json" 2>"$$tmp/run-$$i.err"; \
+	done; \
+	$(PYTHON_BIN) scripts/bench/aggregate.py "$$tmp"
 
 # NOTE: stylua's built-in default indent is Tabs; .stylua.toml pins the 4-space
 # convention used here, so always format through this target (or `stylua .` with
