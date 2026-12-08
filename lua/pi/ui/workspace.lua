@@ -67,6 +67,9 @@ local DEFAULT_COLUMN_WIDTH = 40
 ---@class pi.WorkspaceState
 ---@field mode pi.WorkspaceMode
 ---@field borrowed? pi.WorkspaceBorrowed
+---@field owner_win? integer The tab's own window π took over in full-tab mode. Kept
+---after `release_chat` (which hands the window back) so the next chat re-borrows the
+---same window instead of carving a new column out of it.
 ---@field chat? pi.WorkspaceChat
 
 ---@class pi.WorkspaceCenter
@@ -382,6 +385,13 @@ end
 ---@param event_tab pi.TabId tab the window lived in, at event time
 function M._on_win_closed(win, event_tab)
     if win then
+        for _, st in pairs(states) do
+            -- A dead owner window ends the tab's ownership: the next chat must
+            -- not try to borrow a window that no longer exists.
+            if st.owner_win == win then
+                st.owner_win = nil
+            end
+        end
         for tab, st in pairs(states) do
             if tab_valid(tab) then
                 local panel_key = Sidebar.panel_key(tab, win)
@@ -421,6 +431,45 @@ function M.forget(tab)
     dirty[tab] = nil
 end
 
+--- The window a full-tab takeover should borrow, or nil when the tab is not
+--- π's to take over.
+---
+--- The **default** case is the historical one: a tab whose only frame window is
+--- the one it has. A tab π already took over is the second case, and it is why
+--- this is not a window count: the chat's teardown (`release_chat`) hands the
+--- borrowed window back — with the user's buffer, while π's side panels are
+--- still open in the same tab — and a resume into another cwd reopens the chat
+--- in that very tab moments later (`:PiResume` across worktrees, `:PiContinue`
+--- into another directory). Counting windows then reads "a four-window tab" and
+--- silently degrades `full_tab = "always"` to split, which keeps the handed-back
+--- window as a stray column between the chat and the panels instead of letting
+--- the new chat take it over again.
+---
+--- Ownership is a property of the tab, not a recount: while the recorded owner
+--- window is still the tab's only **non-panel** frame window, that window is
+--- the one to borrow (panels are π's own columns and never count).
+---@param tab pi.TabId
+---@param st pi.WorkspaceState
+---@return integer?
+local function takeover_window(tab, st)
+    local frames = {}
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.api.nvim_win_get_config(win).relative == "" then
+            frames[#frames + 1] = win
+        end
+    end
+    local owner = st.owner_win
+    if owner and vim.api.nvim_win_is_valid(owner) and vim.api.nvim_win_get_tabpage(owner) == tab then
+        for _, win in ipairs(frames) do
+            if win ~= owner and not Sidebar.is_panel(win) then
+                return nil
+            end
+        end
+        return owner
+    end
+    return #frames == 1 and frames[1] or nil
+end
+
 --- Whether a full-tab takeover is allowed for `tab`.
 ---
 --- `layout.side.full_tab`:
@@ -441,15 +490,8 @@ function M.plan(tab, side_cfg)
     if requested ~= "always" and requested ~= "auto" then
         return "split"
     end
-    local single
-    local count = 0
-    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-        if vim.api.nvim_win_get_config(win).relative == "" then
-            count = count + 1
-            single = win
-        end
-    end
-    if count ~= 1 or not single then
+    local single = takeover_window(tab, state(tab))
+    if not single then
         return "split"
     end
     if requested == "always" then
@@ -510,14 +552,9 @@ function M.acquire_center(tab, side_cfg)
     local st = state(tab)
     st.mode = M.plan(tab, side_cfg)
     if st.mode == "full" then
-        local frame = {}
-        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-            if vim.api.nvim_win_get_config(win).relative == "" then
-                frame[#frame + 1] = win
-            end
-        end
-        if #frame == 1 then
-            local win = frame[1]
+        local win = takeover_window(tab, st)
+        if win then
+            st.owner_win = win
             st.borrowed = {
                 win = win,
                 buf = vim.api.nvim_win_get_buf(win),
