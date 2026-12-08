@@ -145,6 +145,14 @@ Cause: `nvim_win_set_height()` on a window that is the **top-level frame of a ta
 
 First aid for a session that is already broken (an older version, or a value pinned before you updated): `:set cmdheight=0` resets that tab's value and the pin. The option is tab-local, so a second broken tab needs the same command there, or a restart.
 
+## An empty column appeared between the chat and a side panel
+
+Resuming a session that runs in **another directory** — a `:PiResume` row from a worktree (or any row recorded in a different cwd), `:PiContinue` into one — used to leave a narrow, empty window wedged between the chat column and a side panel, and the tab silently stopped being the agent's own (the chat kept `layout.side.width` and the code view never came back).
+
+A backend process cannot change cwd mid-flight, so such a resume **restarts** it: the chat is torn down and rebuilt in the same tab. The teardown (`pi.ui.workspace.release_chat`) hands the borrowed tab window back with your buffer, but the π side panels stay open, so the tab now has several windows. The takeover decision (`pi.ui.workspace.plan`) counted them and concluded "a tab with several windows — use the split layout", which kept the handed-back window as that stray column.
+
+Ownership is now a property of the tab: once the agent took a tab over, the recorded window is taken over again by the next chat in that tab as long as it is the tab's only **non-panel** window (opening your own second window hands the tab back for good). `tests/workspace_spec.lua` pins both halves. If you are on an older version, the tab recovers by closing the stray window once (or `:PiStop` then `:PiNewTab`); the layout is remembered per tab, so a restart is only needed for the pre-fix code.
+
 ## What to check when something's wrong
 
 A rough triage checklist for common symptoms:

@@ -277,6 +277,90 @@ describe("pi.ui.workspace", function()
             assert.is_false(vim.wo[win].winfixwidth)
         end)
 
+        -- Regression: an in-place resume into another cwd (`:PiResume` across
+        -- checkouts, `:PiContinue` into another directory) restarts the backend
+        -- process, so the chat is torn down and rebuilt in the same tab moments
+        -- later (`pi.sessions.manager` -> `close_session` -> `detach_tab` ->
+        -- `release_chat`, then `get_or_create` -> `Layout:show`).
+        --
+        -- `release_chat` hands the borrowed window back, *without* closing the
+        -- π side panels, so a plain window count sees "a tab with several
+        -- windows" and silently degrades `full_tab = "always"` to split: the
+        -- handed-back window survives as a stray column between the chat and
+        -- the panels. Ownership belongs to the tab, so the chat must take the
+        -- same window over again.
+        it("re-borrows the same window after a chat teardown with panels open", function()
+            local tab = current_tab()
+            vim.api.nvim_win_set_buf(0, empty_buf())
+            local owner = vim.api.nvim_get_current_win()
+            assert.is_true(
+                Workspace.acquire_center(tab, { full_tab = "always", position = "left", width = 40 }).borrowed
+            )
+            assert.are.equal("full", Workspace.mode(tab))
+
+            -- Side panels outlive a session: their columns still hold the edges.
+            local panel = assert(Workspace.claim_panel(tab, "sessions", scratch_buf(), {
+                edge = "left",
+                width = 40,
+            }))
+            Workspace.flush()
+            assert.are.equal(2, #frame_wins(tab), "owner window + the panel column")
+
+            -- The teardown half: the chat's own windows go away, the borrowed
+            -- one is handed back with the user's buffer.
+            vim.api.nvim_win_set_buf(owner, scratch_buf())
+            vim.api.nvim_set_option_value("winfixbuf", true, { win = owner })
+            vim.cmd("belowright 5split")
+            local prompt = vim.api.nvim_get_current_win()
+            Workspace.register_chat(tab, {
+                history = owner,
+                prompt = prompt,
+                prompt_height = function()
+                    return 5
+                end,
+            })
+            Workspace.flush()
+            vim.api.nvim_win_close(prompt, true)
+            Workspace.release_chat(tab)
+            Workspace.flush()
+            assert.is_nil(Workspace.chat(tab))
+            assert.are.equal(2, #frame_wins(tab), "the restored window is still there")
+
+            -- The rebuild half: the tab is still π's, so `plan` must not count
+            -- the panels as somebody else's windows.
+            assert.is_true(vim.api.nvim_win_is_valid(panel))
+            assert.are.equal("full", Workspace.plan(tab, { full_tab = "always" }))
+
+            local center = Workspace.acquire_center(tab, { full_tab = "always", position = "left", width = 40 })
+            Workspace.flush()
+            assert.are.equal("full", Workspace.mode(tab))
+            assert.is_true(center.borrowed)
+            assert.are.equal(owner, center.win, "the same tab window is taken over again")
+            assert.are.equal(2, #frame_wins(tab), "no extra column was carved out")
+            assert.is_true(vim.wo[panel].winfixwidth, "the panel column kept its pin")
+        end)
+
+        it("drops the takeover when another window joins the tab", function()
+            local tab = current_tab()
+            vim.api.nvim_win_set_buf(0, empty_buf())
+            local owner = vim.api.nvim_get_current_win()
+            assert(Workspace.acquire_center(tab, { full_tab = "always", position = "left", width = 40 }))
+            vim.api.nvim_win_set_buf(owner, scratch_buf())
+            vim.cmd("belowright 5split")
+            vim.api.nvim_win_close(vim.api.nvim_get_current_win(), true)
+            Workspace.release_chat(tab)
+            Workspace.flush()
+
+            -- The user opens their own window next to the handed-back one: the
+            -- tab is a split now, and π must not take it over again.
+            vim.cmd("vsplit")
+            assert.are.equal("split", Workspace.plan(tab, { full_tab = "always" }))
+            assert.is_false(
+                Workspace.acquire_center(tab, { full_tab = "always", position = "left", width = 40 }).borrowed
+            )
+            assert.are.equal("split", Workspace.mode(tab))
+        end)
+
         it("closes the chat column it created on release (split mode)", function()
             local tab = current_tab()
             local editor = vim.api.nvim_get_current_win()
