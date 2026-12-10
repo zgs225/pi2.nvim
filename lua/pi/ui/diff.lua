@@ -433,12 +433,10 @@ function M.open(payload, callback, opts)
     set_diff_context(initial_context)
 
     local prev_tab = vim.api.nvim_get_current_tabpage()
-    vim.cmd("tabnew")
+    -- Open the real file directly rather than leaving an unnamed tabnew buffer behind.
+    vim.cmd("tabedit " .. vim.fn.fnameescape(path))
     local review_tab = vim.api.nvim_get_current_tabpage()
-
-    -- Left: open the real original file
     local left_win = vim.api.nvim_get_current_win()
-    vim.cmd("edit " .. vim.fn.fnameescape(path))
     local before_buf = vim.api.nvim_win_get_buf(left_win)
     local ft = vim.bo[before_buf].filetype
     local prev_modifiable = vim.bo[before_buf].modifiable
@@ -504,11 +502,13 @@ function M.open(payload, callback, opts)
     vim.cmd("diffthis")
     apply_wrap_options()
 
+    local cleaned_up = false
+
     -- Post-render fixup: re-run diffthis on the left pane after
     -- Neovim has rendered at least once, then jump to the first
     -- change and sync viewports.
     vim.defer_fn(function()
-        if not vim.api.nvim_tabpage_is_valid(review_tab) then
+        if cleaned_up or not vim.api.nvim_tabpage_is_valid(review_tab) then
             return
         end
         if vim.api.nvim_win_is_valid(left_win) then
@@ -589,7 +589,12 @@ function M.open(payload, callback, opts)
     local help_lhs = help_key and Keys.lhs(help_key) or ""
     local help_collides = help_lhs ~= "" and lhs_collides(help_lhs)
 
-    vim.wo[left_win].winbar = "%#PiDiffWinbar# %#PiDiffWinbarCurrent#CURRENT: " .. rel_path .. "%#PiDiffWinbar#"
+    -- Preserve the local values, including an empty value that inherits the global winbar.
+    local previous_winbars = {
+        [left_win] = vim.wo[left_win][0].winbar,
+        [right_win] = vim.wo[right_win][0].winbar,
+    }
+    vim.wo[left_win][0].winbar = "%#PiDiffWinbar# %#PiDiffWinbarCurrent#CURRENT: " .. rel_path .. "%#PiDiffWinbar#"
     local proposed_winbar = "%#PiDiffWinbar# %#PiDiffWinbarProposed# PROPOSED: " .. rel_path
     if hint_config.mode == "winbar" then
         proposed_winbar = proposed_winbar .. " %#PiDiffWinbar# %#PiDiffWinbarHint#["
@@ -607,7 +612,7 @@ function M.open(payload, callback, opts)
             .. help_lhs
             .. "=keymaps]%#PiDiffWinbar#"
     end
-    vim.wo[right_win].winbar = proposed_winbar
+    vim.wo[right_win][0].winbar = proposed_winbar
 
     local function show_keymap_dialog()
         local lines = {}
@@ -620,7 +625,6 @@ function M.open(payload, callback, opts)
     end
 
     local responded = false
-    local cleaned_up = false
     local timeout = nil ---@type integer?
     local tracked_keymaps = {} ---@type table<string, { buf: integer, mode: string, lhs: string, original: table|false }>
 
@@ -1253,13 +1257,12 @@ function M.open(payload, callback, opts)
         for _, entry in ipairs(notes) do
             clear_note_marks(entry)
         end
-        -- Clear winbar and drop all diff state in the review tab, including
-        -- any hidden buffers that may still be remembered by the diff engine.
-        for _, w in ipairs({ left_win, right_win }) do
-            if vim.api.nvim_win_is_valid(w) then
-                vim.wo[w].winbar = ""
+        for win, winbar in pairs(previous_winbars) do
+            if vim.api.nvim_win_is_valid(win) then
+                vim.wo[win][0].winbar = winbar
             end
         end
+        -- Drop all diff state, including hidden buffers remembered by the diff engine.
         vim.go.diffopt = prev_diffopt
         local diff_win = first_valid_review_win()
         if diff_win then

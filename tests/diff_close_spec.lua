@@ -89,7 +89,10 @@ describe("diff review close", function()
         tmpdirs[#tmpdirs + 1] = dir
         local path = dir .. "/reviewed.txt"
 
+        vim.fn.writefile({ "old line" }, path)
+        vim.fn.bufload(vim.fn.bufadd(path))
         local tabs_before = #vim.api.nvim_list_tabpages()
+        local buffers_before = vim.api.nvim_list_bufs()
         local result = nil ---@type string?
         local after_buf = nil ---@type integer?
         local buf_live_at_callback = nil ---@type boolean?
@@ -117,12 +120,16 @@ describe("diff review close", function()
         assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
         assert.are.equal(tabs_before, #vim.api.nvim_list_tabpages())
         assert.is_false(vim.api.nvim_buf_is_valid(after_buf --[[@as integer]]))
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
     end)
 
-    it("accepts without E784 when the review tab is the only tab", function()
+    it("restores the previous winbar when the review tab is the only tab", function()
         local dir = tmp_dir()
         tmpdirs[#tmpdirs + 1] = dir
         local path = dir .. "/only-tab.txt"
+        vim.fn.writefile({ "old line" }, path)
+        vim.cmd.edit(vim.fn.fnameescape(path))
+        vim.wo[0][0].winbar = "Previous file winbar"
 
         local result = nil ---@type string?
         local after_buf = nil ---@type integer?
@@ -153,11 +160,12 @@ describe("diff review close", function()
         assert.are.equal(1, #vim.api.nvim_list_tabpages())
         assert.is_true(vim.api.nvim_tabpage_is_valid(review_tab))
 
-        -- let the deferred `diffthis` fixup (200 ms) run against the torn-down
-        -- review: it must bail out instead of raising on dead windows
+        assert.are.equal("Previous file winbar", vim.wo[0][0].winbar)
+
+        -- The deferred diff fixup must not re-enable diff mode in the surviving window.
         vim.wait(400)
-        assert.is_true(vim.api.nvim_tabpage_is_valid(review_tab))
-        assert.are.equal(1, #vim.api.nvim_list_tabpages())
+        assert.is_false(vim.wo.diff)
+        vim.wo[0][0].winbar = ""
     end)
 
     it("delivers the reject callback before tearing the review UI down", function()

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-10
+
+- **FIXED:** pre-execution diff review restores the previous winbar if the reviewed file stays open, and no longer leaves an empty unnamed buffer behind.
+
 ## 2026-12-08
 
 - **FIXED:** resuming a session that runs in **another directory** (`:PiResume` of a worktree row, `:PiContinue` into a session recorded elsewhere) left a narrow **empty column** between the chat and a side panel, and the tab silently stopped being the agent's own. A backend process cannot change cwd mid-flight, so that resume restarts it: the chat is torn down and rebuilt in the same tab. The teardown hands the borrowed tab window back with your buffer while the π side panels stay open, and the takeover decision — which counted ordinary windows — then read "a tab with several windows" and fell back to the split layout, keeping the handed-back window as that stray column. Taking a tab over is now a property of the **tab** (`pi.ui.workspace.owner_win`): the next chat in that tab takes the recorded window over again as long as it is the tab's only **non-panel** window, so the tab stays full-width and your code view still comes back on hide. Opening a second window of your own in that tab ends the ownership, as before. `tests/workspace_spec.lua` pins both halves (the re-borrow, and handing the tab back). See [Troubleshooting](doc/troubleshooting.md#an-empty-column-appeared-between-the-chat-and-a-side-panel).
