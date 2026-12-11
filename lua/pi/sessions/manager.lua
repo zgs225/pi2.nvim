@@ -3093,6 +3093,100 @@ local function find_live_elsewhere(session_path, exclude_tab)
     return nil
 end
 
+--- Is an LLM run in flight on this session — as opposed to "the process is
+--- still alive"? A run spans `agent_start`..`agent_settled`, so tool execution
+--- and a turn blocked on an attention request are active too, and the two states
+--- that live around an agent turn (compaction, the auto-retry backoff) count as
+--- well. `session._detached_busy` is the session-level flag and survives a view
+--- rebuild, where the chat's own streaming flag is briefly false.
+---
+--- The chat methods are probed instead of assumed: orchestration specs drive
+--- resume paths with partial fake chats (the same contract
+--- `capture_detached_run_state` keeps).
+---@param session pi.Session
+---@return boolean active
+---@return string? what "working"|"compacting"|"retrying"
+local function run_in_flight(session)
+    local chat = session.chat
+    if chat then
+        if chat.is_compacting and chat:is_compacting() then
+            return true, "compacting"
+        end
+        if chat.is_retrying and chat:is_retrying() then
+            return true, "retrying"
+        end
+        if chat.is_streaming and chat:is_streaming() then
+            return true, "working"
+        end
+    end
+    if session._detached_busy then
+        return true, "working"
+    end
+    return false, nil
+end
+
+-- Defined below: the destructive half of a resume, reached only once the
+-- guard above it has nothing left to ask.
+---@type fun(session_path: string, opts: pi.SessionCreateOpts?, new_tab: boolean?, resume: pi.ResumeTarget?)
+local do_open_resume_target
+
+--- Open a past session picked from :PiResume, asking first when this tab's
+--- session is mid-run.
+---
+--- Replacing a live conversation here is destructive and irreversible: an
+--- in-place resume sends `switch_session` to this tab's own process and pi
+--- aborts the running agent before switching, while a resume into another
+--- directory stops the process outright. Neither is something to discover
+--- afterwards, so a run in flight turns the open into a confirmation. Opening in
+--- a new tab leaves this tab's session alone and never asks (the guard below
+--- only covers the replacing form).
+---
+--- The confirmation deliberately precedes `prepare_resume_target`: a resume
+--- that is about to be cancelled must not recover a deleted checkout first, and
+--- the target cwd is known synchronously either way.
+---@param session_path string
+---@param opts? pi.SessionCreateOpts
+---@param new_tab? boolean
+---@param resume? pi.ResumeTarget
+local function open_resume_target(session_path, opts, new_tab, resume)
+    local current = not new_tab and M.get() or nil
+    if not current or not current.rpc:is_running() then
+        do_open_resume_target(session_path, opts, new_tab, resume)
+        return
+    end
+    local active, what = run_in_flight(current)
+    if not active then
+        do_open_resume_target(session_path, opts, new_tab, resume)
+        return
+    end
+
+    local target_cwd = resume and resume.cwd or nil
+    local cross = type(target_cwd) == "string"
+        and target_cwd ~= ""
+        and not same_path(current._process_cwd or current.cwd, target_cwd)
+    local activity = ({ compacting = "compacting its context", retrying = "retrying its last turn" })[what]
+        or "still working"
+    local consequence
+    if cross then
+        consequence = (
+            "Resuming opens a session recorded in %s: the process restarts there and this tab's run"
+            .. " stops (its transcript stays on disk)."
+        ):format(target_cwd)
+    else
+        consequence = "Resuming replaces it here and cancels the running turn."
+    end
+    local message = ("The session in this tab is %s. %s"):format(activity, consequence)
+        .. " To keep the run, reopen the picker with <C-t> (new tab)."
+    Dialog.confirm({
+        title = "Resume into a running session?",
+        message = message,
+    }, function(confirmed)
+        if confirmed then
+            do_open_resume_target(session_path, opts, new_tab, resume)
+        end
+    end)
+end
+
 --- Open a past session picked from :PiResume: optionally move to a fresh
 --- tabpage first, restart the process when the target cwd differs from the
 --- running one, then switch to `session_path`.
@@ -3111,7 +3205,7 @@ end
 ---@param opts? pi.SessionCreateOpts
 ---@param new_tab? boolean
 ---@param resume? pi.ResumeTarget Managed-worktree target (cwd + metadata).
-local function open_resume_target(session_path, opts, new_tab, resume)
+function do_open_resume_target(session_path, opts, new_tab, resume)
     ---@param target pi.ResumeTarget?
     local function start(target)
         if new_tab then
@@ -3123,10 +3217,9 @@ local function open_resume_target(session_path, opts, new_tab, resume)
         if current and type(target_cwd) == "string" and target_cwd ~= "" then
             local process_cwd = current._process_cwd or current.cwd
             if not same_path(process_cwd, target_cwd) then
-                if current.chat and current.chat:is_streaming() then
-                    Notify.warn("Wait for the agent to finish before resuming in another directory")
-                    return
-                end
+                -- A run still in flight here was already confirmed by
+                -- `open_resume_target`; stopping the process is the point of
+                -- the cross-directory resume, not an accident.
                 -- Stop first: the new process must start in the target cwd so
                 -- `session.cwd` and the backend's cwd never diverge.
                 M.close_session(current)

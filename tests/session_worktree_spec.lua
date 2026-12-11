@@ -862,6 +862,84 @@ describe("cross-worktree resume", function()
         assert.equals(session, Sessions.get())
         assert.equals(wt, session.worktree)
     end)
+
+    it("asks before a cross-directory resume stops a running process", function()
+        local old = Sessions.get_or_create()
+        assert.is_not_nil(old)
+        old.chat._streaming = true
+        local repo = mkdir(vim.fn.tempname() .. "-repo-guard")
+        vim.fn.mkdir(repo .. "/.worktrees", "p")
+        local dir = mkdir(repo .. "/.worktrees/wt-guard")
+        local wt = { kind = "linked", name = "wt-guard", path = dir, repo_root = repo, base_sha = "base1" }
+        package.loaded["pi.worktree"] = {
+            detect = function(cwd)
+                if cwd == vim.fn.getcwd() then
+                    return { kind = "main", name = "repo", path = repo, repo_root = repo }
+                end
+                return cwd == dir and wt or nil
+            end,
+            list = function(_, cb)
+                cb({ wt }, nil)
+            end,
+        }
+        History.list = function(cwd)
+            if cwd == dir then
+                return {
+                    {
+                        id = "wt-guard-session",
+                        path = "/tmp/pi-worktree-spec/wt-guard.jsonl",
+                        timestamp = "2025-01-01T00:00:00.000Z",
+                        first_message = "guard work",
+                        modified = 2,
+                        cwd = dir,
+                    },
+                }
+            end
+            return {}
+        end
+        Subsessions.on_parent_resumed = function() end
+
+        -- Restarting the process is what a cross-directory resume means, so a
+        -- run in flight there is asked about instead of refused outright (it
+        -- used to be a hard "wait for the agent to finish").
+        local answer = "No"
+        local confirms = 0
+        vim.ui.select = function(items, opts, on_choice)
+            if opts.kind == "pi-confirm" then
+                confirms = confirms + 1
+                on_choice(answer)
+                return
+            end
+            for _, item in ipairs(items) do
+                if item.kind == "session" then
+                    on_choice(item)
+                    return
+                end
+            end
+        end
+
+        local starts_before = #rpc_state.starts
+        Sessions.resume_session()
+        wait_for(function()
+            return confirms == 1
+        end)
+        vim.wait(50)
+        assert.equals(starts_before, #rpc_state.starts)
+        assert.equals(old, Sessions.get())
+        assert.is_true(old.chat:is_streaming())
+
+        -- The same pick, answered "Yes", restarts the process in the checkout.
+        answer = "Yes"
+        Sessions.resume_session()
+        wait_for(function()
+            return #rpc_state.starts == starts_before + 1
+        end)
+        wait_for(function()
+            local current = Sessions.get()
+            return current ~= nil and current ~= old and current.cwd == dir
+        end)
+        assert.equals(2, confirms)
+    end)
 end)
 
 describe("worktree release hooks", function()
