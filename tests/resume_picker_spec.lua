@@ -495,6 +495,101 @@ describe("pi resume picker", function()
         assert.is_nil(last_select_call("pi-confirm"), "no confirmation expected for a non-live session")
     end)
 
+    -- A run in flight in THIS tab is a different hazard from a copy elsewhere:
+    -- the in-place resume aborts it (pi cancels the agent on switch_session), so
+    -- the open asks first. `chat._streaming` is the UI flag the manager reads;
+    -- `_detached_busy` is the session-level one that survives a view rebuild.
+    it("a run in flight in this tab asks before replacing it and honours decline", function()
+        local current = Sessions.get_or_create()
+        assert.is_not_nil(current)
+        current.chat._streaming = true
+
+        Sessions.resume_session()
+        local call = last_select_call("pi-resume-session")
+        call.on_choice(call.items[1])
+
+        wait_or_fail(function()
+            return last_select_call("pi-confirm") ~= nil
+        end, "running-session confirmation was not shown")
+        select_spy.pending("No")
+
+        assert.equals(nil, find_after(0, "switch_session"), "declined open must not switch sessions")
+        assert.is_true(current.chat:is_streaming(), "the running turn must keep going")
+    end)
+
+    it("confirming the running-session warning resumes the picked session in place", function()
+        local current = Sessions.get_or_create()
+        assert.is_not_nil(current)
+        current.chat._streaming = true
+
+        Sessions.resume_session()
+        local call = last_select_call("pi-resume-session")
+        call.on_choice(call.items[1])
+
+        wait_or_fail(function()
+            return last_select_call("pi-confirm") ~= nil
+        end, "running-session confirmation was not shown")
+        select_spy.pending("Yes")
+
+        wait_or_fail(function()
+            return find_after(0, "switch_session") ~= nil
+        end, "confirmed open must switch sessions")
+        assert.equals(T_TARGET, find_after(0, "switch_session").sessionPath)
+    end)
+
+    it("a detached run (view-rebuild window) asks too", function()
+        local current = Sessions.get_or_create()
+        assert.is_not_nil(current)
+        -- Chat flag already cleared, session-level run not yet settled.
+        current.chat._streaming = false
+        current._detached_busy = true
+
+        Sessions.resume_session()
+        local call = last_select_call("pi-resume-session")
+        call.on_choice(call.items[1])
+
+        wait_or_fail(function()
+            return last_select_call("pi-confirm") ~= nil
+        end, "detached-run confirmation was not shown")
+        select_spy.pending("No")
+        assert.equals(nil, find_after(0, "switch_session"))
+    end)
+
+    it("an idle session in this tab never asks", function()
+        local current = Sessions.get_or_create()
+        assert.is_not_nil(current)
+
+        Sessions.resume_session()
+        local call = last_select_call("pi-resume-session")
+        call.on_choice(call.items[1])
+
+        wait_or_fail(function()
+            return find_after(0, "switch_session") ~= nil
+        end, "an idle tab must resume without a confirmation")
+        assert.is_nil(last_select_call("pi-confirm"), "no confirmation expected for an idle session")
+    end)
+
+    it("opening in a new tab never asks about this tab's run", function()
+        local current = Sessions.get_or_create()
+        assert.is_not_nil(current)
+        current.chat._streaming = true
+        local before_tabs = #vim.api.nvim_list_tabpages()
+
+        Sessions.resume_session()
+        local call = last_select_call("pi-resume-session")
+        call.opts.snacks.actions.resume_new_tab({
+            selected = function()
+                return { { item = call.items[1] } }
+            end,
+            close = function() end,
+        })
+
+        wait_or_fail(function()
+            return #vim.api.nvim_list_tabpages() == before_tabs + 1
+        end, "new tab was not opened")
+        assert.is_nil(last_select_call("pi-confirm"), "a new tab must not ask about this tab's run")
+    end)
+
     describe("with telescope installed", function()
         local tele
 
