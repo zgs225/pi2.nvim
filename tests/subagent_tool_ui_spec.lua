@@ -15,6 +15,7 @@ describe("subagent tool_ui", function()
 
     after_each(function()
         os.remove(manifest_tmp)
+        Config.options.assistant_render = "grouped"
     end)
 
     it("resolves zh labels when title.lang is zh", function()
@@ -83,7 +84,7 @@ describe("subagent tool_ui", function()
 
     it("renders multi-item dispatch block in history without error", function()
         local History = require("pi.ui.chat.history")
-        Config.setup({ title = {}, render = { engine = "builtin" } })
+        Config.setup({ title = {}, render = { engine = "builtin" }, assistant_render = "classic" })
         local h = History.new(991)
         assert.has_no.errors(function()
             h:on_tool_start("dispatch_subagents", "d-multi", {
@@ -109,7 +110,7 @@ describe("subagent tool_ui", function()
 
     it("renders dispatch block on_end when batch completes", function()
         local History = require("pi.ui.chat.history")
-        Config.setup({ title = { lang = "zh" }, render = { engine = "builtin" } })
+        Config.setup({ title = { lang = "zh" }, render = { engine = "builtin" }, assistant_render = "classic" })
         local h = History.new(993)
         h._blocks_expanded = true
         local args = {
@@ -324,7 +325,7 @@ describe("subagent tool_ui", function()
 
         it("renders model and thinking level in multi-item dispatch block lines", function()
             local History = require("pi.ui.chat.history")
-            Config.setup({ title = { lang = "zh" }, render = { engine = "builtin" } })
+            Config.setup({ title = { lang = "zh" }, render = { engine = "builtin" }, assistant_render = "classic" })
             local h = History.new(995)
             h:on_tool_start("dispatch_subagents", "d-cfg-test", {
                 items = {

@@ -1735,7 +1735,12 @@ local renderers = {
         end,
     },
     edit = {
-        output_visible = 0,
+        -- The diff IS the input of an edit: it is what the reader reviews, so
+        -- it must never be collapsed away or width-elided. `always_expanded`
+        -- short-circuits _maybe_collapse_tool() before any threshold (line
+        -- count *and* window width) is applied, and — because the block then
+        -- never stores a collapsed view — makes <Tab> inert for it too.
+        always_expanded = true,
         on_start = function(history, args)
             if args and (args.path or args.file_path) then
                 render_body_line(history, display_path(history, args.path or args.file_path))
@@ -1836,7 +1841,9 @@ local renderers = {
         end,
     },
     write = {
-        output_visible = 0,
+        -- Same rule as `edit`: the rendered new-file diff is the content the
+        -- reader came for, so it stays visible at any length and any width.
+        always_expanded = true,
         on_start = function(history, args)
             if not args then
                 return
@@ -2355,6 +2362,237 @@ local default_renderer = {
 ---@return pi.ToolRenderer
 function M.get_renderer(tool_name)
     return renderers[tool_name] or default_renderer
+end
+
+--- Quiet render (assistant_render = "grouped"): pure summary helpers -------------
+--
+-- These decide what a collapsed run of thinking/tool calls looks like: the
+-- breakdown in the summary row, the pinned `edit`/`write` rows, and the single
+-- error line of a failed call. They are buffer-free by design — they run while
+-- the run's inner rows are *hidden*, so anything that read the current buffer
+-- or a window would either be wrong or force a restore just to measure text.
+
+--- Plural display form per tool name. Names outside this map keep their own
+--- name (`codemode` -> `2 codemode`) instead of an invented word.
+---@type table<string, string>
+local TOOL_PLURALS = {
+    read = "reads",
+    write = "writes",
+    edit = "edits",
+    grep = "greps",
+    find = "finds",
+    ls = "ls",
+    bash = "bash",
+}
+
+--- Tool-call breakdown of a run, counted in first-appearance order.
+---
+--- `{"read", "read", "grep"}` -> `"2 reads, grep"`. A count of one is the bare
+--- display name (a summary row that says `1 read` is noise), plurals come from
+--- TOOL_PLURALS. Empty or malformed input yields `""`, so a caller can join the
+--- result into a ` · `-separated summary unconditionally.
+---@param tool_names string[] tool names in call order (repeats allowed)
+---@return string breakdown
+function M.run_breakdown(tool_names)
+    if type(tool_names) ~= "table" then
+        return ""
+    end
+    local order, counts = {}, {}
+    for _, name in ipairs(tool_names) do
+        if type(name) == "string" and name ~= "" then
+            if not counts[name] then
+                order[#order + 1] = name
+                counts[name] = 0
+            end
+            counts[name] = counts[name] + 1
+        end
+    end
+    local parts = {}
+    for _, name in ipairs(order) do
+        local n = counts[name]
+        if n > 1 then
+            parts[#parts + 1] = n .. " " .. (TOOL_PLURALS[name] or name)
+        else
+            parts[#parts + 1] = name
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+--- Added/removed line counts of a unified diff between two strings.
+---@param old_text string
+---@param new_text string
+---@return integer added
+---@return integer removed
+local function diff_line_counts(old_text, new_text)
+    if not old_text:find("\n$") then
+        old_text = old_text .. "\n"
+    end
+    if not new_text:find("\n$") then
+        new_text = new_text .. "\n"
+    end
+    local ok, diff_text = pcall(vim.diff, old_text, new_text, { result_type = "unified" })
+    if not ok or type(diff_text) ~= "string" then
+        return 0, 0
+    end
+    local added, removed = 0, 0
+    for line in (diff_text .. "\n"):gmatch("([^\n]*)\n") do
+        local lead = line:sub(1, 1)
+        -- `---`/`+++` are file headers, not content, and only appear when the
+        -- caller passes `labels`; skipping them keeps the count stable either way.
+        if lead == "+" and line:sub(1, 3) ~= "+++" then
+            added = added + 1
+        elseif lead == "-" and line:sub(1, 3) ~= "---" then
+            removed = removed + 1
+        end
+    end
+    return added, removed
+end
+
+--- One-line diffstat of an `edit`/`write` call, or nil when there is none.
+---
+--- `edit` -> `"+N -M"`, summed over every replacement in `edits` (or the legacy
+--- top-level `oldText`/`newText` pair the renderer still accepts). `write` ->
+--- `"+N lines"` for the content being written. Nil means "no pinned row":
+--- missing args, malformed edits, or a patch that changes no line (which
+--- `render_diff` also skips).
+---@param tool_name string
+---@param tool_input? table tool call arguments
+---@return string? diffstat
+function M.edit_diffstat(tool_name, tool_input)
+    if type(tool_input) ~= "table" then
+        return nil
+    end
+    if tool_name == "edit" then
+        local pairs_ = {}
+        local edits = tool_input.edits
+        if type(edits) == "table" then
+            for _, edit in ipairs(edits) do
+                if type(edit) == "table" then
+                    pairs_[#pairs_ + 1] = {
+                        old = type(edit.oldText) == "string" and edit.oldText or "",
+                        new = type(edit.newText) == "string" and edit.newText or "",
+                    }
+                end
+            end
+        end
+        if #pairs_ == 0 and (type(tool_input.oldText) == "string" or type(tool_input.newText) == "string") then
+            pairs_[1] = {
+                old = type(tool_input.oldText) == "string" and tool_input.oldText or "",
+                new = type(tool_input.newText) == "string" and tool_input.newText or "",
+            }
+        end
+        local added, removed = 0, 0
+        for _, p in ipairs(pairs_) do
+            local a, r = diff_line_counts(p.old, p.new)
+            added = added + a
+            removed = removed + r
+        end
+        if added == 0 and removed == 0 then
+            return nil
+        end
+        return "+" .. added .. " -" .. removed
+    end
+    if tool_name == "write" then
+        local content = tool_input.content
+        if type(content) ~= "string" or vim.trim(content) == "" then
+            return nil
+        end
+        -- Drop CRs and the trailing newline, then count separators: "a\nb\n"
+        -- is two lines, not three (the same reading `read`'s "(N lines)" uses).
+        local body = content:gsub("\r", ""):gsub("\n+$", "")
+        local n = select(2, body:gsub("\n", "\n")) + 1
+        return "+" .. n .. " lines"
+    end
+    return nil
+end
+
+--- Fragments that mark a line as the *actionable* part of a failed tool result.
+--- Matching scans the result lines in order, not this list, so the first
+--- failing line wins regardless of which hint it carries.
+---@type string[]
+local ERROR_HINTS = { "✗", "fail", "error", "expected", "received", "not found", "no such file", "denied" }
+
+--- Width budget of a pinned failure row's error text.
+local ERROR_SUMMARY_WIDTH = 120
+
+---@param line string flattened, non-empty line
+---@return boolean
+local function looks_like_error(line)
+    local lower = line:lower()
+    for _, hint in ipairs(ERROR_HINTS) do
+        if lower:find(hint, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+--- One flattened line saying why a tool call failed, or nil.
+---
+--- A pinned failure row has room for one line, and the useful line is rarely
+--- the first: bash errors arrive after a banner, a rejected `edit` after its
+--- diffstat. So pick the first non-empty line that looks like an error and fall
+--- back to the first non-empty line when nothing matches. Nil whenever
+--- `is_error` is falsy — a successful call has no error to summarise.
+---@param tool_name string RPC tool name (the row already shows it; reserved)
+---@param result? string|table tool result text or result table
+---@param is_error? boolean
+---@param tool_input? table tool call arguments (unused; kept for the row layout)
+---@return string? summary
+function M.tool_error_summary(tool_name, result, is_error, tool_input)
+    if not is_error then
+        return nil
+    end
+    local text ---@type string?
+    if type(result) == "string" then
+        text = result
+    elseif type(result) == "table" then
+        text = extract_result_text(result)
+    end
+    if type(text) ~= "string" then
+        return nil
+    end
+    local fallback = nil ---@type string?
+    for _, raw in ipairs(vim.split(M.sanitize_text(text), "\n", { plain = true })) do
+        local line = vim.trim(M.flatten_line(raw))
+        if line ~= "" then
+            if looks_like_error(line) then
+                return truncate_line(line, ERROR_SUMMARY_WIDTH)
+            end
+            fallback = fallback or line
+        end
+    end
+    return fallback and truncate_line(fallback, ERROR_SUMMARY_WIDTH) or nil
+end
+
+--- One-line detail of a tool call (read path, bash command, grep pattern), or
+--- nil when the tool has nothing worth a row.
+---
+--- Prefers the renderer's own `inline_text` — the same string the classic inline
+--- row shows — so the quiet renderer never invents a second vocabulary for a
+--- tool. The key fallback covers block tools, which have no inline text.
+---@param tool_name string
+---@param tool_input? table tool call arguments
+---@return string? detail
+function M.tool_row_detail(tool_name, tool_input)
+    if type(tool_input) ~= "table" then
+        return nil
+    end
+    local renderer = M.get_renderer(tool_name)
+    if type(renderer.inline_text) == "function" then
+        local ok, detail = pcall(renderer.inline_text, nil, tool_input)
+        if ok and type(detail) == "string" and vim.trim(detail) ~= "" then
+            return M.flatten_line(detail)
+        end
+    end
+    for _, key in ipairs({ "path", "file_path", "command", "cmd", "pattern", "query", "url" }) do
+        local value = tool_input[key]
+        if type(value) == "string" and vim.trim(value) ~= "" then
+            return M.flatten_line(value)
+        end
+    end
+    return nil
 end
 
 return M

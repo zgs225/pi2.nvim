@@ -94,6 +94,7 @@ describe("stream coalescing", function()
 
     it("keeps text and tool blocks in stream order", function()
         local h = History.new(TAB)
+        h._blocks_expanded = true -- observe member blocks in grouped mode too
         h:on_agent_start(nil)
         pump(30)
         h:on_text_delta("before-tool\n")
@@ -122,6 +123,7 @@ describe("stream coalescing", function()
 
     it("renders text after tool_end on its own row (breathing line)", function()
         local h = History.new(TAB)
+        h._blocks_expanded = true
         h:on_agent_start(nil)
         pump(30)
         h:on_text_delta("before-tool\n")
@@ -144,6 +146,7 @@ describe("stream coalescing", function()
     it("coalesces thinking deltas and freezes the block on thinking_end", function()
         Config.options.show_thinking = true
         local h = History.new(TAB)
+        h._blocks_expanded = true
         h:on_agent_start(nil)
         pump(30)
         h:on_thinking_start()
@@ -166,6 +169,7 @@ describe("stream coalescing", function()
     it("handles thinking deltas dispatched in the same batch as thinking_start", function()
         Config.options.show_thinking = true
         local h = History.new(TAB)
+        h._blocks_expanded = true
         h:on_agent_start(nil)
         pump(30)
         -- No pump between start and deltas: simulates one stdout chunk carrying
@@ -183,6 +187,7 @@ describe("stream coalescing", function()
 
     it("keeps only the latest tool live update", function()
         local h = History.new(TAB)
+        h._blocks_expanded = true
         h:on_agent_start(nil)
         pump(30)
         h:on_tool_start("bash", "t1", { command = "make" })
@@ -241,8 +246,14 @@ describe("stream coalescing", function()
         h:on_text_delta("turn two text")
         local b2 = h:buf()
         wait_line(b2, "turn two text")
-        local two = rows_with(b2, "turn two text")
-        assert.is_true(stray[1] < two[1], "straggler precedes next turn content")
+        -- Compare source order in the buffer text rather than row indices: in
+        -- grouped mode the second assistant message has no fresh label row
+        -- (one label per user turn), so the two texts can share a row.
+        local text = text_of(b2)
+        local stray_pos = text:find("straggler", 1, true)
+        local two_pos = text:find("turn two text", 1, true)
+        assert.is_true(stray_pos ~= nil and two_pos ~= nil, "both texts rendered")
+        assert.is_true(stray_pos < two_pos, "straggler precedes next turn content")
     end)
 
     it("clear() drops pending stream content and disarms the timer", function()

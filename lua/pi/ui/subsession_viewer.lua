@@ -1770,6 +1770,8 @@ function M.open(child_id, opts)
             return
         elseif history:toggle_compaction_block() then
             return
+        elseif history:toggle_run_block() then
+            return
         elseif history:toggle_thinking_block() then
             return
         elseif history:toggle_tool_block() then

@@ -220,6 +220,43 @@ The text inside the box stays left-aligned; only the box hugs the right edge. Se
 rendered, so a change applies to messages that arrive after it. The agent's text streams in below
 with `labels.agent_response`; system notices use `labels.system_error` / `labels.error`.
 
+In the default grouped layout that agent label is drawn **once per user turn**; a later assistant
+message of the same turn continues under it with no second label (see
+[Assistant runs](#assistant-runs)).
+
+### Assistant runs
+
+`assistant_render` decides how a turn's assistant messages are laid out.
+
+- `"grouped"` (default) — one agent label per turn, and every maximal run of consecutive thinking
+  blocks and tool calls between two prose runs becomes **one summary row**:
+
+  ```
+  ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+    ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+    󰏫 edit  src/auth.ts  +4 -2
+  ```
+
+  The row reads fold glyph, `labels.thinking`, then the parts that have something to say: `N steps`
+  (thinking blocks + tool calls), the tool breakdown in first-appearance order with repeats counted
+  (`2 reads, grep`), the thought count (`1 thought` / `2 thoughts`), the run's own wall time
+  (`320ms` / `1.2s`) and `N failed`. Failed
+  calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
+  actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
+  the summary row (or on a pinned row) expands the run into the original blocks — thinking one-liners
+  and tool blocks with their own thresholds — and collapses it again; `<Tab>` on a member row still
+  toggles that member. `pi.toggle_history_blocks()` covers runs too, and the copy key (`gy`) on a run
+  copies the members' source text, not the summary line. Colours: fold glyph in `PiToolBorder`, text
+  in `PiToolHeader`, pinned failures in `PiToolError`, pinned edit rows in `PiToolHeader` /
+  `PiToolCall` — no new groups.
+- `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
+  block on its own rows, nothing combined.
+
+A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
+standalone. The option is read at render time, so a switch applies to the content drawn after it —
+the history already on screen keeps its layout until it is re-rendered (a resume, a reload, a layout
+toggle).
+
 ### Thinking blocks
 
 A thinking block is a **single header line** with an inline preview of the content (truncated to the
@@ -227,6 +264,11 @@ window), `labels.thinking` at its left. While the model streams the preview roll
 it freezes to a head summary. `<Tab>` on the header expands the full text and collapses it again.
 Visibility is `show_thinking` (`true`) and `:PiToggleThinking` toggles it for the current session —
 a view setting only, nothing changes on the engine side.
+
+In the grouped layout a thinking block is a member of a [run](#assistant-runs): while the run is
+collapsed it costs one `· 1 thought` and no row of its own, and its header appears only when the run
+is expanded (still one line, still `<Tab>`-expandable). `show_thinking = false` hides the header;
+the run's thought count stays, because the model did think.
 
 ### Tool blocks
 
@@ -240,9 +282,13 @@ engine reports one.
   `ls`), background-task tools, `codemode`, and anything without a dedicated renderer.
 - **Collapse thresholds** are per tool: `input_visible` / `output_visible` is how much input and
   output survives collapsing (the rest becomes `+N lines` / `…N lines`). Shipped: `bash` and the
-  search tools 1/1, `edit` and `write` unlimited/0 (the diff *is* the input), background-task tools
-  1–2 / 6–12, `codemode` 1/3. `<Tab>` toggles a block. **Never folding**: `todo_write`
-  (`always_expanded`) and the inline sub-agent tools.
+  search tools 1/1, background-task tools 1–2 / 6–12, `codemode` 1/3. `<Tab>` toggles a block.
+  **Never folding** (`always_expanded`, so no auto-collapse and no width elision either):
+  `todo_write`, `edit` and `write` — the checklist and the diff are the content — and the inline
+  sub-agent tools.
+- **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
+  the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
+  the block described above. With `assistant_render = "classic"` every call is its own block.
 - **Colours**: ANSI SGR sequences in tool output become real highlights; the escape bytes never
   reach the buffer.
 
@@ -251,7 +297,10 @@ engine reports one.
 `turn_separator` (`true`) inserts one extra blank line between turns — whitespace only, no rule.
 `turn_stats` (`true`) appends the run's generation speed to the completion marker as inline virtual
 text: `· 12s`, or `· 12s · 58 tok/s` when a rate is measurable. A run under a second gets no
-duration unless it also has a rate, and a run with no meaningful number gets no marker.
+duration unless it also has a rate, and a run with no meaningful number gets no marker. This marker
+is the **turn's** clock; the `4s` inside a [run summary](#assistant-runs) is that run's own wall
+time, from its first member to its last finished tool.
+
 ### Startup block
 
 At the top of every conversation π² renders a startup block: what the session has loaded, grouped

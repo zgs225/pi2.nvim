@@ -152,6 +152,7 @@ describe("tool path rendering", function()
 
     before_each(function()
         base_wins = vim.api.nvim_list_wins()
+        Config.options.assistant_render = "classic"
         dir = vim.fn.tempname()
         target = dir .. "/lua/pi/tools.lua"
         vim.fn.mkdir(vim.fn.fnamemodify(target, ":h"), "p")
@@ -159,6 +160,7 @@ describe("tool path rendering", function()
     end)
 
     after_each(function()
+        Config.options.assistant_render = "grouped"
         for _, w in ipairs(vim.api.nvim_list_wins()) do
             if not vim.tbl_contains(base_wins, w) then
                 pcall(vim.api.nvim_win_close, w, true)

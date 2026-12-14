@@ -19,6 +19,11 @@ require("pi").setup({
     spinner = "robot",
     -- Show thinking blocks by default.
     show_thinking = true,
+    -- Assistant message rendering: "grouped" (default) labels the assistant
+    -- once per turn and folds each run of thinking/tool calls into one
+    -- `<Tab>`-expandable summary row; failures and edits stay visible.
+    -- "classic" keeps the flat per-block waterfall.
+    assistant_render = "grouped",
     -- Extra blank line between conversation turns (pure whitespace, no drawn rule).
     turn_separator = true,
     -- Append the run's generation speed (`· 58 tok/s`) to the turn's completion
@@ -854,6 +859,7 @@ The side layout is **three columns**: the chat column, a left column and a right
 |---|---|---|
 | `spinner` | `"robot"` | Spinner while the agent works: preset name (`"classic"`/`"robot"`), frame array, or `{ refresh_rate = ms, frames = { … } }`. |
 | `show_thinking` | `true` | Render thinking blocks. |
+| `assistant_render` | `"grouped"` | Assistant message layout. `"grouped"` labels the assistant once per user turn and folds each run of consecutive thinking/tool calls into one `<Tab>`-expandable summary row (`4 steps · 2 bash, edit · 1 thought · 4s · 1 failed`), with failed calls and `edit`/`write` diffstats pinned below it; `"classic"` keeps the flat waterfall, one label per assistant message and every block on its own rows. See [Usage → Grouped assistant rendering](usage.md#grouped-assistant-rendering). |
 | `turn_separator` | `true` | Blank line between turns — pure whitespace, no drawn rule. |
 | `turn_stats` | `true` | Append the run's generation speed (`· 58 tok/s`) to the turn's completion marker. |
 | `user_message_align` | `"right"` | Alignment of user message blocks: `"right"` or `"left"`. |

@@ -119,6 +119,7 @@ describe("copy: source text under the cursor", function()
     after_each(function()
         teardown_history(history, win)
         Config.options.render = orig_render
+        Config.options.assistant_render = "grouped"
         restore_align()
     end)
 
@@ -146,6 +147,7 @@ describe("copy: source text under the cursor", function()
     end)
 
     it("prefers a tool block over the message that contains it", function()
+        Config.options.assistant_render = "classic"
         history:on_agent_start(nil)
         pump()
         history:on_tool_start("read", "t1", { path = "lua/pi/copy.lua" })
@@ -162,6 +164,7 @@ describe("copy: source text under the cursor", function()
     end)
 
     it("uses the saved body of a collapsed tool block", function()
+        Config.options.assistant_render = "classic"
         history:on_agent_start(nil)
         pump()
         history:on_tool_start("read", "t1", { path = "a.txt" })
@@ -217,6 +220,7 @@ describe("copy: :PiCopy range", function()
     after_each(function()
         teardown_history(history, win)
         Config.options.render = orig_render
+        Config.options.assistant_render = "grouped"
         restore_align()
     end)
 
@@ -240,6 +244,7 @@ describe("copy: :PiCopy range", function()
     end)
 
     it("returns a tool block's body when the range is exactly that block", function()
+        Config.options.assistant_render = "classic"
         history:on_agent_start(nil)
         pump()
         history:on_tool_start("read", "t1", { path = "a.txt" })

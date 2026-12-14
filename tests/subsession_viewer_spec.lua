@@ -33,10 +33,12 @@ describe("pi.ui.subsession_viewer", function()
         tmp_dir = vim.fn.tempname()
         vim.fn.mkdir(tmp_dir, "p")
         Viewer.close()
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Viewer.close()
+        Config.options.assistant_render = "grouped"
         if tmp_dir and vim.fn.isdirectory(tmp_dir) == 1 then
             vim.fn.delete(tmp_dir, "rf")
         end

@@ -3,6 +3,7 @@
 -- a real history buffer; the .ts half is a source contract check, because the
 -- tool itself only ever executes inside pi.
 
+local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
 local Tasks = require("pi.tasks")
 local Tools = require("pi.ui.chat.tools")
@@ -95,6 +96,14 @@ local function delete(h)
 end
 
 describe("wait_task renderer", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
+    after_each(function()
+        Config.options.assistant_render = "grouped"
+    end)
+
     it("has a dedicated hourglass icon instead of the generic tool fallback", function()
         -- Blocks are read by their glyph: a generic dot makes a wait look like
         -- an unrecognized tool. nf-md-timer_sand, distinct from bash's terminal
@@ -369,6 +378,14 @@ describe("wait_task renderer", function()
 end)
 
 describe("stop_task / list_tasks renderer", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
+    after_each(function()
+        Config.options.assistant_render = "grouped"
+    end)
+
     it("gives both tools their own glyph instead of the generic fallback", function()
         assert.are.equal(vim.fn.nr2char(0xF04DB, 1), Tools.get_tool_icon("stop_task"))
         assert.are.equal(vim.fn.nr2char(0xF0279, 1), Tools.get_tool_icon("list_tasks"))
@@ -560,6 +577,14 @@ describe("stop_task / list_tasks renderer", function()
 end)
 
 describe("task_input renderer", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
+    after_each(function()
+        Config.options.assistant_render = "grouped"
+    end)
+
     it("gives the tool its own glyph instead of the generic fallback", function()
         assert.are.equal(vim.fn.nr2char(0xF030C, 1), Tools.get_tool_icon("task_input"))
     end)
@@ -1266,7 +1291,6 @@ end)
 -- `task_input` block falls back to a bare task id — precisely the shape a
 -- resumed session sees, because the tasks in front of it have already exited.
 describe("resumed session (history replay)", function()
-    local Config = require("pi.config")
     local Rpc = require("pi.rpc")
     local Sessions = require("pi.sessions.manager")
     local SessionsList = require("pi.ui.sessions")
@@ -1353,7 +1377,7 @@ describe("resumed session (history replay)", function()
 
     before_each(function()
         Tasks._reset()
-        Config.setup({})
+        Config.setup({ assistant_render = "classic" })
         real = {
             start = Rpc.start,
             stop = Rpc.stop,
@@ -1408,6 +1432,7 @@ describe("resumed session (history replay)", function()
         Rpc.log_unhandled = real.log_unhandled
         SessionsList.request_refresh = real.request_refresh
         Tasks._reset()
+        Config.options.assistant_render = "grouped"
     end)
 
     it("names the command of a task that already exited in a previous process", function()

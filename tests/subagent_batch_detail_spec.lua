@@ -6,6 +6,7 @@
 -- place a failed item can surface.
 
 local Batch = require("pi.subsessions.batch")
+local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
 local Manifest = require("pi.subsessions.manifest")
 local SubToolUi = require("pi.subsessions.tool_ui")
@@ -95,12 +96,14 @@ describe("subagent batch detail", function()
         end
         Batch._reset()
         Batch._set_path(batch_tmp)
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Batch._reset()
         os.remove(batch_tmp)
         os.remove(manifest_tmp)
+        Config.options.assistant_render = "grouped"
     end)
 
     local items = {

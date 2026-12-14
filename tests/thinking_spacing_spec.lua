@@ -54,6 +54,7 @@ end
 describe("thinking block spacing rhythm (issue #48)", function()
     before_each(function()
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "classic"
         Config.options.show_thinking = true
         require("pi.ui.render")._reset()
     end)
@@ -61,6 +62,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
     after_each(function()
         Config.options.show_thinking = true
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "grouped"
         require("pi.ui.render")._reset()
     end)
 

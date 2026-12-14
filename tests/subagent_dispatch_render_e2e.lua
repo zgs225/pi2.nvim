@@ -11,7 +11,7 @@ Manifest.path = function()
     return manifest_tmp
 end
 
-Config.setup({ title = {}, render = { engine = "builtin" } })
+Config.setup({ title = {}, render = { engine = "builtin" }, assistant_render = "classic" })
 
 local old_lang = vim.fn.getenv("LANG")
 vim.fn.setenv("LANG", "zh_CN.UTF-8")

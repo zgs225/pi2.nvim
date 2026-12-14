@@ -88,10 +88,12 @@ describe("vision fallback flow", function()
 
     before_each(function()
         saved_vision = Config.options.vision
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Config.options.vision = saved_vision
+        Config.options.assistant_render = "grouped"
     end)
 
     it("defers rendering and renders the vision block on transformed delivery (non-vision main model)", function()
@@ -288,6 +290,14 @@ describe("vision fallback flow", function()
 end)
 
 describe("vision history rendering", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
+    after_each(function()
+        Config.options.assistant_render = "grouped"
+    end)
+
     local function setup_history()
         local h = History.new(TAB)
         vim.api.nvim_win_set_buf(0, h:buf())

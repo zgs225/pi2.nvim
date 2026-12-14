@@ -6,6 +6,7 @@
 -- The field is absent on pi < 1.1.0 and in legacy session records — then no
 -- duration text is rendered at all (old-pi behavior is byte-identical).
 
+local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
 
 local TAB = 970
@@ -37,6 +38,14 @@ local function delete(h)
 end
 
 describe("tool execution duration (durationMs)", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
+    after_each(function()
+        Config.options.assistant_render = "grouped"
+    end)
+
     it("shows Took <x.x>s on a block tool when durationMs >= 1000", function()
         local h = History.new(TAB)
         h:on_tool_start("mystery_tool", "b1", {})

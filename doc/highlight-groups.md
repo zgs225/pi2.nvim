@@ -81,6 +81,8 @@ right-aligned `labelDetails.description`, Vim's `menu` column — and keeps that
 | `PiDiffAddSign` | The `+` sign on added diff lines (semantic color from `DiffAdd`) |
 | `PiDiffDeleteSign` | The `-` sign on removed diff lines (semantic color from `DiffDelete`) |
 
+A grouped [run](ui.md#assistant-runs) adds no groups of its own: its summary row reuses `PiToolBorder` for the fold glyph and `PiToolHeader` for the text, and its pinned rows reuse `PiToolError` (failed call) and `PiToolHeader` / `PiToolCall` (the `edit`/`write` name, path and diffstat).
+
 ## Terminal colours in tool output (`PiAnsi*`)
 
 Tool output carrying ANSI SGR sequences is highlighted with **dynamically generated** groups, one per distinct style, named `PiAnsi` plus a canonical encoding of the style — e.g. `PiAnsii1________________` (ANSI palette 1, no attributes) or `PiAnsir255_105_180_______` (24-bit colour). They are the one family in this document that is **not** defined at load time: a group is created the first time a tool result uses that style, and every group is re-resolved on `ColorScheme` so switching themes repaints the colours.
