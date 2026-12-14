@@ -128,16 +128,25 @@ local function stop_timeout(timer)
     end
 end
 
+--- Programmatic handle to dismiss a dialog without answering it.
+--- `close()` is idempotent and silent: the dialog's answer callback is never
+--- invoked (so no extension response is sent for the cancelled request).
+---@class pi.DialogHandle
+---@field close fun()
+
 --- Picker-style select dialog rendered through vim.ui.select, so rendering,
 --- filtering, and keymaps follow the user's picker backend (telescope, snacks,
 --- the built-in picker, ...).
 ---@param opts { title: string, message?: string, options: string[], kind?: string }
 ---@param callback fun(choice: string?)
+---@return pi.DialogHandle
 function M.select(opts, callback)
     local options = opts.options or {}
     if #options == 0 then
         callback(nil)
-        return
+        return {
+            close = function() end,
+        }
     end
 
     local prompt = opts.title or "Select"
@@ -145,10 +154,23 @@ function M.select(opts, callback)
         prompt = prompt .. ": " .. (opts.message:gsub("%s+", " "))
     end
 
+    local closed = false
+    local handle = {
+        close = function()
+            closed = true
+        end,
+    }
     vim.ui.select(options, {
         prompt = prompt,
         kind = opts.kind or "pi-select",
-    }, callback)
+    }, function(choice)
+        if closed then
+            return
+        end
+        closed = true
+        callback(choice)
+    end)
+    return handle
 end
 
 --- Informational dialog with static content.
@@ -226,20 +248,35 @@ end
 --- Confirm dialog rendered as a Yes/No select through vim.ui.select.
 ---@param opts { title: string, message?: string }
 ---@param callback fun(confirmed: boolean)
+---@return pi.DialogHandle
 function M.confirm(opts, callback)
-    M.select({
+    local closed = false
+    local inner = M.select({
         title = opts.title or "Confirm",
         message = opts.message,
         options = { "Yes", "No" },
         kind = "pi-confirm",
     }, function(choice)
+        if closed then
+            return
+        end
+        closed = true
         callback(choice == "Yes")
     end)
+    return {
+        close = function()
+            closed = true
+            if inner and inner.close then
+                inner.close()
+            end
+        end,
+    }
 end
 
 --- Input dialog with editable line.
 ---@param opts { title: string, default?: string, timeout?: integer, on_timeout?: fun(), multiline?: boolean }
 ---@param callback fun(value: string?)
+---@return pi.DialogHandle
 function M.input(opts, callback)
     local default = opts.default or ""
     local lines = vim.split(default, "\n", { plain = true })
@@ -314,6 +351,15 @@ function M.input(opts, callback)
 
     timeout = start_timeout(opts.timeout, expire)
 
+    local function silent_close()
+        if responded then
+            return
+        end
+        responded = true
+        close()
+        restore_insert()
+    end
+
     local function submit()
         local buf_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
         resolve(table.concat(buf_lines, "\n"))
@@ -338,6 +384,10 @@ function M.input(opts, callback)
             resolve(nil)
         end,
     })
+
+    return {
+        close = silent_close,
+    }
 end
 
 return M

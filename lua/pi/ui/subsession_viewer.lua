@@ -1132,6 +1132,27 @@ local function refresh_todos()
     end)
 end
 
+--- A todo refresh is already queued for this tick.
+---@type boolean
+local todo_refresh_pending = false
+
+--- Coalesce todo refreshes to at most one per event-loop tick.
+---
+--- One assistant message can carry several overlapping todo calls, so N
+--- `tool_execution_end` events land in the same tick; each would recompute the
+--- snapshot and repaint the panel. The panel is a snapshot of the final state
+--- anyway, so a single refresh per tick is enough (DESIGN.md §5.5).
+local function schedule_todo_refresh()
+    if todo_refresh_pending then
+        return
+    end
+    todo_refresh_pending = true
+    vim.schedule(function()
+        todo_refresh_pending = false
+        refresh_todos()
+    end)
+end
+
 --- Close the viewer float and clean up resources.
 function M.close()
     viewer_loading = false
@@ -1323,9 +1344,15 @@ local function handle_live_event(session, msg)
         local args = normalize_tool_args(msg.args) or msg.args
         history:on_tool_start(msg.toolName or "tool", msg.toolCallId, args)
     elseif t == "tool_execution_end" then
+        -- I1/I2/I3 come from the History instance itself (this viewer reuses
+        -- `pi.ui.chat.history`, so the concurrent rendering fixes apply here
+        -- unchanged): every block is keyed by `toolCallId` and its footer lands
+        -- in its own range whatever order the ends arrive in.
         history:on_tool_end(msg.toolName or "tool", msg.toolCallId, msg.result, msg.isError)
         if TodoToolUi.is_todo_tool(msg.toolName) then
-            refresh_todos()
+            -- Coalesced: several overlapping todo calls end in one tick and the
+            -- panel only needs the final snapshot.
+            schedule_todo_refresh()
         end
     elseif t == "tool_execution_update" then
         history:on_tool_update(msg.toolName or "tool", msg.toolCallId, msg)

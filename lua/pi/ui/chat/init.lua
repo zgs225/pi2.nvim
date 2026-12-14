@@ -2284,6 +2284,14 @@ function Chat:on_message_start(msg)
             self:_remove_flushed_queue_entry(text)
         end
     elseif message.role == "assistant" then
+        -- Pre-existing message-boundary reset, unchanged by parallel tool
+        -- calls (pinned by tests/parallel_tools_wiring_spec.lua): the next
+        -- assistant message opens its own block, so its first text delta —
+        -- e.g. continuation prose after the previous message's tool blocks —
+        -- gets a header of its own. `_assistant_tool_only_header_rendered` is
+        -- deliberately NOT reset here: it latches "the header above this run
+        -- of tool blocks is already drawn", so consecutive tool-only messages
+        -- keep sharing one header.
         self._assistant_block_open = false
         self._assistant_message_header_rendered = false
         self._assistant_message_timestamp = message.timestamp
@@ -2517,6 +2525,9 @@ end
 ---@param tool_call_id string
 ---@param tool_input? table
 function Chat:on_tool_start(tool_name, tool_call_id, tool_input)
+    -- I1: nothing here is keyed by "the current tool" — N overlapping starts in
+    -- one message just render N rows; only the header is a once-per-run latch
+    -- (pre-existing behaviour, pinned by tests/parallel_tools_wiring_spec.lua).
     if not self._assistant_message_header_rendered and not self._assistant_tool_only_header_rendered then
         self:_ensure_assistant_block_open()
         self._assistant_tool_only_header_rendered = true
