@@ -229,7 +229,10 @@ message of the same turn continues under it with no second label (see
 `assistant_render` decides how a turn's assistant messages are laid out.
 
 - `"grouped"` (default) — one agent label per turn, and every maximal run of consecutive thinking
-  blocks and tool calls between two prose runs becomes **one summary row**:
+  blocks and tool calls between two prose runs becomes **one summary row**. A run spans
+  assistant-message boundaries within a turn: consecutive assistant messages carrying only thinking
+  and tool calls merge into one run, and a replayed or resumed session groups them exactly like a
+  live one:
 
   ```
   ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
@@ -240,7 +243,12 @@ message of the same turn continues under it with no second label (see
   The row reads fold glyph, `labels.thinking`, then the parts that have something to say: `N steps`
   (thinking blocks + tool calls), the tool breakdown in first-appearance order with repeats counted
   (`2 reads, grep`), the thought count (`1 thought` / `2 thoughts`), the run's own wall time
-  (`320ms` / `1.2s`) and `N failed`. Failed
+  (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
+  the last tool's end while live; on replay it is derived from the session's recorded timestamps
+  (assistant message start to the last finished tool or assistant message end), not the replay
+  clock, and is omitted when a legacy record carries no timing data. A sub-millisecond span is
+  never rendered as `0ms`, and expanded member tool blocks keep their own `Took …` from recorded
+  `durationMs`. Failed
   calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
   actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
   the summary row (or on a pinned row) expands the run into the original blocks — thinking one-liners
@@ -253,7 +261,7 @@ message of the same turn continues under it with no second label (see
   block on its own rows, nothing combined.
 
 A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
-standalone. The option is read at render time, so a switch applies to the content drawn after it —
+standalone. An assistant-message boundary inside a turn does not end a run. The option is read at render time, so a switch applies to the content drawn after it —
 the history already on screen keeps its layout until it is re-rendered (a resume, a reload, a layout
 toggle).
 

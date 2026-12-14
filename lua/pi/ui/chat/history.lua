@@ -142,6 +142,7 @@ History._stream_flush_ms = 30
 ---@field input? table tool call arguments (tool members)
 ---@field is_error? boolean tool finished as a failure
 ---@field result? table tool result payload, used for the pinned failure row
+---@field started_at? number epoch ms when a replayed tool member started (feeds replay run duration)
 
 --- A maximal run of consecutive thinking/tool events (grouped render, see
 --- `assistant_render`). The buffer holds `[summary row][inner rows...]`; the
@@ -158,7 +159,10 @@ History._stream_flush_ms = 30
 ---@field tool_names string[] tool names in call order (feeds `Tools.run_breakdown`)
 ---@field thoughts integer number of thinking blocks
 ---@field failed integer number of failed tool calls
----@field t0 number? hrtime seconds of the first member
+---@field t0 number? hrtime seconds of the first member (live runs only; nil for replay)
+---@field replay? boolean true for a replayed run: timing derives from assistant message bounds, never hrtime
+---@field start_ms? number earliest epoch ms assistant-message start observed on a replay run
+---@field end_ms? number latest epoch ms assistant-message end observed on a replay run
 ---@field elapsed_ms number run wall time so far, milliseconds
 ---@field members pi.HistoryRunMember[]
 ---@field expanded boolean the member blocks are the visible state
@@ -1289,9 +1293,9 @@ end
 
 --- Format a run's wall time the way tool durations read: `320ms`, `1.2s`.
 ---@param ms number
----@return string? text nil for a zero/unknown duration
+---@return string? text nil for a zero/unknown/sub-millisecond duration
 local function format_run_duration(ms)
-    if type(ms) ~= "number" or ms <= 0 then
+    if not (type(ms) == "number" and ms >= 1 and math.floor(ms) >= 1) then
         return nil
     end
     if ms < 1000 then
@@ -1485,11 +1489,17 @@ end
 
 --- Open (or return) the run that is currently collecting members. Appends the
 --- summary row after exactly one blank line.
+---@param opts? { replay?: boolean }
 ---@return pi.HistoryRun
-function History:_run_open()
+function History:_run_open(opts)
     local open = self._run
     if open and not open.sealed then
         return open
+    end
+    local replay = opts ~= nil and opts.replay == true
+    local t0
+    if not replay then
+        t0 = vim.uv.hrtime() / 1e9
     end
     ---@type pi.HistoryRun
     local run = {
@@ -1498,7 +1508,8 @@ function History:_run_open()
         tool_names = {},
         thoughts = 0,
         failed = 0,
-        t0 = vim.uv.hrtime() / 1e9,
+        t0 = t0,
+        replay = replay or nil,
         elapsed_ms = 0,
         members = {},
         expanded = self._blocks_expanded,
@@ -1528,6 +1539,27 @@ function History:_run_open()
         self._segment_start_row = row
     end
     return run
+end
+
+--- Record replayed timing bounds (assistant message epoch ms) on a replay
+--- run: keep the earliest start and latest end, derive the duration from them,
+--- and refresh the summary row. Never touches hrtime.
+---@param run pi.HistoryRun
+---@param started_at? number epoch ms when the member's assistant message started
+---@param ended_at? number epoch ms when the member's assistant message ended
+function History:_run_note_replay_timing(run, started_at, ended_at)
+    if type(started_at) == "number" then
+        run.start_ms = math.min(run.start_ms or started_at, started_at)
+    end
+    if type(ended_at) == "number" then
+        run.end_ms = math.max(run.end_ms or ended_at, ended_at)
+    end
+    if run.start_ms and run.end_ms and run.end_ms > run.start_ms then
+        run.elapsed_ms = run.end_ms - run.start_ms
+    else
+        run.elapsed_ms = 0
+    end
+    self:_run_render_summary(run)
 end
 
 --- Capture the run's full inner rows + marks and refresh the summary.
@@ -3094,7 +3126,7 @@ function History:on_text_delta(delta)
 end
 
 ---@param done_verb? string
----@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary }
+---@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary, seal_run?: boolean }
 function History:on_agent_end(done_verb, opts)
     self:_seal_stream_text()
     vim.schedule(function()
@@ -3103,7 +3135,9 @@ function History:on_agent_end(done_verb, opts)
             return
         end
         -- Grouped render: the turn's run is closed before the completion line.
-        if self:_grouped() then
+        -- `seal_run = false` (mid-turn replay assistant-message boundary) keeps
+        -- the run open so it can merge with the next assistant message.
+        if self:_grouped() and not (opts and opts.seal_run == false) then
             self:_run_seal()
         end
         -- Agent may stop mid-stream with an open fence. Recompute from the
@@ -4113,7 +4147,10 @@ end
 ---@param tool_name string
 ---@param tool_call_id string
 ---@param tool_input? table
-function History:on_tool_start(tool_name, tool_call_id, tool_input)
+---@param opts? { replay?: boolean, started_at?: number }
+function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
+    local replay = opts ~= nil and opts.replay == true
+    local started_at = opts and opts.started_at
     if type(tool_call_id) == "string" then
         -- Set synchronously so live updates for this tool accumulate before
         -- this scheduled callback creates the block.
@@ -4136,12 +4173,25 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input)
             if is_run_breaker(tool_name) then
                 self:_run_seal()
             else
-                run = self:_run_open()
+                if replay then
+                    run = self:_run_open({ replay = true })
+                else
+                    run = self:_run_open()
+                end
                 member = { type = "tool", name = tool_name, input = tool_input }
+                if replay then
+                    member.started_at = started_at
+                end
                 run.members[#run.members + 1] = member
                 run.steps = run.steps + 1
                 run.tool_names[#run.tool_names + 1] = tool_name
-                run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+                if replay then
+                    if run.replay then
+                        self:_run_note_replay_timing(run, started_at, nil)
+                    end
+                elseif not run.replay then
+                    run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+                end
             end
         end
         local function render()
@@ -4316,7 +4366,10 @@ end
 ---@param tool_call_id string
 ---@param result? table
 ---@param is_error? boolean
-function History:on_tool_end(tool_name, tool_call_id, result, is_error)
+---@param opts? { replay?: boolean, ended_at?: number }
+function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
+    local replay = opts ~= nil and opts.replay == true
+    local ended_at = opts and opts.ended_at
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before closing the block
@@ -4348,7 +4401,15 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
                 end
             end
             run.failed = failed
-            run.elapsed_ms = math.max(0, (vim.uv.hrtime() / 1e9 - (run.t0 or (vim.uv.hrtime() / 1e9))) * 1000)
+            if replay or run.replay then
+                if member and type(member.started_at) == "number" then
+                    self:_run_note_replay_timing(run, member.started_at, ended_at)
+                elseif type(ended_at) == "number" then
+                    self:_run_note_replay_timing(run, nil, ended_at)
+                end
+            else
+                run.elapsed_ms = math.max(0, (vim.uv.hrtime() / 1e9 - (run.t0 or (vim.uv.hrtime() / 1e9))) * 1000)
+            end
         end
         local function render()
             -- pi 1.1.0+ reports the tool's monotonic execution time (ms) on the
@@ -5487,8 +5548,13 @@ function History:on_bash_replay(msg)
     })
 end
 
----@param opts? { unmeasured?: boolean } mark the block as replayed without timing data
+--- `unmeasured` marks a replayed block without timing data; `replay` carries
+--- assistant-message timing bounds (epoch ms).
+---@param opts? { unmeasured?: boolean, replay?: boolean, started_at?: number, ended_at?: number }
 function History:on_thinking_start(opts)
+    local replay = opts ~= nil and opts.replay == true
+    local started_at = opts and opts.started_at
+    local ended_at = opts and opts.ended_at
     -- Set synchronously so thinking deltas accumulate (and on_thinking_end's
     -- fast path stays correct) before this scheduled callback runs. The
     -- generation tags queued deltas with their block so back-to-back
@@ -5514,11 +5580,21 @@ function History:on_thinking_start(opts)
         -- Grouped render: the thinking block is a run member.
         local run ---@type pi.HistoryRun?
         if self:_grouped() then
-            run = self:_run_open()
+            if replay then
+                run = self:_run_open({ replay = true })
+            else
+                run = self:_run_open()
+            end
             run.steps = run.steps + 1
             run.thoughts = run.thoughts + 1
             run.members[#run.members + 1] = { type = "thinking" }
-            run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+            if replay then
+                if run.replay then
+                    self:_run_note_replay_timing(run, started_at, ended_at)
+                end
+            elseif not run.replay then
+                run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+            end
             self._active_thinking_run = run
         end
         local function render()

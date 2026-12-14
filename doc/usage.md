@@ -967,12 +967,12 @@ Both tests pass now. The middleware rejects expired refresh tokens with a 401.
 
 ### The summary row
 
-A **run** is a maximal stretch of consecutive thinking blocks and tool calls — prose ends one, and so do `ask`, `todo_write`, a direct `!` command and the turn itself. Its summary row is built from the parts that have something to say, in this order:
+A **run** is a maximal stretch of consecutive thinking blocks and tool calls — prose ends one, and so do `ask`, `todo_write`, a direct `!` command and the turn itself. A run spans assistant-message boundaries within a turn: consecutive assistant messages carrying only thinking and tool calls merge into one run, and a resumed or replayed session groups them exactly like a live one. Its summary row is built from the parts that have something to say, in this order:
 
 - `N steps` — thinking blocks plus tool calls in the run.
 - The tool breakdown, in first-appearance order with repeats counted: `2 reads, grep`, `2 bash, edit`. Plural forms are `reads`, `writes`, `edits`, `greps`, `finds`, `ls` and `bash`; a tool without one keeps its own name (`2 codemode`).
 - The thought count: `1 thought`, `2 thoughts`. It counts what the model did even with `show_thinking = false`, which only hides the headers.
-- The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker.
+- The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker. Live, it measures monotonic wall time; on a resumed or replayed session it is derived from the session's recorded timestamps (first assistant message start to the last finished tool or assistant message end) instead of the replay clock. A legacy record with no timing data omits the duration entirely, and a sub-millisecond span is never printed as `0ms`. Expanded member tool blocks still show their own `Took …` from recorded `durationMs`.
 - `N failed` — only when something in the run failed.
 
 ### Pinned rows

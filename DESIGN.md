@@ -234,7 +234,10 @@ first.  · 12s · 58 tok/s
   block per event (the flat waterfall) — the escape hatch for reading a turn's
   machinery block by block.
 - **A run is one row.** A maximal run of consecutive thinking/tool events between
-  prose renders as a single summary row:
+  prose renders as a single summary row. A run spans assistant-message boundaries
+  within a turn — consecutive assistant messages carrying only thinking and tool
+  calls merge into one run — and replay/resume keeps that same maximal-run grouping
+  instead of splitting at a message boundary:
 
   ```
   ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
@@ -246,9 +249,16 @@ first.  · 12s · 58 tok/s
   `PiToolHeader`: `N steps` (thinking blocks + tool calls), the tool breakdown in
   first-appearance order with repeats counted (`2 reads, grep`), the thought count
   (`1 thought` / `2 thoughts`), the run's own wall time (`320ms` / `1.2s`) and
-  `N failed`. A part that would say
-  nothing is omitted; no part is padded to make rows uniform. No new colours: the
-  run row is a tool header that happens to count, not a fifth voice.
+  `N failed`. A live run measures monotonic wall time from its first member's start
+  to its last tool's end; a replayed run derives the same span from the session's
+  recorded timestamps (assistant message start → last finished tool or assistant
+  message end) rather than the replay clock. A run with no recorded timing — a
+  legacy session record — omits the duration, just like a thinking/tool block
+  without `durationMs`, and a sub-millisecond span is never rendered as `0ms`.
+  Expanded member tool blocks still show their own `Took …` from recorded
+  `durationMs`. A part that would say nothing is omitted; no part is padded to make
+  rows uniform. No new colours: the run row is a tool header that happens to count,
+  not a fifth voice.
 - **What can be acted on is pinned.** Under the summary, one row per failed call
   (`PiToolError`: the call, then the result's first actionable line) and per
   `edit` / `write` (`PiToolHeader` name, `PiToolCall` path and `+N -M` diffstat) —

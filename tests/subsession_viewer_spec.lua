@@ -154,6 +154,75 @@ describe("pi.ui.subsession_viewer", function()
         pcall(vim.api.nvim_buf_delete, buf, { force = true })
     end)
 
+    it("merges replayed assistant messages into one grouped run with derived duration", function()
+        Config.options.assistant_render = "grouped"
+        local h = History.new(-998)
+        local BASE = 1750000000000
+        local T1 = BASE
+        local T2 = BASE + 20000
+        local messages = {
+            { role = "user", content = "Run the checks.", timestamp = BASE - 5000 },
+            {
+                role = "assistant",
+                timestamp = T1,
+                durationMs = 12000,
+                content = {
+                    { type = "thinking", thinking = "first thought" },
+                    {
+                        type = "toolCall",
+                        toolCallId = "call_1",
+                        toolName = "bash",
+                        arguments = { command = "first command --one" },
+                    },
+                },
+            },
+            {
+                role = "toolResult",
+                toolCallId = "call_1",
+                toolName = "bash",
+                content = "ok one",
+                isError = false,
+                timestamp = BASE + 14000,
+            },
+            {
+                role = "assistant",
+                timestamp = T2,
+                durationMs = 8000,
+                content = {
+                    { type = "thinking", thinking = "second thought" },
+                    {
+                        type = "toolCall",
+                        toolCallId = "call_2",
+                        toolName = "bash",
+                        arguments = { command = "second command --two" },
+                    },
+                },
+            },
+            {
+                role = "toolResult",
+                toolCallId = "call_2",
+                toolName = "bash",
+                content = "ok two",
+                isError = false,
+                timestamp = BASE + 35400,
+            },
+        }
+
+        Viewer._replay(h, messages)
+        pump(200)
+
+        assert.are.equal(1, #h._runs, "viewer replay merges the two assistant messages into one run")
+        local text = table.concat(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false), "\n")
+        assert.is_truthy(
+            text:find("4 steps · 2 bash · 2 thoughts · 35.4s", 1, true),
+            "viewer replay derives the run duration, got:\n" .. text
+        )
+        assert.is_nil(text:find("0ms", 1, true), "viewer replay never renders 0ms")
+
+        h:clear()
+        pcall(vim.api.nvim_buf_delete, h:buf(), { force = true })
+    end)
+
     it("opens dormant subsession in a centered float with expected title, options, and keymaps", function()
         local child_id = "child-dormant-1"
         local file_path = tmp_dir .. "/dormant.jsonl"

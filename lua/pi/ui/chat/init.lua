@@ -2128,7 +2128,9 @@ end
 ---@param rate? pi.TurnRateSummary Output tokens and decode seconds summed over the
 ---       run's assistant messages; nil when nothing was measured (replay, an
 ---       aborted stream, a provider that reports no usage).
-function Chat:on_agent_end(rate)
+---@param opts? { seal_run?: boolean } `seal_run = false` keeps the grouped run
+---       open across a mid-turn replay assistant-message boundary.
+function Chat:on_agent_end(rate, opts)
     self._streaming = false
     self:_disarm_abort_esc()
     self._assistant_block_open = false
@@ -2165,6 +2167,7 @@ function Chat:on_agent_end(rate)
         force_completion = force_completion,
         stop_reason = stop_reason,
         rate = rate,
+        seal_run = opts and opts.seal_run,
     })
     self:set_status(nil)
 
@@ -2518,20 +2521,22 @@ end
 ---@param tool_name string
 ---@param tool_call_id string
 ---@param tool_input? table
-function Chat:on_tool_start(tool_name, tool_call_id, tool_input)
+---@param opts? { replay?: boolean, started_at?: number }
+function Chat:on_tool_start(tool_name, tool_call_id, tool_input, opts)
     if not self._assistant_message_header_rendered and not self._assistant_tool_only_header_rendered then
         self:_ensure_assistant_block_open()
         self._assistant_tool_only_header_rendered = true
     end
-    self._history:on_tool_start(tool_name, tool_call_id, tool_input)
+    self._history:on_tool_start(tool_name, tool_call_id, tool_input, opts)
 end
 
 ---@param tool_name string
 ---@param tool_call_id string
 ---@param result? table
 ---@param is_error? boolean
-function Chat:on_tool_end(tool_name, tool_call_id, result, is_error)
-    self._history:on_tool_end(tool_name, tool_call_id, result, is_error)
+---@param opts? { replay?: boolean, ended_at?: number }
+function Chat:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
+    self._history:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
     -- A tool may have written files, so the worktree badge's dirty/ahead state
     -- is stale now. Debounced: a turn runs many tools.
     self:_schedule_worktree_refresh()
@@ -2544,7 +2549,7 @@ function Chat:on_tool_update(tool_name, tool_call_id, msg)
     self._history:on_tool_update(tool_name, tool_call_id, msg)
 end
 
----@param opts? { unmeasured?: boolean }
+---@param opts? { unmeasured?: boolean, replay?: boolean, started_at?: number, ended_at?: number }
 function Chat:on_thinking_start(opts)
     self._history:on_thinking_start(opts)
 end

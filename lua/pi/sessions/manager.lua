@@ -2614,6 +2614,11 @@ local function replay_messages(session, messages)
             -- Replay thinking as a single block (session files store at most
             -- one thinking part per assistant message).
             local thinking_text = table.concat(thinking_parts, "\n")
+            -- Replay carries the persisted message timing so grouped rendering can
+            -- place blocks on the original timeline; `replay = true` marks these
+            -- events as reconstructed rather than live (no spinner/duration ticking).
+            local started_at = tonumber(msg.timestamp)
+            local ended_at = (started_at and type(msg.durationMs) == "number") and (started_at + msg.durationMs) or nil
             if text ~= "" or #tool_calls > 0 or thinking_text ~= "" then
                 -- Suppress agent header for tool-only continuation turns:
                 -- if previous turn was tool-only and this turn is also tool-only,
@@ -2623,14 +2628,23 @@ local function replay_messages(session, messages)
                 local tool_only = text == "" and #tool_calls > 0 and thinking_text == ""
                 if not (tool_only and pending_agent_end) then
                     if pending_agent_end then
-                        session.chat:on_agent_end()
+                        -- Mid-turn replay boundary: live fires agent_end only once
+                        -- per prompt, so suppress the seal here (the real end comes
+                        -- at the true turn boundary or the final flush).
+                        session.chat:on_agent_end(nil, { seal_run = false })
                         pending_agent_end = false
                     end
                     session.chat:on_agent_start(msg.timestamp)
                 end
                 if thinking_text ~= "" then
-                    -- Replayed blocks have no timing data; don't fabricate a duration.
-                    session.chat:on_thinking_start({ unmeasured = true })
+                    -- Replayed blocks keep their replay timing flags so the history
+                    -- renders them unmeasured but anchored at the message's start/end.
+                    session.chat:on_thinking_start({
+                        unmeasured = true,
+                        replay = true,
+                        started_at = started_at,
+                        ended_at = ended_at,
+                    })
                     session.chat:on_thinking_delta(thinking_text)
                     session.chat:on_thinking_end()
                 end
@@ -2640,7 +2654,9 @@ local function replay_messages(session, messages)
                 -- Don't call on_agent_end yet — tool results follow as separate messages.
                 -- Store pending tool calls so on_tool_end can fire before on_agent_end.
                 for _, tc in ipairs(tool_calls) do
-                    session.chat:on_tool_start(tc.name, tc.id, tc.args)
+                    -- Replay passes the assistant message's start so the tool block
+                    -- can be ordered against the replayed timeline like live.
+                    session.chat:on_tool_start(tc.name, tc.id, tc.args, { replay = true, started_at = started_at })
                     if tc.args then
                         tool_call_args[tc.id] = tc.args
                     end
@@ -2662,8 +2678,12 @@ local function replay_messages(session, messages)
             local tool_call_id = msg.toolCallId or msg.toolUseId or ""
             local tool_name = msg.toolName or "tool"
             local is_error = msg.isError == true
-            -- msg itself has .content, matching what on_tool_end expects as result
-            session.chat:on_tool_end(tool_name, tool_call_id, msg, is_error)
+            -- msg itself has .content, matching what on_tool_end expects as result.
+            -- Replay passes the toolResult timestamp as the completion time.
+            session.chat:on_tool_end(tool_name, tool_call_id, msg, is_error, {
+                replay = true,
+                ended_at = tonumber(msg.timestamp),
+            })
             update_todo_mirror(session, tool_name, msg)
             -- Track files changed by edit/write tools during replay.
             local tc_args = not is_error and tool_call_args[tool_call_id]
