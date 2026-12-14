@@ -21,6 +21,9 @@
 #   make check   — static gates: LuaJIT parse (G24) + docs sync; `check-selftest`
 #                  proves each gate can still fail. Needs `luajit` (mise install)
 #                  and python3; see .mise.toml.
+#   make gui-selftest — the GUI harness (`.agents/skills/develop/scripts/
+#                  gui_harness.sh`) proven able to fail: stub `nvim`/`maim`, no X,
+#                  no editor. Not part of `make check`'s budget; CI runs it too.
 #   make e2e     — run headless end-to-end scripts (tests/*_e2e.lua). Runs EVERY
 #                  script, prints each one's exit code, and fails only at the end:
 #                  a first-failure abort hid a broken assertion for a month
@@ -113,7 +116,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
+.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -361,6 +364,16 @@ check-selftest:
 
 check-list:
 	$(PYTHON_BIN) -m scripts.checks --list
+
+# The GUI harness (`.agents/skills/develop/scripts/gui_harness.sh`) is the code
+# that decides whether a real pixel run is green, so it needs negative controls
+# of its own: `gui-selftest` drives the REAL harness with stub `nvim`/`maim` (no
+# X server, no editor, no network) and fails unless every scenario — dead RPC,
+# zero assertions, wait timeout, capture error, blank/torn frame, negative
+# control — is reported the way the contract says (Gitea #141, B1). Kept out of
+# `make check`'s one-second budget; CI runs it right after `check-selftest`.
+gui-selftest:
+	bash .agents/skills/develop/scripts/gui_harness_selftest.sh
 
 # LuaJIT syntax gate alone (G24): the cheapest way to answer "does this load on
 # Neovim stable". The binary is probed first — a build that accepts Lua 5.3

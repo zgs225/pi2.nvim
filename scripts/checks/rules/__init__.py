@@ -11,6 +11,7 @@ from .docs_config import DocsConfig
 from .docs_highlights import DocsHighlights
 from .docs_keymaps import DocsKeymaps
 from .expr_mapping import ExprMapping
+from .gui_isolation import GuiIsolation
 from .parse_luajit import ParseLuajit
 from .skill_inline_pkill import SkillInlinePkill
 from .spec_host_layout import SpecHostLayout
@@ -33,4 +34,5 @@ ALL: list[Check] = [
     DocsKeymaps(),
     DocsApi(),
     SkillInlinePkill(),
+    GuiIsolation(),
 ]
