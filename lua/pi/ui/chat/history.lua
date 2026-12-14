@@ -12,6 +12,7 @@
 ---@field _status_text string?
 ---@field _status_start_time number?
 ---@field _status_listener fun(model: pi.StatusLineBusy?)? Pushes the busy display model to the prompt statusline
+---@field _status_tools integer? last `tools` count pushed in the busy model (nil for 0/1)
 ---@field _queue_listener fun(count: integer)? Pushes the pending queue count to the prompt statusline
 ---@field _spinner_frames string[]
 ---@field _spinner_rate integer
@@ -22,8 +23,9 @@
 ---@field _agent_start_time number?
 ---@field _show_thinking boolean
 ---@field _is_thinking boolean
----@field _needs_separator boolean
----@field _needs_breathing_line boolean
+---@field _needs_separator boolean (dead: written by legacy renderers, never read)
+---@field _needs_breathing_line boolean last-event hint that the buffer ends on a structural block's tail row
+---@field _tool_seq integer monotonic tool-block emission sequence (start arrival order)
 ---@field _thinking_accum pi.ThinkingAccum?
 ---@field _thinking_blocks pi.ThinkingBlock[]
 ---@field _tool_blocks table<string, pi.ToolBlock>
@@ -55,7 +57,7 @@
 ---@field _realign_pending boolean a realign pass is already queued for the next tick
 ---@field _realign_aucmd? integer WinResized/VimResized watcher (created with the first right-aligned block)
 ---@field _entries pi.HistoryEntry[] rendered messages in append order (copy source)
----@field _text_batches string[][] sealed/open text-delta batches, one per structural boundary
+---@field _text_batches pi.TextBatch[] sealed/open text-delta batches, one per structural boundary
 ---@field _structural_inflight integer structural dispatches whose callback has not run yet
 ---@field _pending_thinking table<integer, string[]> coalesced thinking deltas awaiting flush, keyed by block generation
 ---@field _pending_bash table<string, string[]> coalesced bash output chunks by block id
@@ -84,6 +86,10 @@ History._stream_flush_ms = 30
 ---@field rows string[][] data rows, each a list of cell texts
 ---@field widths integer[] display width per column
 
+---@class pi.TextBatch
+---@field deltas string[] coalesced text deltas in this batch
+---@field anchor? integer extmark id captured at seal time, cleared on pop
+
 ---@class pi.ToolBlock
 ---@field tool_name string
 ---@field icon_extmark integer
@@ -94,7 +100,9 @@ History._stream_flush_ms = 30
 ---@field spinner_extmark? integer marks spinner virt_text on header
 ---@field tail_extmark? integer marks last row of block after on_start; used for positional insertion in on_tool_end
 ---@field live_update_extmark? integer marks first row of live partial output
----@field live_update_line_count? integer number of live partial output rows
+---@field live_update_end_extmark? integer zero-width mark at the exclusive end of the live region (the region is anchored by extmarks, never by a remembered row count)
+---@field live_update_line_count? integer number of live partial output rows (kept for diagnostics only; never used to bound a deletion)
+---@field seq? integer emission sequence (1-based, `tool_execution_start` arrival order); rows render in this order and completion order never moves one
 ---@field output_extmark? integer
 ---@field end_extmark? integer
 ---@field end_hl_group? string highlight applied to the block's end/border row
@@ -568,6 +576,7 @@ function History.new(tab)
     self._status_text = nil
     self._status_start_time = nil
     self._status_listener = nil
+    self._status_tools = nil
     self._queue_listener = nil
     self._spinner_index = 1
     self._spinner_timer = nil
@@ -582,6 +591,7 @@ function History.new(tab)
     self._thinking_accum = nil
     self._thinking_blocks = {}
     self._tool_blocks = {}
+    self._tool_seq = 0
     self._bash_blocks = {}
     self._bash_replay_counter = 0
     self._compaction_blocks = {}
@@ -615,7 +625,7 @@ function History.new(tab)
     self._realign_pending = false
     self._realign_aucmd = nil
     self._entries = {}
-    self._text_batches = { {} } -- invariant: always ends with one open batch
+    self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
     self._structural_inflight = 0
     self._pending_thinking = {}
     self._pending_bash = {}
@@ -1182,6 +1192,7 @@ function History:_emit_status()
         return
     end
     if not self._status_text then
+        self._status_tools = nil
         listener(nil)
         return
     end
@@ -1194,12 +1205,64 @@ function History:_emit_status()
             elapsed = " " .. secs .. "s"
         end
     end
+    -- Concurrent tool calls (design Q2): the statusline shows the number of
+    -- blocks still running, but only from N = 2 on. A lone tool is the normal
+    -- case — a suffix there is noise, and keeping it off leaves every N=1 row
+    -- (screenshots, snapshots, existing specs) byte-identical.
+    local running = self:running_tool_count()
+    local tools = running >= 2 and running or nil
+    self._status_tools = tools
     listener({
         frame = self._spinner_frames[self._spinner_index],
         text = self._status_text,
         elapsed = elapsed,
         thinking = self._is_thinking,
+        tools = tools,
     })
+end
+
+--- Re-emit the busy model when a tool start/end changes the displayed
+--- `· N tools` suffix while a status text is present. Count changes that keep
+--- the suffix hidden (0↔1) or unchanged do not trigger a full statusline
+--- render; the next spinner tick still updates the frame.
+function History:_sync_status_tools()
+    if not self._status_text or not self._status_listener then
+        return
+    end
+    local running = self:running_tool_count()
+    local tools = running >= 2 and running or nil
+    if tools == self._status_tools then
+        return
+    end
+    self:_emit_status()
+end
+
+--- Number of tool blocks that started but have not ended yet.
+---
+--- Drives the spinner lifecycle (the animation must keep ticking while any
+--- block is unfinished, even when the status text was cleared mid-run) and the
+--- statusline's `N tools` indicator. Inline blocks count too: they are rows of
+--- the same emission sequence and their end releases them.
+---@return integer
+function History:running_tool_count()
+    local running = 0
+    for _, block in pairs(self._tool_blocks) do
+        if not block.finished then
+            running = running + 1
+        end
+    end
+    return running
+end
+
+--- Take the next emission sequence number for a tool block.
+---
+--- I2 (DESIGN.md §5.1): rows render in emission order, so the sequence is taken
+--- at *dispatch* time — `tool_execution_start` arrival order — never at
+--- callback time and never from completion order.
+---@return integer
+function History:_next_tool_seq()
+    self._tool_seq = self._tool_seq + 1
+    return self._tool_seq
 end
 
 --- Push the pending queue count to the statusline listener.
@@ -1247,10 +1310,58 @@ end
 -- block (the first text chunk landed above the agent label).
 -- ---------------------------------------------------------------------------
 
---- Append a coalesced text batch to the buffer, applying the stream-position
---- transforms (first-delta newline strip, post-tool breathing line).
+--- Whether row `row` is the tail of a structural block: a blank
+--- footer/margin, or a row a block anchors (a finished block's footer row, a
+--- running block's inline row, a bash block's footer).
+---
+--- Reads the buffer, not the last event: the answer must describe the row the
+--- next text lands under, so a stale `_needs_breathing_line` hint (left over
+--- from before another block's rows landed) cannot splice a newline into
+--- ordinary text.
+---@param row integer 0-indexed
+---@return boolean
+function History:_text_follows_block_tail_at(row)
+    if row < 0 then
+        return false
+    end
+    local line = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1]
+    if line == nil then
+        return false
+    end
+    if line == "" then
+        return true
+    end
+    local function anchor_row(extmark)
+        if not extmark then
+            return -1
+        end
+        return vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, extmark, {})[1] or -1
+    end
+    for _, blk in pairs(self._tool_blocks) do
+        if anchor_row(blk.end_extmark) == row then
+            return true
+        end
+        if blk.inline and anchor_row(blk.icon_extmark) == row then
+            return true
+        end
+    end
+    for _, blk in pairs(self._bash_blocks) do
+        if anchor_row(blk.end_extmark) == row then
+            return true
+        end
+    end
+    return false
+end
+
+--- Whether the last content row is the tail of a structural block.
+---@return boolean
+function History:_text_follows_block_tail()
+    return self:_text_follows_block_tail_at(self:_content_end_row())
+end
+
 ---@param delta string
-function History:_render_text_deltas(delta)
+---@param row integer? insertion row (nil = append at the buffer end)
+function History:_render_stream_text(delta, row)
     if self._first_delta then
         self._first_delta = false
         delta = delta:gsub("^\n+", "")
@@ -1258,43 +1369,155 @@ function History:_render_text_deltas(delta)
             return
         end
     end
-    self._last_was_inline = false
-    -- After a tool block, prepend a newline so the blank footer line
-    -- becomes breathing room and text starts on a fresh line.
+    -- After a tool/thinking block the buffer ends on the block's tail row (a
+    -- blank footer/margin, or an error footer / inline row). Prepend a newline
+    -- so that row becomes the separator and the text starts on a fresh line.
+    --
+    -- `_needs_breathing_line` is the last-event hint, but the decision is
+    -- validated against the row the text actually lands on: with concurrent
+    -- blocks the hint can still be true when the adjacent row is already plain
+    -- text (or a row the block no longer owns), and splicing a newline into
+    -- text would show as a stray blank. Both conditions must hold.
     if self._needs_breathing_line then
         self._needs_breathing_line = false
-        delta = "\n" .. delta
+        local check_row = row and (row - 1) or self:_content_end_row()
+        if self:_text_follows_block_tail_at(check_row) then
+            delta = "\n" .. delta
+        end
     end
     if self._agent_text_chunks then
         self._agent_text_chunks[#self._agent_text_chunks + 1] = delta
     end
-    if delta ~= "" then
-        self:_append_text(delta)
+    if delta == "" then
+        return
     end
+    if row == nil or row >= self:_content_end_row() + 1 then
+        self:_append_text(delta)
+    else
+        self:_insert_stream_text_at(row, delta)
+    end
+end
+
+--- Insert streamed text at an anchored row that sits before rows rendered
+--- after the batch was sealed. Mirrors `_append_text`'s line-joining rule:
+--- the first chunk appends to the preceding line, remaining lines are
+--- inserted at `row`.
+---@param row integer 0-indexed insertion row
+---@param delta string
+function History:_insert_stream_text_at(row, delta)
+    local lines = vim.split(delta, "\n", { plain = true })
+    if #lines == 0 then
+        return
+    end
+    self:_with_modifiable(function()
+        if row > 0 then
+            local prev = row - 1
+            local cur = vim.api.nvim_buf_get_lines(self._buf, prev, prev + 1, false)[1] or ""
+            if lines[1] ~= "" then
+                vim.api.nvim_buf_set_text(self._buf, prev, #cur, prev, #cur, { lines[1] })
+            end
+            if #lines > 1 then
+                local rest = {}
+                for i = 2, #lines do
+                    rest[#rest + 1] = lines[i]
+                end
+                vim.api.nvim_buf_set_lines(self._buf, row, row, false, rest)
+            end
+        else
+            vim.api.nvim_buf_set_lines(self._buf, 0, 0, false, lines)
+        end
+    end)
+    self:_update_status_extmark()
+    self:_maybe_scroll()
+end
+
+--- Append a coalesced text batch to the buffer, applying the stream-position
+--- transforms (first-delta newline strip, post-tool breathing line).
+---@param delta string
+function History:_render_text_deltas(delta)
+    self:_render_stream_text(delta, nil)
+end
+
+--- Render a coalesced text batch at the anchor captured when the batch was
+--- sealed: the row where the text was emitted, not wherever the buffer ends
+--- when its delayed structural callback finally pops it.
+---@param delta string
+---@param row integer 0-indexed insertion row from the batch anchor
+function History:_render_text_deltas_at(delta, row)
+    self:_render_stream_text(delta, row)
+end
+
+--- Current content-end insertion row (exclusive of the pending-queue block).
+---@return integer
+function History:_text_emission_row()
+    if self._pending_block_extmark then
+        local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._pending_block_extmark, {})
+        if pos and pos[1] then
+            return pos[1]
+        end
+    end
+    return vim.api.nvim_buf_line_count(self._buf)
 end
 
 --- Seal the current text batch at a structural dispatch. Synchronous by
 --- design: the seal shares the dispatch timeline, so the batch a structural
 --- callback later pops is exactly the text that preceded its event.
+---
+--- The seal also captures the batch's emission row as an extmark anchor. If
+--- earlier structural callbacks were already in flight, the anchor has right
+--- gravity so it tracks past their appended rows; with no such backlog it has
+--- left gravity, staying above any rows a later structural pass renders ahead
+--- of the drain (design §5.3 item 4). A lost anchor falls back to buffer end.
 function History:_seal_stream_text()
-    self._text_batches[#self._text_batches + 1] = {}
+    local batches = self._text_batches
+    local open = batches[#batches]
+    if not open then
+        open = { deltas = {} }
+        batches[#batches + 1] = open
+    end
+    if self._buf and vim.api.nvim_buf_is_valid(self._buf) and open.anchor == nil then
+        local row = self:_text_emission_row()
+        local ok, id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, 0, {
+            right_gravity = self._structural_inflight > 0,
+        })
+        if ok then
+            open.anchor = id
+        end
+    end
+    batches[#batches + 1] = { deltas = {} }
     self._structural_inflight = self._structural_inflight + 1
 end
 
 --- Pop and render the batch sealed at this callback's dispatch. Every sealed
 --- dispatch pops exactly once (keeping seals and callbacks FIFO-aligned), so
 --- structural callbacks pop unconditionally at their top — even on early
---- returns.
+--- returns. The batch is inserted at its seal-time anchor; only an invalid
+--- anchor falls back to the buffer end.
 function History:_pop_text_batch()
     self._structural_inflight = math.max(0, self._structural_inflight - 1)
     local batch = table.remove(self._text_batches, 1)
-    if not batch or #batch == 0 then
+    if not batch then
         return
     end
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
-    self:_render_text_deltas(table.concat(batch))
+    local anchor = batch.anchor
+    local row
+    if anchor then
+        row = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, anchor, {})[1]
+        pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, anchor)
+    end
+    local deltas = batch.deltas
+    if #deltas == 0 then
+        return
+    end
+    local text = table.concat(deltas)
+    if row then
+        self:_render_text_deltas_at(text, row)
+    else
+        self:_render_text_deltas(text)
+    end
 end
 
 --- Timer-side text drain. Only safe while no structural callback is in
@@ -1308,13 +1531,13 @@ function History:_flush_stream_text()
         return
     end
     -- Keep the always-open tail batch invariant (see above).
-    self._text_batches = { {} }
-    local flat = batches[1]
-    if #batches > 1 then
-        flat = {}
-        for _, batch in ipairs(batches) do
-            vim.list_extend(flat, batch)
+    self._text_batches = { { deltas = {} } }
+    local flat = {}
+    for _, batch in ipairs(batches) do
+        if batch.anchor and self._buf and vim.api.nvim_buf_is_valid(self._buf) then
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, batch.anchor)
         end
+        vim.list_extend(flat, batch.deltas)
     end
     if #flat == 0 then
         return
@@ -1328,7 +1551,7 @@ end
 ---@return boolean
 function History:_has_deferred_stream()
     for _, batch in ipairs(self._text_batches) do
-        if #batch > 0 then
+        if #batch.deltas > 0 then
             return true
         end
     end
@@ -1374,7 +1597,7 @@ end
 --- _pop_text_batch instead, keeping FIFO alignment).
 function History:_flush_stream()
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
-        self._text_batches = { {} }
+        self._text_batches = { { deltas = {} } }
         self._pending_thinking = {}
         self._pending_bash = {}
         self._pending_tool_updates = {}
@@ -1761,46 +1984,72 @@ function History:set_status(status, start_time)
             self._spinner_timer:close()
             self._spinner_timer = nil
         end
-
-        if text then
-            self._spinner_timer = assert(vim.uv.new_timer())
-            self._spinner_timer:start(
-                self._spinner_rate,
-                self._spinner_rate,
-                vim.schedule_wrap(function()
-                    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
-                        -- The buffer was wiped while the run was busy: stop the
-                        -- timer, otherwise it would keep ticking (and re-arm)
-                        -- forever on a dead buffer.
-                        if self._spinner_timer then
-                            self._spinner_timer:stop()
-                            self._spinner_timer:close()
-                            self._spinner_timer = nil
-                        end
-                        return
-                    end
-                    self._spinner_index = self._spinner_index % #self._spinner_frames + 1
-                    if self._status_text then
-                        self:_emit_status()
-                    end
-                    -- Animate tool header spinners
-                    local frame = self._spinner_frames[self._spinner_index]
-                    for _, blk in pairs(self._tool_blocks) do
-                        if blk.spinner_extmark and not blk.finished then
-                            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, blk.spinner_extmark, {})
-                            if pos[1] then
-                                vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], pos[2] or 0, {
-                                    id = blk.spinner_extmark,
-                                    virt_text = { { "  " .. frame, "PiToolRunning" } },
-                                    virt_text_pos = "inline",
-                                })
-                            end
-                        end
-                    end
-                end)
-            )
-        end
+        self:_sync_spinner_timer()
     end)
+end
+
+--- Re-evaluate the spinner animation timer.
+---
+--- The animation has two independent consumers: the statusline busy text and
+--- every unfinished tool block's header spinner. A mid-run status reset
+--- (compaction, retry) clears `_status_text` while a tool keeps running, so the
+--- condition is "some status text OR some block still unfinished" — never the
+--- text alone, which used to freeze running tool spinners (design §5.3 item 6).
+--- Called from set_status (text/rate changes) and from the tool block
+--- start/end paths (block count changes), so the timer covers both lifetimes.
+function History:_sync_spinner_timer()
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return
+    end
+    local wanted = self._status_text ~= nil or self:running_tool_count() > 0
+    if not wanted then
+        if self._spinner_timer then
+            self._spinner_timer:stop()
+            self._spinner_timer:close()
+            self._spinner_timer = nil
+        end
+        return
+    end
+    if self._spinner_timer then
+        return
+    end
+    local timer = assert(vim.uv.new_timer())
+    self._spinner_timer = timer
+    timer:start(
+        self._spinner_rate,
+        self._spinner_rate,
+        vim.schedule_wrap(function()
+            if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+                -- The buffer was wiped while the run was busy: stop the
+                -- timer, otherwise it would keep ticking (and re-arm)
+                -- forever on a dead buffer.
+                if self._spinner_timer then
+                    self._spinner_timer:stop()
+                    self._spinner_timer:close()
+                    self._spinner_timer = nil
+                end
+                return
+            end
+            self._spinner_index = self._spinner_index % #self._spinner_frames + 1
+            if self._status_text then
+                self:_emit_status()
+            end
+            -- Animate tool header spinners
+            local frame = self._spinner_frames[self._spinner_index]
+            for _, blk in pairs(self._tool_blocks) do
+                if blk.spinner_extmark and not blk.finished then
+                    local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, blk.spinner_extmark, {})
+                    if pos[1] then
+                        vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], pos[2] or 0, {
+                            id = blk.spinner_extmark,
+                            virt_text = { { "  " .. frame, "PiToolRunning" } },
+                            virt_text_pos = "inline",
+                        })
+                    end
+                end
+            end
+        end)
+    )
 end
 
 --- Find and render all markdown tables in the given buffer range.
@@ -2388,7 +2637,6 @@ function History:on_agent_start(timestamp)
         self:_finish_agent_text(table.concat(self._agent_text_chunks or {}))
         self._agent_text_chunks = {}
         self._needs_separator = false
-        self._last_was_inline = false
         self:_pick_spinner()
         local icon = Config.options.labels.agent_response
         local time = timestamp or (os.time() * 1000)
@@ -2445,10 +2693,10 @@ function History:on_text_delta(delta)
     local batches = self._text_batches
     local open = batches[#batches]
     if not open then
-        open = {}
-        batches[1] = open
+        open = { deltas = {} }
+        batches[#batches + 1] = open
     end
-    open[#open + 1] = delta
+    open.deltas[#open.deltas + 1] = delta
     self:_ensure_stream_timer()
 end
 
@@ -3438,6 +3686,10 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input)
         -- this scheduled callback creates the block.
         self._tool_start_pending[tool_call_id] = true
     end
+    -- Emission sequence taken at dispatch time: `tool_execution_start` arrival
+    -- order is the row order (I2). Callback order and completion order never
+    -- move a row.
+    local seq = self:_next_tool_seq()
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before the block
@@ -3447,136 +3699,175 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input)
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
-        self:_begin_conversation_content()
-        self._needs_separator = false
-        self._needs_breathing_line = false
-        local icon = Tools.get_tool_icon(tool_name)
-        local renderer = Tools.get_renderer(tool_name)
-        local use_inline = Tools.is_inline(renderer, tool_input)
-        local display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input))
+        self:_render_tool_start(tool_name, tool_call_id, tool_input, seq)
+    end)
+end
 
-        -- Inline tools render as a single line: indent + icon + display_name + detail
-        if use_inline then
-            local detail = renderer.inline_text and renderer.inline_text(self, tool_input) or nil
-            detail = detail and Tools.flatten_line(detail) or nil
-            local indent = Tools.GLYPHS.INDENT
-            local line = indent .. icon .. " " .. display_name .. (detail and ("  " .. detail) or "")
-
-            -- Skip blank line between consecutive inline tools
-            local need_gap = not self._last_was_inline
-            local last_line = self:_content_end_row()
-            local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
-            local lines = (cur == "" or not need_gap) and { line } or { "", line }
-            local start = self:_append_lines(lines)
-            local row = lines[1] == "" and start + 1 or start
-
-            local icon_start = #indent
-            local detail_start = icon_start + #icon + 1 + #display_name
-            local icon_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, icon_start, {
-                end_col = icon_start + #icon,
-                hl_group = "PiToolHeader",
-            })
-            -- Tool name
-            local name_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, icon_start + #icon, {
-                end_col = detail_start,
-                hl_group = "PiToolHeader",
-            })
-            -- Detail (path etc.) in subdued color
-            local detail_extmark
-            if detail then
-                detail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, detail_start + 2, {
-                    end_col = #line,
-                    hl_group = "PiToolCall",
-                })
+--- Whether the last content row is an inline tool row.
+---
+--- Gap decisions read the row, not the last event: with concurrent blocks the
+--- previously-emitted inline row can be buried under another block's rows, and
+--- an event flag would then be describing a row that is no longer adjacent.
+---@return boolean
+function History:_last_row_is_inline_tool()
+    local row = self:_content_end_row()
+    for _, block in pairs(self._tool_blocks) do
+        if block.inline and block.icon_extmark then
+            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
+            if pos and pos[1] == row then
+                return true
             end
-
-            if tool_call_id then
-                self._tool_blocks[tool_call_id] = {
-                    tool_name = tool_name,
-                    icon_extmark = icon_extmark,
-                    name_extmark = name_extmark,
-                    detail_extmark = detail_extmark,
-                    -- The row's name is fixed; only the detail span after it can
-                    -- be revised once the result lands (inline_result_text).
-                    inline_detail = detail,
-                    inline_detail_start = detail_start,
-                    tool_input = tool_input,
-                    inline = true,
-                }
-            end
-
-            self._last_was_inline = true
-            self:_update_status_extmark()
-            self:_maybe_scroll()
-            return
         end
+    end
+    return false
+end
 
-        self._last_was_inline = false
+--- Render a tool block at the buffer end (header row, body, block registration).
+---
+--- The synchronous half of `on_tool_start`, also used by `on_tool_end` to
+--- synthesize a minimal block for a tool call whose start was never seen (Q3).
+---@param tool_name string
+---@param tool_call_id string
+---@param tool_input? table
+---@param seq integer emission sequence of this block
+---@param defer_tools_sync? boolean skip the busy-model update until the caller finishes a synthesized end
+function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, defer_tools_sync)
+    self:_begin_conversation_content()
+    self._needs_separator = false
+    self._needs_breathing_line = false
+    local icon = Tools.get_tool_icon(tool_name)
+    local renderer = Tools.get_renderer(tool_name)
+    local use_inline = Tools.is_inline(renderer, tool_input)
+    local display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input))
 
-        -- Standard multi-line tool block
-        local fold = Tools.GLYPHS.FOLD_OPEN
-        -- Tool summary after the name (inline_text): only dispatch defines one
-        -- among block renderers today, so other headers stay byte-identical.
+    -- Inline tools render as a single line: indent + icon + display_name + detail
+    if use_inline then
         local detail = renderer.inline_text and renderer.inline_text(self, tool_input) or nil
         detail = detail and Tools.flatten_line(detail) or nil
-        local header = fold .. icon .. " " .. display_name .. (detail and ("  " .. detail) or "")
-        local name_end = #fold + #icon + 1 + #display_name
+        local indent = Tools.GLYPHS.INDENT
+        local line = indent .. icon .. " " .. display_name .. (detail and ("  " .. detail) or "")
 
+        -- Skip blank line between consecutive inline tools
+        local need_gap = not self:_last_row_is_inline_tool()
         local last_line = self:_content_end_row()
         local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
-        -- Ensure exactly one blank line before block tool header
-        local lines = cur == "" and { header } or { "", header }
+        local lines = (cur == "" or not need_gap) and { line } or { "", line }
         local start = self:_append_lines(lines)
-        local header_row = lines[1] == "" and start + 1 or start
-        Tools.set_line_bg(self, header_row)
+        local row = lines[1] == "" and start + 1 or start
 
-        local icon_start = #fold
-        -- Fold indicator highlight
-        vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, 0, {
-            end_col = icon_start,
-            hl_group = "PiToolBorder",
-        })
-        local icon_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, icon_start, {
+        local icon_start = #indent
+        local detail_start = icon_start + #icon + 1 + #display_name
+        local icon_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, icon_start, {
             end_col = icon_start + #icon,
             hl_group = "PiToolHeader",
         })
-        vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, icon_start + #icon, {
-            end_col = name_end,
+        -- Tool name
+        local name_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, icon_start + #icon, {
+            end_col = detail_start,
             hl_group = "PiToolHeader",
         })
+        -- Detail (path etc.) in subdued color
+        local detail_extmark
         if detail then
-            vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, name_end + 2, {
-                end_col = #header,
+            detail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, detail_start + 2, {
+                end_col = #line,
                 hl_group = "PiToolCall",
             })
         end
-        -- Spinner virtual text on header (removed on tool end)
-        local spinner_virt = vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, #header, {
-            virt_text = { { "  " .. self._spinner_frames[self._spinner_index], "PiToolRunning" } },
-            virt_text_pos = "inline",
-        })
-
-        if renderer.on_start then
-            renderer.on_start(self, tool_input)
-        end
 
         if tool_call_id then
-            -- tail_extmark marks the last row of the block after on_start.
-            -- on_tool_end uses it to insert output at the right position
-            -- when multiple tools run in parallel.
-            local tail_row = self:_content_end_row()
             self._tool_blocks[tool_call_id] = {
                 tool_name = tool_name,
+                seq = seq,
                 icon_extmark = icon_extmark,
-                spinner_extmark = spinner_virt,
-                tail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, tail_row, 0, {}),
+                name_extmark = name_extmark,
+                detail_extmark = detail_extmark,
+                -- The row's name is fixed; only the detail span after it can
+                -- be revised once the result lands (inline_result_text).
+                inline_detail = detail,
+                inline_detail_start = detail_start,
                 tool_input = tool_input,
-                expanded = true,
+                inline = true,
             }
         end
-        -- Live updates that arrived before the block existed land now.
-        self:_flush_tool_updates()
-    end)
+
+        self:_update_status_extmark()
+        self:_sync_spinner_timer()
+        if not defer_tools_sync then
+            self:_sync_status_tools()
+        end
+        self:_maybe_scroll()
+        return
+    end
+
+    -- Standard multi-line tool block
+    local fold = Tools.GLYPHS.FOLD_OPEN
+    -- Tool summary after the name (inline_text): only dispatch defines one
+    -- among block renderers today, so other headers stay byte-identical.
+    local detail = renderer.inline_text and renderer.inline_text(self, tool_input) or nil
+    detail = detail and Tools.flatten_line(detail) or nil
+    local header = fold .. icon .. " " .. display_name .. (detail and ("  " .. detail) or "")
+    local name_end = #fold + #icon + 1 + #display_name
+
+    local last_line = self:_content_end_row()
+    local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
+    -- Ensure exactly one blank line before block tool header
+    local lines = cur == "" and { header } or { "", header }
+    local start = self:_append_lines(lines)
+    local header_row = lines[1] == "" and start + 1 or start
+    Tools.set_line_bg(self, header_row)
+
+    local icon_start = #fold
+    -- Fold indicator highlight
+    vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, 0, {
+        end_col = icon_start,
+        hl_group = "PiToolBorder",
+    })
+    local icon_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, icon_start, {
+        end_col = icon_start + #icon,
+        hl_group = "PiToolHeader",
+    })
+    vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, icon_start + #icon, {
+        end_col = name_end,
+        hl_group = "PiToolHeader",
+    })
+    if detail then
+        vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, name_end + 2, {
+            end_col = #header,
+            hl_group = "PiToolCall",
+        })
+    end
+    -- Spinner virtual text on header (removed on tool end)
+    local spinner_virt = vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, #header, {
+        virt_text = { { "  " .. self._spinner_frames[self._spinner_index], "PiToolRunning" } },
+        virt_text_pos = "inline",
+    })
+
+    if renderer.on_start then
+        renderer.on_start(self, tool_input)
+    end
+
+    if tool_call_id then
+        -- tail_extmark marks the last row of the block after on_start.
+        -- on_tool_end uses it to insert output at the right position
+        -- when multiple tools run in parallel.
+        local tail_row = self:_content_end_row()
+        self._tool_blocks[tool_call_id] = {
+            tool_name = tool_name,
+            seq = seq,
+            icon_extmark = icon_extmark,
+            spinner_extmark = spinner_virt,
+            tail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, tail_row, 0, {}),
+            tool_input = tool_input,
+            expanded = true,
+        }
+    end
+    self:_sync_spinner_timer()
+    if not defer_tools_sync then
+        self:_sync_status_tools()
+    end
+    -- Live updates that arrived before the block existed land now.
+    self:_flush_tool_updates()
 end
 
 --- Format a tool execution duration for the status line. pi reports integer
@@ -3611,6 +3902,15 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
         if block and block.finished then
             return
         end
+        -- Q3: an end for a call whose start we never saw. Appending its output at
+        -- the buffer end would hang it under whatever block happens to be last —
+        -- the "output under someone else's header" bug. Synthesize the minimal
+        -- block first (same header/icon shape as on_tool_start) and render into
+        -- it, leaving every pre-existing row byte-identical.
+        if not block and type(tool_call_id) == "string" then
+            self:_render_tool_start(tool_name, tool_call_id, nil, self:_next_tool_seq(), true)
+            block = self._tool_blocks[tool_call_id]
+        end
         -- pi 1.1.0+ reports the tool's monotonic execution time (ms) on the
         -- `tool_execution_end` event and on replayed ToolResultMessages.
         -- Absent on pi < 1.1.0 and in legacy session records: nil-safe, no
@@ -3628,6 +3928,10 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
                 pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.spinner_extmark)
                 block.spinner_extmark = nil
             end
+            -- The last block finishing releases the animation timer when no
+            -- status text is holding it.
+            self:_sync_spinner_timer()
+            self:_sync_status_tools()
         end
 
         -- Inline tools: append status indicator to the existing line
@@ -4175,21 +4479,50 @@ function History:_apply_tool_live_update_extmarks(start_row, lines, items)
     end
 end
 
+--- Exclusive end row of a block's live update region.
+---
+--- The region is described by two extmarks (a start mark and a zero-width
+--- left-gravity end boundary), never by a remembered row count: with
+--- concurrent tool calls the neighbours keep inserting rows above and below,
+--- and a blind `start + live_update_line_count` range ate the next block's
+--- rows (DESIGN.md §5.1 I3 / §5.3). A missing or invalid end mark yields no
+--- range at all — a deletion must never reach outside the pair.
+---@param block pi.ToolBlock
+---@param start_row integer? 0-indexed first row of the region
+---@return integer? end_row exclusive end row; nil when there is no usable range
+function History:_tool_live_update_end_row(block, start_row)
+    if not start_row or not block.live_update_end_extmark then
+        return nil
+    end
+    local end_row = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.live_update_end_extmark, {})[1]
+    if not end_row or end_row < start_row then
+        return nil
+    end
+    end_row = math.min(end_row, vim.api.nvim_buf_line_count(self._buf))
+    if end_row <= start_row then
+        return nil
+    end
+    return end_row
+end
+
 ---@param block pi.ToolBlock
 function History:_delete_tool_live_update(block)
-    if not block.live_update_extmark or not block.live_update_line_count then
+    if not block.live_update_extmark then
+        block.live_update_end_extmark = nil
+        block.live_update_line_count = nil
         return
     end
     local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.live_update_extmark, {})
-    block.live_update_extmark = nil
-    local line_count = block.live_update_line_count
-    block.live_update_line_count = nil
     local start_row = pos[1]
-    if not start_row then
-        return
+    local end_row = self:_tool_live_update_end_row(block, start_row)
+    local end_id = block.live_update_end_extmark
+    block.live_update_extmark = nil
+    block.live_update_end_extmark = nil
+    block.live_update_line_count = nil
+    if end_id then
+        pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, end_id)
     end
-    local end_row = start_row + line_count
-    if end_row > vim.api.nvim_buf_line_count(self._buf) then
+    if not start_row or not end_row then
         return
     end
     vim.api.nvim_buf_clear_namespace(self._buf, ns, start_row, end_row)
@@ -4242,23 +4575,42 @@ function History:_apply_tool_update(tool_call_id, msg)
     end
 
     local start_row
-    local old_line_count = block.live_update_line_count
-    if block.live_update_extmark and old_line_count then
+    if block.live_update_extmark and block.live_update_end_extmark then
         local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.live_update_extmark, {})
         start_row = pos[1]
-        if start_row then
-            local end_row = start_row + old_line_count
-            if end_row > vim.api.nvim_buf_line_count(self._buf) then
-                return
-            end
+        local end_row = self:_tool_live_update_end_row(block, start_row)
+        if start_row and end_row then
+            -- Replace exactly this block's live rows: the range comes from the
+            -- anchored boundaries, so a neighbour's rows can never be swept in.
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.live_update_end_extmark)
             vim.api.nvim_buf_clear_namespace(self._buf, ns, start_row, end_row)
             self:_with_modifiable(function()
                 vim.api.nvim_buf_set_lines(self._buf, start_row, end_row, false, lines)
             end)
+        elseif start_row then
+            -- Live region currently holds no rows (e.g. cleared mid-flight):
+            -- grow it from its start anchor.
+            if block.live_update_end_extmark then
+                pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.live_update_end_extmark)
+            end
+            self:_with_modifiable(function()
+                vim.api.nvim_buf_set_lines(self._buf, start_row, start_row, false, lines)
+            end)
         else
             block.live_update_extmark = nil
+            if block.live_update_end_extmark then
+                pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.live_update_end_extmark)
+            end
+            block.live_update_end_extmark = nil
             block.live_update_line_count = nil
         end
+    elseif block.live_update_extmark then
+        -- Start mark without a usable end pair: never use a remembered row
+        -- count to guess the other boundary. Drop the stale state instead.
+        pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.live_update_extmark)
+        block.live_update_extmark = nil
+        block.live_update_end_extmark = nil
+        block.live_update_line_count = nil
     end
 
     if not start_row then
@@ -4275,7 +4627,14 @@ function History:_apply_tool_update(tool_call_id, msg)
         end)
     end
 
+    -- Start mark: default gravity (an insert at its row pushes it down, so the
+    -- region never swallows rows inserted above it). End boundary: zero-width
+    -- with left gravity (an insert exactly at the region end does not extend
+    -- the region).
     block.live_update_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start_row, 0, {})
+    block.live_update_end_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start_row + #lines, 0, {
+        right_gravity = false,
+    })
     block.live_update_line_count = #lines
     self:_apply_tool_live_update_extmarks(start_row, lines, items)
     self:_update_status_extmark()
@@ -4289,16 +4648,21 @@ end
 --- mirroring TUI behaviour that closes out hanging tool blocks.
 ---@param error_message string
 function History:mark_pending_tools_errored(error_message)
-    ---@type { id: string, name: string }[]
+    ---@type { id: string, name: string, seq: integer }[]
     local pending = {}
     for id, block in pairs(self._tool_blocks) do
         if not block.finished then
-            pending[#pending + 1] = { id = id, name = block.tool_name }
+            pending[#pending + 1] = { id = id, name = block.tool_name, seq = block.seq or 0 }
         end
     end
     if #pending == 0 then
         return
     end
+    -- Close in emission order: `pairs()` order is arbitrary and made abort
+    -- rendering (footer order, screenshots, tests) non-reproducible.
+    table.sort(pending, function(a, b)
+        return a.seq < b.seq
+    end)
     local error_result = { content = { { type = "text", text = error_message } } }
     for _, p in ipairs(pending) do
         self:on_tool_end(p.name, p.id, error_result, true)
@@ -4393,7 +4757,6 @@ function History:on_bash_start(id, command, exclude_from_context)
         self:_begin_conversation_content()
         self._needs_separator = false
         self._needs_breathing_line = false
-        self._last_was_inline = false
 
         local fold = Tools.GLYPHS.FOLD_OPEN
         local cmd_lines = vim.split(Tools.sanitize_text(command), "\n", { plain = true })
@@ -5229,7 +5592,7 @@ function History:clear()
     self._pending_tool_updates = {}
     self._bash_start_pending = {}
     self._tool_start_pending = {}
-    self._text_batches = { {} } -- invariant: always ends with one open batch
+    self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
     self._structural_inflight = 0
     self._thinking_requested = nil
     self:_clear_status_virt_lines()

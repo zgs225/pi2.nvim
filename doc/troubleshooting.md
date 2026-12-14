@@ -129,6 +129,47 @@ Finally, the extension lives in the **RPC** process pi2.nvim spawns: a CLI sessi
 
 The prompt's `@mention` labels are drawn only where conceal is really in effect, and that takes **two** conditions: `conceallevel >= 2` in the window that shows the prompt (the path bytes are concealed so the glyph and the compact label can sit inline in their cells, and at `conceallevel = 0` π draws no label at all rather than read the path out twice), and — on the **cursor line only**, since `'concealcursor'` never affects any other line — the current mode's letter in `'concealcursor'`. Without the letter, Vim keeps the cursor line unconcealed, so a label there would print the mention twice; the label is dropped instead. Insert is covered by `i`, which is why π ships `nvic`. π sets both options on every chat window it opens (`conceallevel = 2` and `concealcursor = "nvic"` in `lua/pi/ui/chat/layout.lua`; the zen overlay sets the same pair), so the usual cause is an autocmd of your own — a `FileType pi-chat-prompt` or `WinEnter` handler that sets `conceallevel=0` or empties `concealcursor` — or a colourscheme or `vim.opt` change the window inherited. A mention the cursor is inside also keeps its real path so you can edit it, and the cursor sitting in a `#L12-20` suffix counts as inside. Nothing else is lost while a label is off: the mention keeps its highlight, still expands to `[file: …]` on send, and the buffer text, a yank and the sent message carry the real path either way. Set those windows back to `conceallevel = 2` and `concealcursor = "nvic"` and the labels return on the next decoration pass. See [Mentions](usage.md#mentions) and [Configuration](configuration.md).
 
+## Concurrent tool calls
+
+pi's backend executes the tool calls of a **single assistant message in parallel** by default
+(`toolExecution = "parallel"` since pi 0.58.0): one assistant message carrying N tool calls runs
+them at the same time, not one after another. This is backend-owned — the plugin adds no scheduler,
+concurrency cap or "fake sequential" mode — and **pi 1.9.0 exposes no RPC command, `settings.json`
+key, environment variable or CLI flag to disable parallel tool execution**. If you need it off, that
+is an upstream pi feature request. The screen side is documented in [Interface → Tool blocks](ui.md#tool-blocks):
+blocks stay in emission order, each running call has its own spinner, and output stays inside its
+own block. `make e2e-parallel-tools` is the real-backend proof: one assistant message with two
+bash calls shows plain overlap (two starts before any end, ends in completion order), and a second
+scenario has both calls stream interleaved `tool_execution_update` events with each block's live
+and final rows staying in its own range. The busy statusline's `· N tools` suffix (shown only while
+two or more tools run) is pushed as soon as the running count changes rather than waiting for the
+next spinner tick.
+
+A batch is downgraded to **fully sequential** by pi when any call in it names a tool that declares
+`executionMode: "sequential"`. In this plugin that is the `ask` tool and the background-task
+`wait_task` / `stop_task` tools — they block on a user dialog or mutate the shared task table, so
+serialising them is deliberate. A turn that mixes one of those with other tools therefore runs
+every call in source order; that is expected, not a regression.
+
+Extension dialogs and the diff review are single-slot under concurrency: at most one blocking
+foreground dialog is open in Neovim at a time. Requests that arrive while one is open — for example
+two subagent `select`s from parallel `dispatch_subagents` calls — queue one at a time and
+auto-advance as the current one is answered, closed, cancelled or times out. Aborting the run
+(`:PiAbort`, double-`<Esc>`), an aborted settle, or the process exiting silently closes the dialog
+that session is showing (no answer or response sent, not minimized back into the queue), cancels
+its queued extension dialogs with a `cancelled: true` response (so the backend does not stay parked
+in `ctx.ui.*`), drops its in-flight tool bookkeeping, and frees the foreground slot so another
+session's queued request can open. A dialog backed by a third-party `vim.ui.select` picker cannot
+be force-dismissed visually — a later answer is ignored — while the built-in ask float, input
+dialogs and diff review close immediately. A minimized `ask` (`q`) frees the slot without popping
+a different dialog; it stays queued until `:PiAttention`.
+
+On the plugin side, quickfix ownership follows emission order **globally** — one Neovim quickfix
+list, sequence shared across sessions and tabs, so an earlier-emitted search call finishing late
+(even from another tab) does not overwrite a later-emitted call's list — same-tick file reload
+notifications coalesce into one, and the todo mirror follows the latest-emitted `todo_write` call;
+see [Quickfix](usage.md#quickfix), [Buffer reload](usage.md#buffer-reload) and [Todo list](usage.md#todo-list).
+
 ## Process lifecycle
 
 Each π session owns an underlying `pi --mode rpc` subprocess. One tab = one session = one process. The lifecycle is:

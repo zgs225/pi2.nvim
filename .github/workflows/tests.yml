@@ -4,7 +4,7 @@
 #          of lint.yml said so in as many words ("`make test` ... is NOT run here
 #          yet"), which made a green check mean "the code compiles and parses",
 #          not "the tests pass".
-#   e2e  — the nine hermetic `tests/*_e2e.lua` scripts (`make e2e`). The target
+#   e2e  — the twelve hermetic `tests/*_e2e.lua` scripts (`make e2e`). The target
 #          existed but no workflow called it, so those headless render / focus /
 #          subsession checks ran nowhere at all.
 #
@@ -24,7 +24,7 @@
 #         The diagnostics below print those lines and the runner's own summary;
 #         they are diagnostics only, never the gate.
 #
-# Concurrency is capped (`TEST_JOBS`, default 8) because the suite is ~170 spec
+# Concurrency is capped (`TEST_JOBS`, default 8) because the suite is 233 spec
 # files: plenary's own `test_directory` joined them all at once, which on this
 # machine killed children and made every wall-clock assertion flaky — a gate that
 # is red at random is worse than none.
@@ -147,10 +147,12 @@ jobs:
           grep -E '^\[FAILED\]' "$plain" || echo "(none)"
           echo "=== spec files in the tree : $(find tests -maxdepth 1 -name '*_spec.lua' | wc -l)"
 
-  # `make e2e` runs every `tests/*_e2e.lua` (currently nine: ANSI rendering,
-  # prompt <Up>, side-layout focus, resume partitions, the subsession panels and
-  # the subagent dispatch renderer) under `nvim --headless -u tests/minimal_init.lua
-  # -l <file>`, so they never load the user's config.
+  # `make e2e` runs every `tests/*_e2e.lua` (currently twelve: ANSI rendering,
+  # prompt <Up>, side-layout focus, the chat-opening panels, resume partitions,
+  # the sub-session batch / list / user-spawn panels, the subagent dispatch
+  # renderer, the todo panel, `[[`/`]]` turn navigation and user-message
+  # alignment) under `nvim --headless -u tests/minimal_init.lua -l <file>`, so
+  # they never load the user's config.
   #
   # No provider, no account and no secret is needed: each script points
   # PI_CODING_AGENT_DIR (and the prompt-history / draft paths) at a temp dir and

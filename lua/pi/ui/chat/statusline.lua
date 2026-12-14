@@ -19,6 +19,7 @@
 ---@field text string Status text (e.g. "Working…")
 ---@field elapsed string Pre-formatted elapsed time (" 12s", "" under 1s)
 ---@field thinking boolean Whether the model is currently thinking
+---@field tools integer? Number of concurrent tool calls still running from 2 on (nil for 0/1 — a lone tool stays unannotated; the suffix renders only at >= 2)
 
 ---@class pi.StatusLineState
 ---@field model_id string?
@@ -343,7 +344,7 @@ function builtin.model(state)
     return state.model_id
 end
 
---- Busy spinner (⠋ Working… 12s · Thinking) for the center group.
+--- Busy spinner (⠋ Working… 12s · Thinking · 2 tools) for the center group.
 --- The transient abort rows take priority over the spinner: the "Aborted"
 --- confirmation outranks the armed "press <Esc> again" hint, which outranks
 --- the busy spinner. Idle (all three nil) hides the component.
@@ -364,6 +365,12 @@ function builtin.spinner(state)
     end
     if busy.thinking then
         chunks[#chunks + 1] = { " · " .. Config.options.labels.thinking, "PiThinking" }
+    end
+    -- Concurrent tool calls (design Q2): one extra chunk, only from N = 2 on.
+    -- A single running tool is the normal case — annotating it would add noise
+    -- and shift every existing N=1 status row.
+    if busy.tools and busy.tools >= 2 then
+        chunks[#chunks + 1] = { " · " .. busy.tools .. " tools", "PiBusyTime" }
     end
     return chunks
 end
@@ -971,5 +978,8 @@ function StatusLine:destroy()
         self._extmark_id = nil
     end
 end
+
+--- Internal component table, exposed for hermetic unit tests.
+StatusLine._builtin = builtin
 
 return StatusLine

@@ -11,7 +11,7 @@
 #                  `make check`'s `spec-host-layout`).
 #                  Concurrency is CAPPED (`TEST_JOBS`, default 8): plenary's
 #                  `test_directory` spawns one child nvim per spec file and joins
-#                  them all at once, which at ~170 files kills children and makes
+#                  them all at once, which at 233 files kills children and makes
 #                  every wall-clock assertion flaky. tests/worktree_git_spec.lua
 #                  alone spends ~50 s on real git commits, so the per-child budget
 #                  is `TEST_TIMEOUT` (default 300 s), not plenary's 50 s default.
@@ -44,7 +44,8 @@
 #   make e2e-bg-logs — real-pi e2e: the startup log sweep removes only stale, unknown pi-bash logs (needs pi; fake provider)
 #   make e2e-bg-ownership — real-pi e2e: a fork does not adopt the parent's tasks, a clean quit records its kills
 #   make e2e-compaction — real-pi e2e: the bundled compaction cleaner bounds the file lists pi writes (needs pi; fake provider, no account)
-#   make e2e-search-tools — real-pi e2e: the bundled search-tools extension rewrites the bash snippet/description and adds grep/find/ls guidelines (needs pi; fake provider, no account)
+#   make e2e-search-tools — real-pi e2e: the bundled search-tools extension rewrites the bash snippet/description and adds grep/find/ls guidelines (needs pi + ripgrep + fd; fake provider, no account; local-only, not CI)
+#   make e2e-parallel-tools — real-pi e2e: two bash calls in ONE assistant message really overlap on the wire (plus an interleaved-streaming scenario), and the plugin keeps their blocks in emission order (needs pi; fake provider, no account)
 #   make e2e-subagent-failure — real-pi e2e: a failed child run reaches the parent as a failed item (needs pi; not CI)
 #   make e2e-subagent-worktree — real-pi e2e: a spawn item's assigned worktree is the child's real cwd (needs pi; not CI)
 #   make test-ts — TypeScript pure-logic unit tests for `extensions/*.ts`
@@ -116,7 +117,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools
+.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -165,9 +166,10 @@ e2e:
 	printf 'e2e: all %d script(s) passed\n' "$$total"
 
 # Real end-to-end against `pi --mode rpc` (scripts/e2e/). None of these are part
-# of `make test`. The nine background-task suites that drive a scripted FAKE
-# provider run in CI (.github/workflows/e2e.yml); the ones that need a real
-# provider stay manual. See .agents/skills/develop/references/testing.md.
+# of `make test`. The twelve background-task suites plus the compaction and
+# parallel-tools suites — all driving a scripted FAKE provider — run in CI
+# (.github/workflows/e2e.yml); the ones that need a real provider stay manual.
+# See .agents/skills/develop/references/testing.md.
 e2e-reaper:
 	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/reaper.lua
 
@@ -275,9 +277,22 @@ e2e-compaction:
 # body and the session JSONL must both carry a bash snippet/description that no
 # longer advertises grep/find, plus grep/find/ls guidelines, and a negative
 # control without the extension must keep the stock pi prompt. Needs the pi
-# binary only (fake provider, no account) — runs in CI.
+# binary plus ripgrep (rg) and fd (fake provider, no account) — local-only, not
+# run in CI (.github/workflows/e2e.yml does not invoke it).
 e2e-search-tools:
 	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/search_tools.lua
+
+# Real-pi e2e for a PARALLEL tool batch: ONE assistant message carrying two
+# `bash` calls (`sleep 0.6` first, `sleep 0.1` second). The wire must show both
+# `tool_execution_start` events before ANY `tool_execution_end` (real overlap),
+# the ends in COMPLETION order (b before a), and the toolResults source-ordered
+# after both; the plugin's history buffer must keep a's block above b's,
+# contiguous. A second scenario streams both calls at once and asserts
+# interleaved `tool_execution_update` events and per-block live/final rows.
+# Uses a local fake provider, so it needs the pi binary but no account/quota —
+# runs in CI.
+e2e-parallel-tools:
+	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/parallel_tools.lua
 
 # Real-pi e2e for a failed child run (quota/auth/network error) surfacing as a
 # failed batch item with the provider reason instead of an empty `ok`. Uses a
