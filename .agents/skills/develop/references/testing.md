@@ -73,6 +73,8 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 **Topology.** A dedicated WezTerm+nvim runs `nvim --listen <SOCK>`. `xdotool` sends keys to that window id; `maim -i <WID>` screenshots; the nvim **RPC socket** is ground truth (`nvim --server $SOCK --remote-expr 'luaeval("...")'`).
 
 **Two display modes — prefer the private one.** `gui_launch.sh` defaults to a **throwaway Xvfb display** (`:97` and up, written to `$RUN.display`, picked up by `gui_harness.sh`): no window appears on the user's screen, no i3 workspace is switched and **no window takes focus**, so a verification run cannot steal the keyboard from whatever the user is doing. WezTerm renders through llvmpipe there — harmless `DRI3`/Vulkan fallback warnings appear in `$RUN.wezterm.log`, and there is no WM, so the first mapped child of the root window is ours (`wmctrl` has no client list on that display).
+**Never run two GUI runs concurrently.** The display probe (`while [ -e /tmp/.X11-unix/X$N ]`) is not a lock: two launches starting together both pick `:97`, and whichever finishes first tears down the X server the other is still driving (`X11 connection is broken`, then a burst of `[RPC DEAD]`). Run them one at a time, or give each run its own `DISPLAY`.
+
 `GUI_DISPLAY=:0` opts into the legacy path — a dedicated full-screen WezTerm on its own i3 workspace in the user's real session — which is only needed when the behaviour depends on the real WM/compositor (focus events, fullscreen, multi-monitor). It steals focus for the run.
 
 **Why RPC is ground truth, not the screenshot.** The screenshot proves pixels; RPC proves state (cursor line, buffer text, mode, extmark counts, whether render-markdown attached). Assert state over RPC; capture a screenshot as the human-readable artifact and as the only way to confirm visual rendering.
@@ -84,21 +86,23 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 - `find_buf <filetype>` — bufnr or `-1`.
 - `send <keys>` / `type_text <text>` — xdotool to `$WIN` with inter-key delays.
 - `normal` — send `Esc` until mode is normal/visual (G12: the prompt is in insert mode, so any leader/normal key needs this first).
-- `shot <name>` — `maim -i $WIN`. Every success increments `SHOTS_OK`; every failure branch (maim error, a missing/unmapped window, or a **blank-file floor**: fewer than 20000 bytes means the capture is an all-one-color PNG) increments `SHOTS_FAIL` and returns nonzero — on **both** the Linux and the macOS harness (G27).
-- `summary` — prints `PASS=<n> FAIL=<n> SHOTS_OK=<n> SHOTS_FAIL=<n>` and **returns nonzero when `SHOTS_FAIL > 0`**, so a run whose screenshots all failed can no longer end green. A run that legitimately takes zero screenshots stays green (no shot attempted, no failure). Every run script must therefore end with `summary || exit 1` — that line is the accounting's only teeth.
-- `check <name> <got> <want>` / `wait_for '<lua-bool>' <tries>`.
+- `shot <name>` — force a repaint over RPC (`redraw!`), wait one frame, capture **twice**, and require the two SHA-256 digests to be equal (retry `GUI_SHOT_RETRIES`, default 3). Only a stable pair passes. Every failure branch (window not mapped, `maim` error, an unstable pair after the retries, or a **blank-file floor** below 20000 bytes) increments `SHOTS_FAIL` and returns nonzero — on **both** the Linux and the macOS harness (G27/A3). A blank floor alone cannot see a torn or in-flight frame; the double capture is what does.
+- `summary` — prints every counter (`PASS`, `FAIL`, `CHECKS`, `WAITS_FAIL`, `RPC_FAIL`, `NEG_FIRED`, `SHOTS_OK`, `SHOTS_FAIL`) and returns nonzero when **any** of these holds: zero assertions ran (unless `ALLOW_ZERO_ASSERTIONS=1`, which then still requires `SHOTS_OK>0`), `FAIL>0`, `WAITS_FAIL>0`, `RPC_FAIL>0`, `SHOTS_FAIL>0`, or a name in `PI_GUI_EXPECT_FAIL` was never consumed (a typo is not a proven negative). A run that legitimately takes zero screenshots but does assert stays green. A **negative-control run is red by design**: when a declared control fires, `NEG_FIRED>0` and `summary` exits **3** (`PASS-NEG` lines explain why), so `PI_GUI_EXPECT_FAIL=<name>` never exits 0 — a green control run would prove nothing. Every run script must therefore end with `summary || exit 1` — that line is the accounting's only teeth.
+- `check <name> <got> <want>` / `wait_for '<lua-bool>' <tries>`. `check` refuses an empty `want` (admission rule 3), counts every call in `CHECKS`, and turns a `wait_for` timeout into `WAITS_FAIL`; `rpc_alive` is the first assertion of every run (a dead RPC must not be reported as "no data").
 
-**Isolation recipe (do this, every GUI run, or you corrupt the user's data — G17):**
+**Isolation recipe (G17 — for ANY automation, not only a GUI run):** **G17: neither a unit spec, a headless e2e script nor a GUI driver may read or write the user's real pi data (`stdpath("data")/pi`, `~/.pi/agent`). Isolation must be in place *before the chat opens*, and the isolated directory must be reset at the start of every round — reusing last round's directory reuses last round's draft.** The single implementation is `scripts/gui_boot.sh`; a run script calls it instead of re-deriving this list. The steps it performs:
 0. Launch on the private display (the default). Nothing below touches the user's `:0` session, so their screen, focus and windows stay theirs.
-1. Before opening the chat, the user's `~/.local/share/nvim/pi/draft.txt` (if present) is moved to a backup; restored at the end. This stops `restore_once` from pulling a real in-progress draft into the test prompt.
-2. Right after the chat opens, redirect the test instance's storage to `/tmp`:
+1. **Before nvim starts**, point the agent at a throwaway directory: `export PI_CODING_AGENT_DIR=<run>/agent`. The backend reads this environment when it spawns, so setting it after launch is too late — and without it the run writes real session JSONL under `~/.pi/agent/sessions` (G18).
+2. Before opening the chat, the user's `~/.local/share/nvim/pi/draft.txt` (if present) is moved to a backup; restored at the end. This stops `restore_once` from pulling a real in-progress draft into the test prompt.
+3. Right after the chat opens, redirect the test instance's storage to `/tmp`:
    ```lua
    require("pi.draft")._set_path("/tmp/<run>/draft.txt")
    require("pi.config").options.prompt.history.path = "/tmp/<run>/history.json"
    ```
    The history store is lazy, so setting the path before the first recall/send makes it use the temp file; the user's `prompt_history.json` is never opened by the test instance → no concurrent-write race.
-3. Assert at the end: user's draft untouched, user's history has zero test-residue (`grep -c` of your sentinel strings == 0).
-4. Delete the temp files; restore the user's workspace (`i3-msg workspace <saved>`).
+4. **Reset the isolated dir at the start of every round**: `rm -rf <run>/pidata` (and `<run>/agent`) before the chat opens. A reused directory replays the previous round's state — the draft from round N is restored into round N+1's prompt, and `prompt starts empty` fails with `got='false'`, which reads as a product bug and is a harness bug.
+5. Assert at the end: user's draft untouched, user's history has zero test-residue (`grep -c` of your sentinel strings == 0), and `GUI.env.hermetic()` is ok — `gui_boot.sh` asserts it before the first business assertion and again at teardown.
+6. Delete the temp files; restore the user's workspace (`i3-msg workspace <saved>`).
 
 **Driving real keybindings — the gotchas that matter here:**
 - Leader is whatever `vim.g.mapleader` is (in the user's config it is `,`); send it as `comma`. Always `normal` (Esc) first (G12).
@@ -110,14 +114,41 @@ Use `deps.skip(reason)` when the whole script cannot run, `deps.skip_part(reason
 
 **Cleanup (`scripts/gui_cleanup.sh`).** Kills *only* processes that belong to the run: the pids recorded in `$RUN.pids` (Xvfb, wezterm, and the nvim found on the socket) — never the user's bare `wezterm-gui` (whose child is a shell) or the user's nvim. Cleanup lives in a **script file on purpose**: an inline `bash -c "…pgrep -f 'wezterm-gui.*pi_gui_test'…"` contains the feature string in its own cmdline and `pgrep -f` matches *itself*, so the cleanup kills its own shell mid-run (G16). The `[p]attern` trick also fails if you put the string on the right-hand side of a variable assignment. Keep cleanup/observation in files, or build the pattern so the literal never appears in the process cmdline. The same trap bites `pkill -f "Xvfb :99"` typed into a shell whose own cmdline contains that string — launch/cleanup from a file, or kill by pid.
 
-**Driving a real completion popup (verified recipe, GUI run of #136).** These five cost hours if you rediscover them:
-- **pi is lazy-loaded.** On a fresh instance `:Pi` and `:PiToggleChat` do not exist yet (`E492`); loading the plugin lazily is the whole point of the `<leader>ap` stub. Load it without a keypress — `:lua require("lazy").load({plugins={"pi2.nvim"}})` — then poll `vim.fn.exists(":Pi") == 2`.
-- **`:PiToggleChat` toggles an *existing* chat**, so it is a no-op on a fresh instance. Open one with `:Pi` (that is `Pi.toggle`), the same thing `<leader>ap` runs.
-- **The prompt buffer is identified by filetype** (`pi-chat-prompt`); its *bufname* is `π-prompt`, so `vim.fn.bufnr("pi-chat-prompt")` is the wrong query and can return a coincidental buffer. Find it by filetype (the harness's `prompt_text` does), and its window by scanning `nvim_list_wins()` — `bufwinid(-1)` returns the *current* window, which silently breaks a naive poll.
-- **Any `--remote-send` that errors leaves a `hit-enter` prompt that blocks every later RPC call** (the client just hangs). Wrap each RPC/client call in `timeout`, and `--remote-send '<CR>'` clears the prompt before the next step.
-- **Capturing the native popup:** set `vim.b[buf].completion = false` to switch blink off for that buffer, then `vim.api.nvim_input("<C-x><C-u>")`; assert order over RPC with `vim.fn.complete_info().items` (the popup is open only until the next input) and `maim` the window right away. `nvim --headless` cannot do this — a pum needs a real UI.
+**Driving a real completion popup (verified recipes, GUI run of #136).** Thirteen traps; each states what goes wrong, how it shows up in a run, and the fix. Where an item names `GUI.*`, that observer already exists in `scripts/gui_lib.lua` (injected over RPC) — use it rather than re-deriving the query in the run script:
+1. **pi is lazy-loaded.** On a fresh instance `:Pi` and `:PiToggleChat` do not exist yet (`E492`); loading the plugin lazily is the whole point of the `<leader>ap` stub. Symptom: the boot script dies on `E492` before any assertion runs. Fix: load it without a keypress — `:lua require("lazy").load({plugins={"pi2.nvim"}})` — then poll `vim.fn.exists(":Pi") == 2` (`gui_boot.sh` step 5).
+2. **`:PiToggleChat` toggles an *existing* chat**, so it is a no-op on a fresh instance. Symptom: "open the chat" returns immediately and the prompt buffer never appears. Fix: open one with `:Pi` (that is `Pi.toggle`), the same thing `<leader>ap` runs.
+3. **The prompt buffer is identified by filetype** (`pi-chat-prompt`); its *bufname* is `π-prompt`, so `vim.fn.bufnr("pi-chat-prompt")` is the wrong query and can return a coincidental buffer. Symptom: assertions read an unrelated buffer's text. Fix: find it by filetype (the harness's `prompt_text` does; `GUI.prompt.buf()` is the one definition), and its window by scanning `nvim_list_wins()` — `bufwinid(-1)` returns the *current* window, which silently breaks a naive poll (`GUI.prompt.win()`).
+4. **Any `--remote-send` that errors leaves a `hit-enter` prompt that blocks every later RPC call** (the client just hangs). Symptom: the run stops answering with no failing assertion — every later `q`/`qlua` times out. Fix: wrap each RPC/client call in `timeout`, and `--remote-send '<CR>'` clears the prompt before the next step.
+5. **Capturing the native popup:** set `vim.b[buf].completion = false` to switch blink off for that buffer, then `vim.api.nvim_input("<C-x><C-u>")`; assert order over RPC with `vim.fn.complete_info().items` (the popup is open only until the next input) and `maim` the window right away. `nvim --headless` cannot do this — a pum needs a real UI.
+6. **`:Pi` is a toggle.** A second call in the same instance closes the chat window, so "reopen for the next scenario" turns the next assertion into "nothing is drawn". Symptom: `GUI.prompt.buf()` is `nil` right after an "open", or the window disappears between steps. Fix: one fresh instance per scenario, or an idempotent boot that checks `GUI.prompt.buf() == nil` before `:Pi` and then asserts the prompt buffer *and* window exist (`gui_boot.sh` step 6).
+7. **Insert-mode `<C-u>` does not reliably clear the prompt** (measured: a `/` survives). Symptom: the next assertion fails with `got='/…' want=''`. Fix: clear programmatically — `GUI.prompt.clear()` sets the lines, puts the cursor at (1,0) and re-enters insert; keep *typing* through real keys, because `nvim_buf_set_lines` fires no `TextChangedI`/insert hooks, so blink and the decorators never update (G4).
+8. **The popup is painted one frame after `pumvisible()` flips true**, so a capture taken at the RPC transition shows the empty frame (llvmpipe makes the gap obvious). Symptom: a PNG without a menu while RPC says the pum is open. Fix: force a repaint and wait one frame before `shot` — `GUI.redraw()` (the RPC round trip is the sync point); a local `sleep 0.8` is a measurement, never a pass condition, and `shot()`'s two-frame hash check is what decides the frame is stable.
+9. **A frame whose only change was an extmark update over RPC is not trustworthy.** `nvim_buf_set_extmark` from `:luafile` changes state without guaranteeing a repaint, so the capture can still show the previous frame. Symptom (the measured 07/07b pair): the "before redraw" PNG carries labels that the RPC already reports as 0. Fix: `:redraw!` before `shot` — `GUI.redraw()` makes the order explicit and `shot()` performs the same redraw — then re-assert the RPC after it, so pixels and state describe the same frame.
+10. **blink's `blink-cmp-menu` buffer is the source of the drawn text but keeps stale lines after the menu closes.** Symptom: a closed menu still "contains" the previous scenario's rows, so positive assertions pass and negative ones ("INIT must not appear") pass for the wrong reason. Fix: gate every query on a **visible floating window with the right filetype**; `GUI.menu.lines()` is the normative implementation of that gate, and a buffer-only lookup replays old rows.
+11. **A user config that overrides `columns` makes `labelDetails.description` invisible**, so that detail is *not observable* in this environment. Symptom: the assertion is red every time, or worse, is skipped silently and counted as green. Fix: skip it explicitly and say "not observable here" in the run output — an unobservable property is not an assertion.
+12. **`complete_info()` returns `{}` once the pum is closed** — it lives only until the next input. Symptom: `items` is empty although the popup was on screen. Fix: assert `pumvisible()` first (`GUI.pum.visible()`) and read `items` in the same RPC call, before any key or `nvim_input` (`GUI.pum.items()`); headless has no pum at all.
+13. **`kind="m"` is a stand-in**: Vim has no "folder" completion kind, so a directory is `"m"`, a file `"f"`, a macro `"d"`. Symptom: an assertion about "directories first" silently measures the wrong rows. Fix: name the kind you mean (`GUI.pum.count_kind("m")`, `GUI.pum.all_slash_m()`), and assert directory-first on the *label* (`GUI.menu.first_is_dir()` — the row's label ends in `/`, not the line, because the kind name follows it).
 
-**Templates:** `scripts/gui_harness.sh`, `scripts/gui_launch.sh`, `scripts/gui_cleanup.sh`.
+### Assertion admission rules
+
+A GUI assertion only counts if it could have failed:
+1. **Positive control first.** An assertion that something is *absent* must be preceded, in the same block, by one that something else is *present* — otherwise a run in which nothing was drawn is green.
+2. **Every negative assertion is provable.** Run it once with `PI_GUI_EXPECT_FAIL=<name> …` and confirm the run goes red; an assertion that has never been seen to fail is a claim, not a control. The harness also fails when a name in `PI_GUI_EXPECT_FAIL` was never consumed, so a typo cannot read as a verified negative.
+3. **`want` must not be empty.** `check` compares strings, so `got=''` equals `want=''` — that is exactly the shape of the fake green the harness now rejects (an empty assertion is indistinguishable from "both sides failed"). Assert a value (`true`, a count, a comma-joined label list), never nothing against nothing.
+
+### Committed screenshot baseline
+
+Three PNGs live in `shots/` and are reviewed against the code, so a reviewer can check the rendered form without re-running a GUI stack (they are a review aid, **not** a CI gate; each is under 200 KB). They were captured on the #136 completion worktree: the directory-first order and the mention labels they show arrive with that branch, so re-capture them once it merges.
+
+| image | scenario it came from | what it proves |
+|---|---|---|
+| ![blink menu](shots/blink-menu.png) | `@` completion in the `casefix` fixture (`init.lua` + `INIT.md`) with blink's menu open | directory-first order and one glyph per row: `GUI.menu.first_is_dir()`, `GUI.menu.labels_sorted()` (`INIT.md,init.lua`), `GUI.menu.icon_rows()` |
+| ![labels](shots/labels.png) | two `@` mentions typed into the prompt with the user's `conceallevel`/`concealcursor` | one label is one extmark carrying conceal **and** inline virt_text: `GUI.marks.labels().total/.both == 2` (`inline` and `conceal` both 2) |
+| ![icons](shots/icons.png) | the `iconfix` fixture (`package.json`, `a.json`, `Makefile`, `src/main.lua`) | icon stability: each label keeps its provider glyph over repeated runs (`GUI.menu.codepoint_of(label)`, `GUI.menu.icon_rows()`) |
+
+**Templates:** `scripts/gui_harness.sh` (source it for `q`/`qlua`/`runlua`/`send`/`shot`/`check`/`wait_for`), `scripts/gui_launch.sh` (private Xvfb display + dedicated WezTerm), `scripts/gui_cleanup.sh` (pid-based teardown), `scripts/gui_lib.lua` (the observation layer, injected over RPC: `GUI.prompt.*` / `GUI.menu.*` / `GUI.pum.*` / `GUI.marks.*` / `GUI.session.*` / `GUI.env.*`), `scripts/gui_boot.sh` (the one boot entry: launch → `rpc_alive` → inject gui_lib → isolation → lazy load → idempotent `:Pi` → focus/insert → `GUI.env.hermetic()` assertion), `scripts/gui_run_template.sh` (copyable run skeleton: boot, two boot assertions, one shot, `summary || exit 1`), `scripts/gui_fixtures.sh` (the committed `casefix`/`iconfix` fixture repos, sentinel-guarded, with the commit hash as evidence).
+
+**Migration note:** a run script migrated from the earlier inline `H` helper tables uses the `GUI.*` observers instead. Those tables were the drift itself — three copies of `prompt_buf` with three meanings (first loaded buffer / current tab's buffer / first buffer), so "the label count" could be measured three ways. `gui_lib` still installs `H` as an alias during the transition, but no new script defines observers locally. `make gui-selftest` is the harness's own test (see the macOS section below), not a product test.
 
 ### Layer 3 on macOS — `scripts/macos/`
 
@@ -135,9 +166,9 @@ Same topology, same RPC ground truth, same isolation recipe (G17) and verificati
 - **Screen Recording** — required for `shot` *and* for the CGWindowID lookup. Probe: `screencapture -x -R0,0,50,50 /tmp/probe.png` (errors when denied; the window list silently hides other apps' windows when denied).
 - Accessibility is **not** needed: input goes through the mux socket, not System Events (G28).
 
-Degradation is deliberate and loud: without Screen Recording everything except `shot` still works — launch prints the remedy, `shot` SKIP/FAILs, and a tiny-file check rejects blank PNGs. Screenshots are also 2x pixels on Retina displays. The accounting is the same as on Linux and is what makes "every screenshot silently failed" impossible to report green: `shot()` increments `SHOTS_FAIL` on each of its three failure branches (no CGWindowID, `screencapture` error, a file under the 20000-byte floor — the floor exists in both variants) and `SHOTS_OK` on success, `summary()` prints `PASS=/FAIL=/SHOTS_OK=/SHOTS_FAIL=` and returns nonzero when `SHOTS_FAIL > 0`, and run scripts end with `summary || exit 1`. Verified by eight stubbed scenarios (success / capture error / blank file / no shot, per harness) driving the real `shot()`/`summary()` with fake `maim`/`screencapture`/`stat`; a real macOS pixel capture is still unverified.
+Degradation is deliberate and loud: without Screen Recording everything except `shot` still works — launch prints the remedy, `shot` SKIP/FAILs, and a tiny-file check rejects blank PNGs. Screenshots are also 2x pixels on Retina displays. The accounting is the same as on Linux and is what makes "every screenshot silently failed" impossible to report green: `shot()` increments `SHOTS_FAIL` on each of its failure branches (no CGWindowID, `screencapture` error, a file under the 20000-byte floor — the floor exists in both variants) and `SHOTS_OK` on success, `summary()` prints `PASS=/FAIL=/SHOTS_OK=/SHOTS_FAIL=` and returns nonzero when `SHOTS_FAIL > 0`, and run scripts end with `summary || exit 1`. That accounting is verified by `make gui-selftest` (`scripts/gui_harness_selftest.sh`), which drives the real `shot()`/`summary()`/`check()` — not a copy of them — with stub `nvim` and `maim` scripts placed first in a temporary `PATH`, over twelve scenarios: a healthy run, a stale-result RPC (a failed `q` must return empty, never last round's value), zero assertions, a `wait_for` timeout, a `maim` error, a blank/tiny file, an unstable frame (the two captures differ), a stable frame, a negative control that passes when it should fail, an unconsumed `PI_GUI_EXPECT_FAIL` name, a negative control that fires (the run must exit 3), and `rpc_alive` against a failing `nvim`. It is its own `make gui-selftest` step (outside `make check`'s time budget) and runs as a step in CI's checks job; the macOS harness is selected under `uname`, so a Linux run proves only the Linux variant. A real macOS pixel capture is still unverified.
 
-**Templates (macOS):** `scripts/macos/gui_harness.sh`, `scripts/macos/gui_launch.sh`, `scripts/macos/gui_cleanup.sh`.
+**Templates (macOS):** `scripts/macos/gui_harness.sh`, `scripts/macos/gui_launch.sh`, `scripts/macos/gui_cleanup.sh`. The observation layer (`scripts/gui_lib.lua`), the boot entry (`scripts/gui_boot.sh`), the run skeleton (`scripts/gui_run_template.sh`) and the fixtures (`scripts/gui_fixtures.sh`) are OS-independent and shared; only the three OS-facing scripts differ. `make gui-selftest` covers both harness variants, with the macOS branch gated on `uname`.
 
 ## Choosing a layer — quick guide
 
@@ -165,6 +196,21 @@ When in doubt, add the cheaper test *and* the GUI screenshot; the screenshot is 
    - Change already **merged to `main`** → plain `nvim` (the live lazy checkout tracks `main`; restart nvim so lazy reloads, G21).
 8. **Confirm CI is green post-merge.** After pushing `main`, check the GitHub Actions runs for the merge commit — `.github/workflows/lint.yml` (`make style` + `make lint` + `make check` + `make docs-links`) **and** `.github/workflows/tests.yml` (`unit` = `make test`, `e2e` = `make e2e`). Both workflows run on GitHub Actions only: the canonical Gitea instance has Actions disabled and is the issue tracker, so a commit that only reaches Gitea runs nothing. The runner is a clean environment, so a local pass does not guarantee a CI pass — the run is the authoritative reproducibility gate, and the feature is not done until it is green. Commands in `SKILL.md` § CI verification.
 
+### GUI verification acceptance checklist
+
+Copy this block into a GUI-related PR description and fill it in with real output — each line is a claim only if a command produced it (never "it ran fine"):
+
+```markdown
+### GUI verification acceptance
+- [ ] run exits 0; `PASS=… FAIL=0 SHOTS_OK=… SHOTS_FAIL=0` (paste the last 6 lines)
+- [ ] assertion count ≥ the pre-change run (`grep -c '^check'` or the log's PASS count)
+- [ ] `PI_GUI_EXPECT_FAIL=<critical negative assertion>` → non-zero exit (paste one line)
+- [ ] `git -C <repo> status --porcelain` is empty (byte-for-byte before/after)
+- [ ] `~/.local/share/nvim/pi/history` mtime unchanged; `~/.pi/agent/sessions/*.jsonl` count unchanged
+- [ ] no leftover process/socket from `$RUN.pids` (`gui_cleanup.sh`, by pid)
+- [ ] `GUI.env.hermetic()` is ok both before and after the run
+```
+
 ## How to use the bundled scripts
 
 The `scripts/` directory holds **templates** — copy into `/tmp/<run>/`, fill the few placeholders, run. They are deliberately parameterized (socket path, window id, workspace come from env/files, never hard-coded) so they are reusable across runs and machines.
@@ -181,10 +227,10 @@ The `scripts/` directory holds **templates** — copy into `/tmp/<run>/`, fill t
 A typical GUI run:
 
 ```bash
-RUN=/tmp/pi_run; mkdir -p "$RUN"
-cp scripts/gui_harness.sh scripts/gui_launch.sh scripts/gui_cleanup.sh "$RUN"/
-# (write your run_all.sh in $RUN, sourcing $RUN/gui_harness.sh)
-bash "$RUN/gui_launch.sh"     # full-screen isolated instance, prints WIN
-bash "$RUN/run_all.sh"        # drives real keybindings, asserts over RPC, screenshots
-bash "$RUN/gui_cleanup.sh"    # removes only the test instance
+# From the worktree: boot (launch + isolate + open ONE chat), then the scenario.
+RUN=/tmp/pi_run bash .agents/skills/develop/scripts/gui_run_template.sh
+# Copy the template to write your own scenario, keep its boot line and
+# `summary || exit 1`; never copy the harness into $RUN and never re-implement
+# the boot (that copy is what leaked the real history dir, and it is also
+# outside the static `gui-isolation` rule's subject set).
 ```

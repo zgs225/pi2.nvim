@@ -2,10 +2,18 @@
 
 Two accidents this rule exists to prevent, both silent until the damage is done:
 
-  G17  a test instance and the user's live pi share `stdpath("data")/pi/...`.
-       A spec that lets the plugin resolve its own storage writes the test's
-       sentinel prompts into the user's `prompt_history.json`, overwrites their
-       unsent draft, or races their live instance for the same file.
+  G17  any automation — a unit spec, a headless e2e script, a GUI driver — and the
+       user's live pi share `stdpath("data")/pi/...`. A script that lets the
+       plugin resolve its own storage writes the test's sentinel prompts into the
+       user's `prompt_history.json`, overwrites their unsent draft, or races
+       their live instance for the same file. Two consequences: the isolation
+       must be in place *before* the chat opens, and an isolated dir must be
+       **reset every round** — reusing the previous round's dir is reusing the
+       previous round's draft (a GUI run that skipped the reset reported
+       `[FAIL] T4 prompt starts empty got='false'` on a clean product). This rule
+       covers the Lua layers (`tests/**`, `scripts/e2e/**`); the shell layer
+       (`.agents/skills/develop/scripts/**`) is the `gui-isolation` rule, which
+       enforces the same predicate plus the per-round reset and per-pid cleanup.
   G18  "clean up the test sessions by grepping for my test text". With the
        backend stubbed (`chat._agent.send = function(_) end`) the RPC send never
        happens, so no test transcript is written — there is nothing to clean up.

@@ -112,6 +112,12 @@ jobs:
           luajit -v
       - name: Prove the gates can fail (fixtures)
         run: make check-selftest
+      - name: Prove the GUI harness can fail (stubs)
+        # gui_harness.sh decides whether a real pixel run is green, so it gets
+        # the same treatment as the static gates: stub `nvim`/`maim` drive the
+        # REAL harness through dead RPC, zero assertions, wait timeout, capture
+        # error, blank/torn frame and negative-control scenarios (Gitea #141).
+        run: make gui-selftest
       - name: Run the static gates
         run: make check
       - name: Validate doc links and anchors
