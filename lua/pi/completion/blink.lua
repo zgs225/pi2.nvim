@@ -3,6 +3,36 @@
 
 local Matcher = require("pi.completion")
 local FilesCache = require("pi.cache.files")
+local Icons = require("pi.icons")
+
+--- Popup label and label detail for a file item: the glyph (only when
+--- `completion.icons` is on), one space, then the display label without the
+--- glyph, plus the compact-path prefix as `labelDetails.description`.
+---@param path string
+---@param kind "file"|"dir"
+---@param item_ctx pi.CompletionItemCtx
+---@return string label
+---@return table labelDetails
+local function decorate(path, kind, item_ctx)
+    local label = item_ctx.label
+    if Icons.enabled() then
+        label = Icons.get(path, kind) .. " " .. label
+    end
+    return label, { description = item_ctx.detail or "" }
+end
+
+--- LSP kind for a path item. A directory must stay `Folder`, never `File`:
+--- that is what blink's own path source emits (`sources/path/lib.lua`), and
+--- blink resolves it to `appearance.kinds.Folder` for the popup glyph (and to
+--- `sort.kind`'s bucket when that sort is configured).
+---@param kind "file"|"dir"
+---@return vim.lsp.protocol.CompletionItemKind
+local function lsp_kind(kind)
+    if kind == "dir" then
+        return vim.lsp.protocol.CompletionItemKind.Folder
+    end
+    return vim.lsp.protocol.CompletionItemKind.File
+end
 
 ---@type table<string, vim.lsp.protocol.CompletionItemKind>
 local source_kinds = {
@@ -90,24 +120,51 @@ function source:get_completions(ctx, callback)
         }
     end)
 
-    local file_items = Matcher.complete_files(prefix, function(path, kind, is_fuzzy)
+    local file_items = Matcher.complete_files(prefix, function(path, kind, is_fuzzy, item_ctx)
+        -- `item_ctx` is always supplied by complete_files; the fallback keeps a
+        -- directly-invoked callback (specs, embedding) from erroring.
+        item_ctx = item_ctx or { dir_first = false, label = path, detail = nil }
+        local label, label_details = decorate(path, kind, item_ctx)
         if is_fuzzy then
+            -- Ranked hits keep the full path as label (no compact prefix) and
+            -- sort behind every prefix item ("1" vs "0"). Inside that block
+            -- sortText is a TIE-BREAK, not a rank order: blink's default
+            -- `fuzzy.sorts = { "score", "sort_text" }` compares its own fuzzy
+            -- score first and only looks at sortText when two scores are exactly
+            -- equal, so this tail cannot reorder unequal scores. The returned
+            -- order is fully honoured only by the built-in <C-x><C-u> popup
+            -- (see omnifunc.lua), which keeps it as-is. In blink, `score_offset`
+            -- is the only lever that reliably lifts items — hence the positive
+            -- offset for `dir_first` directories below.
+            -- sortText is compared lexicographically, so the tail is
+            -- (99999 - score) as a fixed-width 6-digit zero-padded number:
+            -- equal widths make lexicographic order equal numeric order. The
+            -- clamp keeps it non-negative and exactly 6 digits wide — a raw
+            -- score below 0 (or a missing one) clamps to 0, whose tail 099999
+            -- therefore ties with every other clamped/zero score.
+            local clamped = math.max(0, math.min(item_ctx.score or 0, 99999))
             return {
-                label = "@" .. path,
-                kind = vim.lsp.protocol.CompletionItemKind.File,
+                label = label,
+                kind = lsp_kind(kind),
                 insertText = "@" .. path,
                 filterText = "@" .. path,
-                sortText = "1" .. path,
+                sortText = "1" .. string.format("%06d", 99999 - clamped) .. path,
                 score_offset = -10,
+                labelDetails = label_details,
             }
         end
         return {
-            label = "@" .. path,
-            kind = kind == "dir" and vim.lsp.protocol.CompletionItemKind.Folder
-                or vim.lsp.protocol.CompletionItemKind.File,
+            label = label,
+            kind = lsp_kind(kind),
             insertText = "@" .. path,
             filterText = "@" .. path,
             sortText = "0" .. path,
+            -- blink sorts by {'score', 'sort_text'} and score is
+            -- match(keyword, filterText or label) + score_offset, so a positive
+            -- offset is the only way to rank directories first; never "fix" it
+            -- by reordering items.
+            score_offset = (item_ctx.dir_first and kind == "dir") and 100 or nil,
+            labelDetails = label_details,
         }
     end)
     vim.list_extend(items, file_items)

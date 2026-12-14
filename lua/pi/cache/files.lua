@@ -325,9 +325,15 @@ end
 --- workspace's own refresh, and falls back to disk when the slot has no answer
 --- yet. The on-disk fallback resolves `path` against the requested workspace, so
 --- a worktree session validates its own files instead of the main checkout's.
+---
+--- The second return value classifies the hit for callers that render a path (the
+--- prompt label overlay needs the directory glyph): a listing hit is a file —
+--- `git ls-files` / `fd --type f` never list directories — and the disk fallback
+--- asks `isdirectory` once, so classifying costs no extra stat.
 ---@param path string project-relative (or absolute) path
 ---@param cwd? string workspace cwd (default: Neovim's current cwd)
----@return boolean
+---@return boolean exists
+---@return boolean? is_dir true for a directory, false for a file, nil when it does not exist
 function M.exists(path, cwd)
     cwd = resolve_cwd(cwd)
     touch(cwd)
@@ -336,11 +342,17 @@ function M.exists(path, cwd)
         M.refresh(cwd)
     end
     if entry and entry.map[path] then
-        return true
+        return true, false
     end
     local is_absolute = path:sub(1, 1) == "/" or path:match("^%a:[/\\]") ~= nil or path:sub(1, 2) == "\\\\"
     local abs = is_absolute and vim.fn.fnamemodify(path, ":p") or vim.fn.fnamemodify(cwd .. "/" .. path, ":p")
-    return vim.fn.filereadable(abs) == 1 or vim.fn.isdirectory(abs) == 1
+    if vim.fn.filereadable(abs) == 1 then
+        return true, false
+    end
+    if vim.fn.isdirectory(abs) == 1 then
+        return true, true
+    end
+    return false, nil
 end
 
 --- Invalidate every cached listing. The next `list()` per workspace performs a

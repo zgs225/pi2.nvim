@@ -125,6 +125,10 @@ Expectations, so this is not chased as a bug: **steering is a hint layer, not a 
 
 Finally, the extension lives in the **RPC** process pi2.nvim spawns: a CLI session (`pi`, `pi -p "…"`) has no steering at all. There the escape hatch is pi's own `pi --append-system-prompt "<text or file>"` (repeatable, see `pi --help`) — pi2.nvim does not add it for you.
 
+## The mention label does not appear
+
+The prompt's `@mention` labels are drawn only where conceal is really in effect, and that takes **two** conditions: `conceallevel >= 2` in the window that shows the prompt (the path bytes are concealed so the glyph and the compact label can sit inline in their cells, and at `conceallevel = 0` π draws no label at all rather than read the path out twice), and — on the **cursor line only**, since `'concealcursor'` never affects any other line — the current mode's letter in `'concealcursor'`. Without the letter, Vim keeps the cursor line unconcealed, so a label there would print the mention twice; the label is dropped instead. Insert is covered by `i`, which is why π ships `nvic`. π sets both options on every chat window it opens (`conceallevel = 2` and `concealcursor = "nvic"` in `lua/pi/ui/chat/layout.lua`; the zen overlay sets the same pair), so the usual cause is an autocmd of your own — a `FileType pi-chat-prompt` or `WinEnter` handler that sets `conceallevel=0` or empties `concealcursor` — or a colourscheme or `vim.opt` change the window inherited. A mention the cursor is inside also keeps its real path so you can edit it, and the cursor sitting in a `#L12-20` suffix counts as inside. Nothing else is lost while a label is off: the mention keeps its highlight, still expands to `[file: …]` on send, and the buffer text, a yank and the sent message carry the real path either way. Set those windows back to `conceallevel = 2` and `concealcursor = "nvic"` and the labels return on the next decoration pass. See [Mentions](usage.md#mentions) and [Configuration](configuration.md).
+
 ## Process lifecycle
 
 Each π session owns an underlying `pi --mode rpc` subprocess. One tab = one session = one process. The lifecycle is:

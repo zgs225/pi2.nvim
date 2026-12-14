@@ -42,6 +42,16 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | `PiError` | Inline error lines |
 | `PiDebug` | Inline debug lines |
 
+## @-mention completion
+
+| Group | Role |
+| --- | --- |
+| `PiPathIcon` | Glyph in front of a `@`-mention completion label — in the completion popup and in the prompt label |
+| `PiPathIconDir` | Glyph in front of a directory label; it takes `PiCommand`'s bold accent so a folder still reads as a folder |
+
+The parent prefix a compact label dropped (`lua/`) is shown in the completion client's own detail column — blink.cmp's
+right-aligned `labelDetails.description`, Vim's `menu` column — and keeps that client's highlight rather than a π² group.
+
 ## Direct bash blocks
 
 | Group | Role |
