@@ -267,14 +267,32 @@ describe("completion ranking", function()
                 "src/cluix/y/z/chat.md", -- "ui/chat" only scatters across the slashes here
             })
             local got = fuzzy_paths("ui/chat")
-            -- "ui/chat" starting at a segment start (and anchored on it) wins;
-            -- the scatter follows; the tail order is score ties by path length.
+            -- Scores are now the better of the two alignments, so the tail of a
+            -- path decides how much of the run is reachable backwards:
+            --   notes.md   160 = 16 + 8*2 ("u" after "/") + 20 (i) + 20 (/)
+            --               + (16+8+4) ("c" after "/") + 20*3 (h, a, t) — one
+            --               contiguous, boundary-anchored run, so the forward
+            --               scan's fast path keeps it.
+            --   init.lua   149 — backwards, anchored on the "t" of "init",
+            --               5 bytes past "chat"'s "a": 16 + (16-7) + 20 +
+            --               (16+8+4) + 20 + 20 + (16+8+4) + 8 (doubled start) =
+            --               149. history.lua is the same arithmetic (its own "t"
+            --               sits the same 5 bytes past), so they TIE at 149 and
+            --               the tie falls to the shorter path (23 vs 26 bytes).
+            --   prompt.lua 134 — same run, but its last "t" is the one in
+            --               "prompt", 10 bytes past "a": 16 + (16-12) +
+            --               (16-6) + (16+8+4) + 20 + 20 + (16+8+4) + 8 = 134.
+            --   chat.md    133 — backwards too, but "ui" only scatters here:
+            --               16 + 20 + 20 + (16+8+4) + 20 + (16-7) + 20 = 133.
+            -- Forward-only these were 160/127/126/126/126, i.e. chat.md came
+            -- SECOND; the backwards pass gives the `lua/pi/ui/chat/` hits +23 and
+            -- chat.md only +6, which is what reverses them.
             assert.same({
                 "src/ui/chat/deep/notes.md",
-                "src/cluix/y/z/chat.md",
                 "lua/pi/ui/chat/init.lua",
                 "lua/pi/ui/chat/history.lua",
                 "lua/pi/ui/chat/layout/prompt.lua",
+                "src/cluix/y/z/chat.md",
             }, got)
         end)
 

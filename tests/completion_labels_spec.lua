@@ -72,6 +72,17 @@ describe("completion labels", function()
         assert.same({ label = "src/pi/components/", detail = nil }, labels["src/pi/components/"])
     end)
 
+    it("keeps growing round after round until the labels differ", function()
+        local labels = Labels.unique({ "r/a/init.lua", "r/b/a/init.lua", "r/c/b/a/init.lua", "r/d/c/b/a/init.lua" })
+
+        -- A four-round ladder: every round prepends one more parent to the
+        -- labels that still collide, and the shortest path runs out first.
+        assert.same({ label = "r/a/init.lua", detail = nil }, labels["r/a/init.lua"])
+        assert.same({ label = "r/b/a/init.lua", detail = nil }, labels["r/b/a/init.lua"])
+        assert.same({ label = "r/c/b/a/init.lua", detail = nil }, labels["r/c/b/a/init.lua"])
+        assert.same({ label = "d/c/b/a/init.lua", detail = "r/" }, labels["r/d/c/b/a/init.lua"])
+    end)
+
     it("returns an empty table for no candidates", function()
         assert.same({}, Labels.unique({}))
     end)

@@ -1,7 +1,8 @@
 --- Popup item fields for both @-mention completion sources: the blink.cmp
 --- source and the completefunc fallback. Pins the glyph + compact-path label,
 --- the label detail, the full path used for insertion, the directory-first
---- score boost, and that providers/commands stay undecorated.
+--- score boost, the popup `kind` letters (never "d" for a directory), and that
+--- providers/commands stay undecorated.
 
 describe("completion popup items", function()
     local Config = require("pi.config")
@@ -309,7 +310,7 @@ describe("completion popup items", function()
                     word = "@lua/pi/",
                     abbr = glyph("lua/pi/", "dir") .. "pi/",
                     menu = "[Pi] lua/",
-                    kind = "d",
+                    kind = "m",
                 },
                 {
                     word = "@lua/init.lua",
@@ -327,7 +328,7 @@ describe("completion popup items", function()
                     word = "@pi/sub/",
                     abbr = glyph("pi/sub/", "dir") .. "sub/",
                     menu = "[Pi] pi/",
-                    kind = "d",
+                    kind = "m",
                 },
                 {
                     word = "@lua/pi/init.lua",
@@ -356,9 +357,88 @@ describe("completion popup items", function()
                     word = "@lua/pi/",
                     abbr = glyph("lua/pi/", "dir") .. "lua/pi/",
                     menu = "[Pi]",
-                    kind = "d",
+                    kind = "m",
                 },
             }, Omnifunc.completefunc(0, "@lua/"))
+        end)
+    end)
+
+    describe("sort text formatting", function()
+        --- The score tail of a fuzzy item's sortText ("1" prefix stripped).
+        ---@param item table
+        ---@return string
+        local function tail(item)
+            return item.sortText:sub(2, 7)
+        end
+
+        it("keeps the score tail at exactly 6 zero-padded digits for every score", function()
+            with_files({})
+            stub_fuzzy({
+                { path = "zero.lua", score = 0 },
+                { path = "mid.lua", score = 73 },
+                { path = "big.lua", score = 99999 },
+                { path = "neg.lua", score = -5 },
+                { path = "none.lua" },
+            })
+            local items = blink("@zz")
+            for _, path in ipairs({ "zero.lua", "mid.lua", "big.lua", "neg.lua", "none.lua" }) do
+                local item = item_for(items, path)
+                assert.are.equal(6, #tail(item), ("tail width for %s"):format(path))
+                assert.is_truthy(tail(item):match("^%d%d%d%d%d%d$"), ("digits only for %s"):format(path))
+                -- wide enough to hold the whole 6-digit tail before the path
+                assert.are.equal(7, #item.sortText - #path)
+            end
+            -- "1" + (99999 - score, 6 digits) + the untouched path.
+            assert.are.equal("1099999zero.lua", item_for(items, "zero.lua").sortText)
+            assert.are.equal("1099926mid.lua", item_for(items, "mid.lua").sortText)
+            assert.are.equal("1000000big.lua", item_for(items, "big.lua").sortText)
+            -- A negative raw score clamps to 0 and therefore ties with score 0;
+            -- a missing score behaves the same way.
+            assert.are.equal("1099999neg.lua", item_for(items, "neg.lua").sortText)
+            assert.are.equal("1099999none.lua", item_for(items, "none.lua").sortText)
+            -- Equal widths make lexicographic order equal numeric order: the
+            -- higher score wins the comparison.
+            assert.is_true(
+                item_for(items, "big.lua").sortText < item_for(items, "mid.lua").sortText
+                    and item_for(items, "mid.lua").sortText < item_for(items, "zero.lua").sortText
+            )
+        end)
+
+        it("gives a fuzzy directory the tie-break sortText and no rank boost", function()
+            with_files({ "lua/pi/ui/chat/init.lua" })
+            local dir = "lua/pi/ui/chat/"
+            local score = fuzzy_score("chat", dir)
+            local item = item_for(blink("@chat"), dir)
+            assert.are.equal(fuzzy_sort_text(score, dir), item.sortText)
+            assert.are.equal(6, #item.sortText:sub(2, 7))
+            -- Fuzzy items all carry the constant -10: it cannot lift a directory
+            -- above a file. Only prefix items can get the positive dir_first
+            -- boost, which is the one lever blink honours.
+            assert.are.equal(-10, item.score_offset)
+            assert.are.equal(Kinds.Folder, item.kind)
+        end)
+
+        it("never labels a directory as `d` (#define or macro) in the completefunc", function()
+            with_files({ "lua/init.lua", "lua/pi/init.lua" })
+            local items = Omnifunc.completefunc(0, "@lua/")
+            local dir_item, file_item
+            for _, item in ipairs(items) do
+                -- :help complete-items: "d" is a #define or macro. Nothing in
+                -- v/f/m/t/d means directory, so "d" must never come back.
+                assert.is_true(item.kind ~= "d", ("kind 'd' for %q"):format(item.word))
+                if item.word == "@lua/pi/" then
+                    dir_item = item
+                elseif item.word == "@lua/init.lua" then
+                    file_item = item
+                end
+            end
+            assert.is_not_nil(dir_item)
+            assert.is_not_nil(file_item)
+            assert.are.equal("m", dir_item.kind)
+            assert.are.equal("f", file_item.kind)
+            -- The presentation is untouched by the kind change.
+            assert.are.equal(glyph("lua/pi/", "dir") .. "pi/", dir_item.abbr)
+            assert.are.equal("[Pi] lua/", dir_item.menu)
         end)
     end)
 

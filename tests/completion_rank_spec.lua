@@ -2,6 +2,13 @@
 ---
 --- The expected numbers were computed by hand from the constants BEFORE the
 --- implementation existed; they are the contract, not a recording of behavior.
+---
+--- `score()` tries TWO greedy alignments and keeps the better one: a forward
+--- scan anchored on the earliest occurrence of the first query byte, and a
+--- backwards scan anchored on the last occurrence of the last query byte. Every
+--- whole-path expectation below therefore names which alignment wins and its own
+--- arithmetic — "the forward scan alone" is exactly the regression a forwards-only
+--- implementation would bring back.
 describe("completion rank", function()
     local Rank = require("pi.completion.rank")
 
@@ -10,13 +17,44 @@ describe("completion rank", function()
             assert.same(92, Rank.score("init.lua", "init.lua", 0, "init"))
         end)
 
-        it("scores a basename slice like a segment start, minus the path's own anchor", function()
+        it("scores a basename slice like a segment start", function()
             -- off = 7 is the basename start in "lua/pi/init.lua"; the byte before
-            -- the first match is "/", so the slice earns 92 ...
+            -- the first match is "/", so the slice earns 32 + (16+4)*3 = 92 ...
             assert.same(92, Rank.score("init.lua", "lua/pi/init.lua", 7, "init"))
-            -- ... while the whole path anchors on the "i" of "pi/" and scores 68:
-            -- 16 + (16-4) + 20 + 20. That gap is exactly why pass 2 scans basenames.
-            assert.same(68, Rank.score("lua/pi/init.lua", "lua/pi/init.lua", 0, "init"))
+            -- ... and the whole path earns the SAME 92, because the backwards scan
+            -- reaches that very run from the last byte: 16 + 8*2 (the "i" after
+            -- the "/" of "pi/", doubled) + 20*3 ("n", "i", "t" adjacent) = 92.
+            -- The whole path is NOT score-deficient any more; tier A's reason to
+            -- exist is the +NAME_BONUS/+NAME_EXACT bias, not this gap.
+            assert.same(92, Rank.score("lua/pi/init.lua", "lua/pi/init.lua", 0, "init"))
+        end)
+
+        it("still charges the whole path when neither anchor can reach the run", function()
+            -- "pi/init.txt", needle "init". The basename slice is the clean
+            -- segment-start run: 16 + 8*2 + 20*3 = 92.
+            assert.same(92, Rank.score("init.txt", "pi/init.txt", 3, "init"))
+            -- The whole path cannot recover it, because neither anchor lands on
+            -- the run: the forward anchor is the "i" of "pi/" (no boundary
+            -- bonus), leaving 16 + (16-4) + 20 + 20 = 68 for the two bytes the
+            -- "n" has to cross ...
+            -- ... and the backwards anchor is the LAST byte of the haystack, the
+            -- "t" of ".txt", which forces a 4-byte gap: 16 + (16-6) + 20 +
+            -- 28 ("i" right after "/": 16 + 8 + 4) = 74, plus the doubled start
+            -- bonus 8 = 82. Best of the two is 82 < 92, so on this shape the
+            -- basename tier really does buy points.
+            assert.same(82, Rank.score("pi/init.txt", "pi/init.txt", 0, "init"))
+        end)
+
+        it("finds a run the forward scan alone cannot: 68 -> 92 via the backwards pass", function()
+            -- "abi/init.lua" for "init". Forward: the earliest "i" is the one in
+            -- "abi", which earns no boundary bonus, so the "n" behind the "/"
+            -- still costs a 2-byte gap -> 16 + (16-4) + 20 + 20 = 68.
+            -- Backwards: it anchors on the "t", and "i", "n", "i" are then all
+            -- adjacent -> 16 ("t") + 20 ("i") + 20 ("n") + 28 ("i" right after
+            -- "/": 16 + 8 + 4) = 84, plus the doubled start bonus 8 = 92, which
+            -- is the run the forward anchor hides. A regression to a forward-only
+            -- scan puts 68 back here and fails this line.
+            assert.same(92, Rank.score("abi/init.lua", "abi/init.lua", 0, "init"))
         end)
 
         it("charges GAP_START per gap: 32 + (16-3)*3", function()

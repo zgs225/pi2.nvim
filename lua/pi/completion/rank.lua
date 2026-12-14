@@ -73,6 +73,20 @@ local function boundary_bonus(original, idx0, byte)
     return 0
 end
 
+--- True when byte `idx0` of `original` starts the string or follows a separator
+--- ("-", "_", " " and "." count as separators here, like in `boundary_bonus`).
+---@param original string the ORIGINAL-case haystack
+---@param idx0 integer 0-based byte index of a matched byte
+---@return boolean
+local function at_boundary(original, idx0)
+    if idx0 == 0 then
+        return true
+    end
+    local prev = original:byte(idx0)
+    -- "/", "-", "_", " ", "."
+    return prev == 47 or prev == 45 or prev == 95 or prev == 32 or prev == 46
+end
+
 --- Score `query` against `target`, or nil when it is not a subsequence.
 ---
 --- `target` is the haystack actually scanned (already lowercased when the query
@@ -80,9 +94,23 @@ end
 --- read; `off` is the 0-based byte offset of `target` inside `original`, so
 --- `target` may be just the basename of a longer path.
 ---
---- The scan is anchored on a C-speed `find` of the first query byte: the
---- earliest anchor is always optimal for a subsequence, and a first-byte miss
---- rejects without a Lua byte loop.
+--- Two alignments are tried and the better one wins. The forward pass anchors on
+--- the EARLIEST occurrence of the first query byte and then takes the next match
+--- for every following byte: that anchor is optimal for EXISTENCE (if any
+--- alignment completes, this one does), but not for SCORE, because the earliest
+--- anchor is not necessarily on a boundary — "lua/pi/init.lua" scores 68 while the
+--- slash-anchored run inside it earns 92. The backwards pass recovers exactly
+--- those boundary-anchored alignments: it matches the last query byte on its LAST
+--- occurrence and walks leftwards, so a run that lines up with a "/" (or any
+--- other separator) is found even when the naive scan had to open a gap to reach it.
+--- This is two greedy alignments, not an exhaustive search: it repairs the common
+--- greedy failures (a boundary-anchored run the earliest anchor hides), not every
+--- constructed one.
+---
+--- Cost: both anchors reject with one C-speed `find`, so a missing first or last
+--- byte never enters a Lua byte loop; the backwards pass is a second scan of at
+--- most `tlen` bytes (<= 2x the forward pass) and is skipped whenever the forward
+--- alignment is already gap-free and boundary-anchored.
 ---@param target string haystack to scan
 ---@param original string original-case path `target` belongs to
 ---@param off integer 0-based byte offset of `target` inside `original`
@@ -99,12 +127,18 @@ function M.score(target, original, off, query)
     if not anchor then
         return nil
     end
+    -- The last byte is the backwards pass's anchor: reject a needle whose tail
+    -- never occurs here, so neither direction falls through to a byte loop.
+    if qlen > 1 and not target:find(query:sub(qlen, qlen), 1, true) then
+        return nil
+    end
 
     local first_idx0 = anchor + off - 1
     local score = M.SCORE_MATCH
         + boundary_bonus(original, first_idx0, original:byte(first_idx0 + 1)) * M.FIRST_CHAR_MULT
 
     local prev_ti = anchor
+    local gap_free = true
     for qi = 2, qlen do
         local wanted = query:byte(qi)
         local found = nil
@@ -125,11 +159,66 @@ function M.score(target, original, off, query)
         if gap == 0 then
             score = score + M.BONUS_CONSECUTIVE
         else
+            gap_free = false
             score = score - (M.GAP_START + (gap - 1) * M.GAP_EXTENSION)
         end
         prev_ti = found
     end
 
+    -- Fast path: the needle matched as one contiguous run anchored at the start of
+    -- the path or right after a separator. Re-deriving that alignment backwards
+    -- usually lands on the same hits, so the second scan is skipped — this is the
+    -- shape most queries produce, and skipping it is what keeps the two-pass cost
+    -- off the hot path. Two residuals are accepted deliberately: a run anchored on
+    -- "-", "_" " " or "." earns less than one anchored on a "/", and a later hit
+    -- can trade a one-byte gap for a bigger boundary bonus ("a//" for "a/" scores
+    -- 52 here, 53 on the shifted alignment). Both need the same needle to line up
+    -- at two different separator sites; catching them would cost the extra scan on
+    -- every ordinary hit.
+    if gap_free and at_boundary(original, first_idx0) then
+        return score
+    end
+
+    -- Backwards pass: greedy from the LAST query byte, right to left. Each hit is
+    -- scored at its own position with the same bonus table, and the gap to the
+    -- hit already placed on its right is charged the same way.
+    local back_score = 0
+    local later_ti = nil
+    local first_ti = nil
+    local qi = qlen
+    local wanted = query:byte(qi)
+    for ti = tlen, 1, -1 do
+        if target:byte(ti) == wanted then
+            local idx0 = ti + off - 1
+            back_score = back_score + M.SCORE_MATCH + boundary_bonus(original, idx0, original:byte(idx0 + 1))
+            if later_ti then
+                local gap = later_ti - ti - 1
+                if gap == 0 then
+                    back_score = back_score + M.BONUS_CONSECUTIVE
+                else
+                    back_score = back_score - (M.GAP_START + (gap - 1) * M.GAP_EXTENSION)
+                end
+            end
+            later_ti = ti
+            first_ti = ti
+            qi = qi - 1
+            if qi == 0 then
+                break
+            end
+            wanted = query:byte(qi)
+        end
+    end
+
+    if qi == 0 and first_ti then
+        -- `first_ti` is the leftmost hit, i.e. the first one in reading order: it
+        -- carries the doubled start bonus, like the forward pass's anchor.
+        local first = first_ti + off - 1
+        back_score = back_score + boundary_bonus(original, first, original:byte(first + 1))
+    end
+
+    if back_score > score then
+        return back_score
+    end
     return score
 end
 
@@ -284,12 +373,12 @@ function Top:push(path, score)
         return
     end
 
-    ---@type pi.CompletionRankEntry
-    local entry = { path = path, score = score }
     local heap = self._heap
     local n = self._n
 
     if n < self.capacity then
+        ---@type pi.CompletionRankEntry
+        local entry = { path = path, score = score }
         n = n + 1
         self._n = n
         heap[n] = entry
@@ -306,6 +395,16 @@ function Top:push(path, score)
         return
     end
 
+    -- The window is full, so the root is the worst entry kept. Beating it needs a
+    -- strictly higher score, or an equal score on a shorter/earlier path
+    -- (`worse` is the tie-break), so a strictly lower score is a certain loss:
+    -- reject it before allocating its candidate table.
+    if score < heap[1].score then
+        return
+    end
+
+    ---@type pi.CompletionRankEntry
+    local entry = { path = path, score = score }
     if not worse(heap[1], entry) then
         return -- the window already holds `capacity` entries at least this good
     end

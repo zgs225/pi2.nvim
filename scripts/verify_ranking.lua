@@ -1,28 +1,41 @@
 -- Ranking verification for `@`-mention file completion (issue #136, S2).
 --
---   nvim --headless -u NONE -l scripts/verify_ranking.lua [--root <dir>]
+--   nvim --headless -u NONE -l scripts/verify_ranking.lua [--root <dir>] [--impl <dir>]
 --
--- `--root` selects the checkout whose `lua/` is loaded (default: the repo that
--- contains this script), so the same assertions can be pointed at a baseline.
+-- `--root` selects the CORPUS: the checkout whose `git ls-files` is run
+-- (default: the repo that contains this script), so the same assertions can be
+-- pointed at a baseline checkout.
 --
--- Every assertion runs against the REAL corpus (`git ls-files --cached --others
--- --exclude-standard` of that checkout) with only `pi.cache.files` stubbed — the
--- numbers therefore come from the same file list the completion menu sees.
+-- `--impl` selects only the `lua/` tree that is loaded (default: `--root`'s).
+-- The two are separate on purpose: an A/B or mutation run needs the SAME corpus
+-- with a DIFFERENT implementation, and a `git archive` copy (no `.git`) does not
+-- list the same files at all — pointing `--root` at it changed both sides at
+-- once and made the comparison meaningless. `--impl /tmp/mutant` keeps the
+-- corpus here while loading the mutant's `complete_files`.
 --
--- Three kinds of assertion:
+-- Every real-corpus assertion runs against that corpus (`git ls-files --cached
+-- --others --exclude-standard`) with only `pi.cache.files` stubbed — the numbers
+-- therefore come from the same file list the completion menu sees.
+--
+-- Four kinds of assertion:
 --   1. external oracle — the top-4 lists and the `ui/chat` count published in
 --      the issue for the prototype (S2-3), independent of our own spec;
 --   2. global invariants (S2-2) — ranked block: no duplicate path, at most
 --      MAX_FUZZY_RESULTS fuzzy items, non-increasing `ctx.score`, and every
 --      emitted fuzzy candidate really satisfies `fuzzy_match`;
 --   3. the pass-1-only lock (acceptance #5) — a trailing-slash query emits
---      nothing from the ranked pass, so `@lua/pi/` keeps its prefix order.
+--      nothing from the ranked pass, so `@lua/pi/` keeps its prefix order;
+--   4. reviewer-measured regressions (section 7) — the two-tier window, the
+--      exact-basename directory, duplicate corpus paths and one natural
+--      abbreviation. Each runs on its own small corpus, so a regression names
+--      itself instead of quietly rearranging a top-4 list.
 --
 -- Prints PASS/FAIL per assertion, a summary, and exits 1 on any failure.
 
 local MAX_FUZZY_RESULTS = 100
 
 local root = nil
+local impl = nil
 ---@param argv string[]
 local function parse_args(argv)
     local i = 1
@@ -31,12 +44,22 @@ local function parse_args(argv)
         if a == "--root" then
             root = argv[i + 1]
             if not root or root == "" then
-                print("usage: nvim --headless -u NONE -l scripts/verify_ranking.lua [--root <dir>]")
+                print("usage: nvim --headless -u NONE -l scripts/verify_ranking.lua [--root <dir>] [--impl <dir>]")
                 vim.cmd("cq 2")
             end
             i = i + 2
         elseif a:sub(1, 7) == "--root=" then
             root = a:sub(8)
+            i = i + 1
+        elseif a == "--impl" then
+            impl = argv[i + 1]
+            if not impl or impl == "" then
+                print("usage: nvim --headless -u NONE -l scripts/verify_ranking.lua [--root <dir>] [--impl <dir>]")
+                vim.cmd("cq 2")
+            end
+            i = i + 2
+        elseif a:sub(1, 7) == "--impl=" then
+            impl = a:sub(8)
             i = i + 1
         else
             i = i + 1
@@ -50,8 +73,11 @@ local script = debug.getinfo(1, "S").source:gsub("^@", "")
 local default_root = vim.fn.fnamemodify(script, ":p:h:h")
 root = vim.fn.fnamemodify(root or default_root, ":p")
 root = root:gsub("/+$", "")
+-- Only the `lua/` tree moves; the corpus above stays put (see the header).
+impl = vim.fn.fnamemodify(impl or root, ":p")
+impl = impl:gsub("/+$", "")
 
-package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+package.path = impl .. "/lua/?.lua;" .. impl .. "/lua/?/init.lua;" .. package.path
 
 --- Files handed to `complete_files` by the stubbed cache.
 ---@type string[]
@@ -128,6 +154,28 @@ local function failure_detail(ok, when_failed)
         return nil
     end
     return when_failed
+end
+
+--- First non-monotonic step of a run's fuzzy block, or nil when every fuzzy item
+--- carries a numeric `ctx.score` and the block never steps up (the window
+--- contract: the ranked tail is emitted best-first).
+---@param list pi.VerifyItem[]
+---@return string?
+local function non_increasing_violation(list)
+    local last_score = nil
+    for _, item in ipairs(list) do
+        if item.fuzzy then
+            local score = item.ctx and item.ctx.score
+            if type(score) ~= "number" then
+                return string.format("`%s` has no numeric ctx.score", item.path)
+            end
+            if last_score and score > last_score then
+                return string.format("`%s` scored %d after %d", item.path, score, last_score)
+            end
+            last_score = score
+        end
+    end
+    return nil
 end
 
 ---@param list pi.VerifyItem[]
@@ -267,9 +315,10 @@ end
 local corpus = real_corpus(root)
 current_files = corpus
 print("verify_ranking: @-mention file completion ranking")
-print("root:   " .. root)
-print("module: " .. debug.getinfo(completion.complete_files, "S").source:gsub("^@", ""))
-print(string.format("corpus: %d files", #corpus))
+print("root:    " .. root .. " (corpus)")
+print("impl:    " .. impl .. " (lua/)")
+print("module:  " .. debug.getinfo(completion.complete_files, "S").source:gsub("^@", ""))
+print(string.format("corpus:  %d files", #corpus))
 print("")
 
 -- 1. Oracle: `init` — the query from the issue's acceptance screenshot.
@@ -368,9 +417,7 @@ for _, q in ipairs(GLOBAL_QUERIES) do
     local seen = {}
     local dupes = {}
     local fuzzy = 0
-    local non_monotonic = nil
     local unmatched = {}
-    local last_score = nil
     for _, item in ipairs(list) do
         if seen[item.path] then
             dupes[#dupes + 1] = item.path
@@ -378,19 +425,12 @@ for _, q in ipairs(GLOBAL_QUERIES) do
         seen[item.path] = true
         if item.fuzzy then
             fuzzy = fuzzy + 1
-            local score = item.ctx and item.ctx.score
-            if type(score) ~= "number" then
-                non_monotonic = non_monotonic or string.format("`%s` has no numeric ctx.score", item.path)
-            elseif last_score and score > last_score then
-                non_monotonic = non_monotonic or string.format("`%s` scored %d after %d", item.path, score, last_score)
-            else
-                last_score = score
-            end
             if not completion.fuzzy_match(q, item.path) then
                 unmatched[#unmatched + 1] = item.path
             end
         end
     end
+    local non_monotonic = non_increasing_violation(list)
 
     check(string.format("`%s`: no duplicate emitted path", q), #dupes == 0, joined(dupes))
     check(
@@ -506,6 +546,109 @@ do
             #emitted_prefix,
             #fuzzy
         )
+    )
+end
+
+-- 7. Reviewer-measured regressions that no top-4 oracle above can see: the
+-- two-tier window, the exact-basename directory exemption, duplicate corpus
+-- paths, and one natural abbreviation. Each runs on its own corpus (restored
+-- afterwards), so a regression names itself instead of quietly rearranging a
+-- list that another assertion already covers.
+do
+    --- Run `fn` against `files`, then put the real corpus back.
+    ---@param files string[]
+    ---@param fn fun()
+    local function with_corpus(files, fn)
+        current_files = files
+        fn()
+        current_files = corpus
+    end
+
+    ---@param list pi.VerifyItem[]
+    ---@param path string
+    ---@return pi.VerifyItem?
+    local function find_item(list, path)
+        for _, item in ipairs(list) do
+            if item.path == path then
+                return item
+            end
+        end
+        return nil
+    end
+
+    --- Every path of a run, in emitted order.
+    ---@param list pi.VerifyItem[]
+    ---@return string[]
+    local function all_paths(list)
+        return head_paths(list, #list)
+    end
+
+    -- 7a. Tier B always competes. 120 basenames match `abc` only through wide
+    -- gaps — 16 + (16-11) + (16-7) + NAME_BONUS 24 = 70 — and fill the whole
+    -- 100-item window; `a/b/c/zzz.lua` is a WHOLE-PATH hit whose basename
+    -- (`zzz.lua`) does not match at all — 16 + 8*2 + (16+8-3) + (16+8-3) = 74 —
+    -- and must survive them. The 121-path corpus from the issue does NOT
+    -- discriminate: there the whole-path hit scores BELOW the basename hits, so
+    -- a Tier-A-only window keeps it by accident.
+    local wide = {}
+    for i = 1, 120 do
+        wide[i] = string.format("n/axxxxxxxxxbxxxxxc_%03d.lua", i)
+    end
+    wide[#wide + 1] = "a/b/c/zzz.lua"
+    with_corpus(wide, function()
+        local list = run("abc")
+        local present = find_item(list, "a/b/c/zzz.lua") ~= nil
+        local ok = present and #list == MAX_FUZZY_RESULTS
+        check(
+            "`abc`: a whole-path hit (74) survives 120 basename hits (70) in one window",
+            ok,
+            failure_detail(ok, string.format("whole-path hit present=%s, %d items", tostring(present), #list))
+        )
+        local violation = non_increasing_violation(list)
+        check("`abc`: fuzzy ctx.score non-increasing", violation == nil, violation)
+    end)
+
+    -- 7b. A directory whose OWN basename is exactly the typed text stays
+    -- reachable even though pass 1 collapsed it into its ancestor: `x` shows
+    -- `xylophone/` from pass 1, and `xylophone/src/x/` must come from the ranked
+    -- pass. The ancestor-block rule used to swallow it.
+    with_corpus({ "xylophone/a.lua", "xylophone/src/x/file.lua" }, function()
+        local list = run("x")
+        local dir = find_item(list, "xylophone/src/x/")
+        local ok = dir ~= nil and dir.kind == "dir"
+        check(
+            "`x` offers the directory whose own basename is `x`",
+            ok,
+            failure_detail(ok, "got " .. joined(all_paths(list)))
+        )
+    end)
+
+    -- 7c. A corpus that repeats a path must still emit it once: pass 1 collapses
+    -- directories through `seen_dirs` and files through `seen_files`, so three
+    -- copies of `lua/a/x.lua` next to `lua/a/y.lua` are exactly two items.
+    with_corpus({ "lua/a/x.lua", "lua/a/x.lua", "lua/a/x.lua", "lua/a/y.lua" }, function()
+        local list = run("lua/a/")
+        local paths = all_paths(list)
+        local ok = #paths == 2 and paths[1] == "lua/a/x.lua" and paths[2] == "lua/a/y.lua"
+        check(
+            "`lua/a/` emits 2 items for a corpus holding one path 3 times",
+            ok,
+            failure_detail(ok, "got " .. joined(paths))
+        )
+    end)
+
+    -- 7d. A natural abbreviation on the REAL corpus. `compini` scored
+    -- `lua/pi/completion/init.lua` 137 before the two-pass scan and 147 after;
+    -- the assertion pins presence plus the GAIN (>= 147), never the exact rank —
+    -- the neighbours' scores move whenever the corpus grows a file.
+    local abbreviation = run("compini")
+    local target = find_item(abbreviation, "lua/pi/completion/init.lua")
+    local target_score = target and target.ctx and target.ctx.score
+    local abbreviation_ok = target ~= nil and type(target_score) == "number" and target_score >= 147
+    check(
+        "`compini` offers lua/pi/completion/init.lua with ctx.score >= 147",
+        abbreviation_ok,
+        failure_detail(abbreviation_ok, string.format("score %s in %d items", tostring(target_score), #abbreviation))
     )
 end
 

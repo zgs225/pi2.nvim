@@ -9,6 +9,10 @@
 --- ends with "/". That trailing slash belongs to the *basename*, so the file
 --- `lua/pi` and the directory `lua/pi/` are two different basenames: they are
 --- never disambiguated against each other because they already differ.
+---
+--- Each candidate carries its current label string, so a growth round prepends
+--- the newly consumed segment instead of re-rendering the path from scratch:
+--- one O(#pending) round, never O(#pending * depth).
 
 local M = {}
 
@@ -17,14 +21,12 @@ local M = {}
 ---@field label string shortest unique trailing path, e.g. "pi/init.lua"; a directory keeps its trailing "/"
 ---@field detail string? the parent prefix consumed by the label, e.g. "lua/"; nil when nothing was dropped
 
---- One parsed candidate path.
----@class pi.CompletionLabelParts
----@field segments string[] path segments, basename last and without its trailing slash
----@field dir boolean the candidate is a directory (its input ended with "/")
-
 --- Split a candidate into segments, remembering whether it is a directory.
+--- Returning two values (instead of a parts table) keeps the per-candidate
+--- allocation count down on a list of thousands.
 ---@param path string
----@return pi.CompletionLabelParts
+---@return string[] segments path segments, basename last and without its trailing slash
+---@return boolean dir the candidate is a directory (its input ended with "/")
 local function parse(path)
     local body = path
     local dir = false
@@ -43,21 +45,7 @@ local function parse(path)
         segments[#segments + 1] = body:sub(start, slash - 1)
         start = slash + 1
     end
-    return { segments = segments, dir = dir }
-end
-
---- Render the last `depth` segments as a label, keeping a directory's slash.
----@param parts pi.CompletionLabelParts
----@param depth integer trailing segment count; 1 is the basename
----@return string
-local function render(parts, depth)
-    local segments = parts.segments
-    local count = #segments
-    local label = table.concat(segments, "/", count - depth + 1, count)
-    if parts.dir then
-        return label .. "/"
-    end
-    return label
+    return segments, dir
 end
 
 --- Shortest unique trailing path segments for a candidate set.
@@ -71,14 +59,25 @@ end
 ---@return table<string, pi.CompletionLabel> keyed by the exact input path string
 function M.unique(paths)
     local count = #paths
-    ---@type pi.CompletionLabelParts[]
-    local parts = {}
+    ---@type table<integer, string[]> candidate index -> segments, basename last
+    local segments_of = {}
+    ---@type table<integer, integer> candidate index -> segments the label does not show yet
+    local remaining = {}
+    ---@type table<integer, string> candidate index -> label at the current depth
+    local label = {}
     ---@type table<string, integer[]> rendered basename -> candidate indexes
     local groups = {}
     for index = 1, count do
-        local parsed = parse(paths[index])
-        parts[index] = parsed
-        local basename = render(parsed, 1)
+        local segments, dir = parse(paths[index])
+        local total = #segments
+        segments_of[index] = segments
+        remaining[index] = total - 1
+        -- The depth-1 label is the bare basename, slash included for a directory.
+        local basename = segments[total]
+        if dir then
+            basename = basename .. "/"
+        end
+        label[index] = basename
         local group = groups[basename]
         if group then
             group[#group + 1] = index
@@ -87,45 +86,59 @@ function M.unique(paths)
         end
     end
 
-    ---@type table<integer, integer> candidate index -> trailing segment count
-    local depth = {}
-    for index = 1, count do
-        depth[index] = 1
-    end
-
     for _, group in pairs(groups) do
-        -- Only the members that still collide at the current depth are pending;
-        -- a member that became unique keeps its depth, and a label with a
-        -- different segment count can never equal it later.
-        ---@type integer[]?
-        local pending = group
-        while pending do
-            ---@type table<string, integer[]>
-            local buckets = {}
-            for _, index in ipairs(pending) do
-                local label = render(parts[index], depth[index])
-                local bucket = buckets[label]
-                if bucket then
-                    bucket[#bucket + 1] = index
-                else
-                    buckets[label] = { index }
-                end
-            end
-            local grown = {}
-            for _, bucket in pairs(buckets) do
-                if #bucket > 1 then
-                    for _, index in ipairs(bucket) do
-                        if depth[index] < #parts[index].segments then
-                            depth[index] = depth[index] + 1
+        -- A lone candidate cannot collide with anything, so it keeps its depth
+        -- without a single table lookup.
+        if #group > 1 then
+            -- `group` is already the first round's only bucket: every member
+            -- shares the basename label, so round 1 needs no bucketing pass.
+            -- Later rounds re-bucket only what still collides; a member that
+            -- became unique keeps its depth, and a member that ran out of
+            -- segments cannot equal a sibling that kept growing.
+            ---@type integer[][] buckets, each holding the indexes sharing one label
+            local buckets = { group }
+            while true do
+                local grown = {}
+                for b = 1, #buckets do
+                    local bucket = buckets[b]
+                    for i = 1, #bucket do
+                        local index = bucket[i]
+                        local left = remaining[index]
+                        if left > 0 then
+                            remaining[index] = left - 1
+                            -- `left` is exactly the segment in front of the
+                            -- current label, so prepending it IS the next
+                            -- render: a trailing "/" of a directory label is a
+                            -- suffix and survives untouched.
+                            label[index] = segments_of[index][left] .. "/" .. label[index]
                             grown[#grown + 1] = index
                         end
                     end
                 end
+                if #grown == 0 then
+                    break
+                end
+                -- Re-hash the labels that just changed. A bucket that ends up
+                -- with one member is dropped: it has nothing left to collide
+                -- with.
+                local by_label = {}
+                local next_buckets = {}
+                for i = 1, #grown do
+                    local index = grown[i]
+                    local current = label[index]
+                    local bucket = by_label[current]
+                    if bucket then
+                        local size = #bucket + 1
+                        bucket[size] = index
+                        if size == 2 then
+                            next_buckets[#next_buckets + 1] = bucket
+                        end
+                    else
+                        by_label[current] = { index }
+                    end
+                end
+                buckets = next_buckets
             end
-            if #grown == 0 then
-                break
-            end
-            pending = grown
         end
     end
 
@@ -133,10 +146,10 @@ function M.unique(paths)
     local labels = {}
     for index = 1, count do
         local path = paths[index]
-        local label = render(parts[index], depth[index])
-        local prefix = path:sub(1, #path - #label)
+        local label_text = label[index]
+        local prefix = path:sub(1, #path - #label_text)
         labels[path] = {
-            label = label,
+            label = label_text,
             detail = prefix ~= "" and prefix or nil,
         }
     end

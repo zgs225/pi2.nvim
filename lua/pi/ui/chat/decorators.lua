@@ -11,11 +11,15 @@
 --- `@` and any `#L…` suffix stay outside the concealed range and keep the
 --- `PiMention` highlight.
 ---
---- Conceal only happens at `conceallevel >= 2` in the window showing the prompt
---- (the π windows set it), so below that no label is drawn at all: without
---- conceal the label would be ADDED next to the still-visible path and every
---- mention would read twice. The buffer text itself is untouched —
---- `Prompt:text()`, mention expansion and yanks still see the real path.
+--- Conceal needs BOTH conditions, so a label is only drawn where conceal really
+--- happens: `conceallevel >= 2` in the window showing the prompt, and — on the
+--- CURSOR LINE only — the current mode's letter in `'concealcursor'` (that
+--- option never affects other lines). Without conceal the label would be ADDED
+--- next to the still-visible path and every mention would read twice, so the
+--- label is dropped instead: below `conceallevel=2` for the whole buffer, and on
+--- the cursor line when the mode is not listed. The buffer text itself is
+--- untouched — `Prompt:text()`, mention expansion and yanks still see the real
+--- path.
 
 local M = {}
 
@@ -28,6 +32,7 @@ local ns = vim.api.nvim_create_namespace("pi-prompt-decorators")
 ---@field row integer 0-based row of the mention
 ---@field col integer 0-based byte column of the first path byte (just past the "@")
 ---@field end_col integer exclusive 0-based byte column of the path end
+---@field full_end_col integer exclusive 0-based byte column of the WHOLE mention: the path plus any `#L…` suffix (the end of the `PiMention` highlight)
 ---@field path string mentioned path, without the "@" and without a `#L…` range suffix
 ---@field kind "file"|"dir" resolved kind, from a trailing "/" or `pi.cache.files.exists`
 
@@ -78,27 +83,79 @@ local function cursor_in(buf)
     return pos[1] - 1, pos[2]
 end
 
+--- Value of one window-local option of the window showing `buf`, or nil.
+---
+--- Read defensively: `bufwinid` and the option lookup are both wrapped in pcall
+--- (the buffer may be in no window at all, and the window can disappear between
+--- the two calls), so a decoration pass can never fail on it.
+---@param buf integer
+---@param name string window-local option name
+---@return any? value
+local function window_option(buf, name)
+    local ok_win, win = pcall(vim.fn.bufwinid, buf)
+    if not ok_win or type(win) ~= "number" or win <= 0 then
+        return nil
+    end
+    local ok, value = pcall(vim.api.nvim_get_option_value, name, { win = win })
+    return ok and value or nil
+end
+
 --- Conceal level in effect for `buf`.
 ---
 --- Concealing an extmark range needs `conceallevel >= 2` in the window showing
---- the buffer, so the label is only correct when that window says so. Read
---- defensively: `bufwinid` and the window option are both wrapped in pcall (the
---- buffer may be in no window at all, and the window can disappear between the
---- two calls), and a buffer in no window falls back to the global value — there
---- is no window to ask, and the fallback keeps a headless spec meaningful.
+--- the buffer, so the label is only correct when that window says so. A buffer
+--- in no window falls back to the global value — there is no window to ask, and
+--- the fallback keeps a headless spec meaningful.
 ---@param buf integer
 ---@return integer level 0..3
 local function conceal_level(buf)
-    local ok_win, win = pcall(vim.fn.bufwinid, buf)
-    if ok_win and type(win) == "number" and win > 0 then
-        local ok, level = pcall(function()
-            return vim.wo[win].conceallevel
-        end)
-        if ok and type(level) == "number" then
-            return level
-        end
+    local level = window_option(buf, "conceallevel")
+    if type(level) == "number" then
+        return level
     end
     return vim.o.conceallevel
+end
+
+--- `'concealcursor'` mode letter of the CURRENT mode.
+---
+--- On the cursor line conceal additionally needs this letter in
+--- `'concealcursor'`; the option is per mode, not per line, so one letter
+--- describes the whole pass. Derived from `mode()`'s first character: Replace is
+--- Insert for this purpose, the Visual/Select variants (`V`, CTRL-V, `s`, `S`,
+--- CTRL-S) are Visual, and everything else maps to its own first letter —
+--- `n`/`no`/`niI` to Normal, `c` to Command-line, `t` to Terminal. Guarded with
+--- pcall: mode inspection must never fail a decoration pass, and Normal is the
+--- conservative default (an unmatched letter only means "no label here").
+---@return string letter
+local function mode_letter()
+    local ok, mode = pcall(vim.fn.mode)
+    if not ok or type(mode) ~= "string" or mode == "" then
+        return "n"
+    end
+    local first = mode:sub(1, 1)
+    if first == "R" then
+        return "i"
+    end
+    if first == "V" or first == "S" or first == "\22" or first == "\19" then
+        return "v"
+    end
+    return first
+end
+
+--- Does conceal apply on the CURSOR LINE of `buf` in the current mode?
+---
+--- `'conceallevel'` alone is not enough: with `'concealcursor'` missing the
+--- current mode (Vim's default is "") the cursor line keeps its raw path
+--- visible, so a label drawn there would show the mention twice. The global
+--- value is the no-window fallback, mirroring `conceal_level`.
+---@param buf integer
+---@return boolean
+local function cursor_line_conceals(buf)
+    local value = window_option(buf, "concealcursor")
+    if type(value) ~= "string" then
+        value = vim.o.concealcursor
+    end
+    return type(value) == "string" and value:find(mode_letter(), 1, true) ~= nil
 end
 
 --- Virtual text chunks for one label, or nil when it would not fit.
@@ -144,7 +201,8 @@ end
 ---@param mentions pi.PromptMention[]
 ---@param cursor_row integer? 0-based row of the cursor, nil when unknown
 ---@param cursor_col integer? 0-based byte column of the cursor
-local function decorate_labels(buf, mentions, cursor_row, cursor_col)
+---@param cursor_conceals boolean whether conceal applies on the cursor line
+local function decorate_labels(buf, mentions, cursor_row, cursor_col, cursor_conceals)
     ---@type table<string, true>
     local seen = {}
     ---@type string[]
@@ -164,10 +222,21 @@ local function decorate_labels(buf, mentions, cursor_row, cursor_col)
     local labels = require("pi.completion.labels").unique(paths)
     for _, mention in ipairs(mentions) do
         -- The mention under the cursor is being edited, so it keeps showing its
-        -- real path. "Either end" of the covered range counts as inside.
-        local editing = cursor_row == mention.row and cursor_col >= mention.col and cursor_col <= mention.end_col
+        -- real path. "Either end" of the covered range counts as inside, and the
+        -- range is the WHOLE mention — the path plus any `#L…` suffix, exactly
+        -- what the `PiMention` highlight covers — so a cursor in the suffix
+        -- still shows the raw path.
+        local on_cursor_line = cursor_row ~= nil and cursor_row == mention.row
+        local editing = on_cursor_line
+            and cursor_col ~= nil
+            and cursor_col >= mention.col
+            and cursor_col <= mention.full_end_col
+        -- 'concealcursor' only ever concerns the cursor line: when the current
+        -- mode is not listed there, the raw path stays visible on that line and
+        -- an inline label would read the mention out twice.
+        local concealable = not on_cursor_line or cursor_conceals
         local info = labels[mention.path]
-        if info and not editing then
+        if info and not editing and concealable then
             local chunks = label_chunks(mention.path, mention.kind, info.label)
             if chunks then
                 -- Conceal the path bytes and insert the label in their place:
@@ -219,9 +288,12 @@ function M.update(buf)
     if labels_on and conceal_level(buf) < 2 then
         labels_on = false
     end
-    local cursor_row, cursor_col = nil, nil
+    local cursor_row, cursor_col, cursor_conceals = nil, nil, false
     if labels_on then
         cursor_row, cursor_col = cursor_in(buf)
+        -- Only the cursor line depends on 'concealcursor'; without a cursor row
+        -- there is no such line and no option to read.
+        cursor_conceals = cursor_row ~= nil and cursor_line_conceals(buf)
     end
 
     -- @mention highlights (+ the mentions the labels are built from)
@@ -259,6 +331,9 @@ function M.update(buf)
                         row = row - 1,
                         col = start,
                         end_col = start + #path,
+                        -- `finish` is the exclusive end of `@` + `clean`, i.e.
+                        -- the highlight's `end_col`: path plus any `#L…`.
+                        full_end_col = finish,
                         path = path,
                         -- A trailing "/" settles it without any filesystem
                         -- work; otherwise the resolution already classified it.
@@ -271,7 +346,7 @@ function M.update(buf)
     end
 
     if #resolved > 0 then
-        decorate_labels(buf, resolved, cursor_row, cursor_col)
+        decorate_labels(buf, resolved, cursor_row, cursor_col, cursor_conceals)
     end
 end
 

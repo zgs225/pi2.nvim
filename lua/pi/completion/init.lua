@@ -85,6 +85,7 @@ function M.complete_files(prefix, make_item)
     local dir_first = prefix:sub(-1) == "/" and completion.dir_first ~= false
     local items = {}
     local seen_dirs = {}
+    local seen_files = {}
     local prefix_matched = {}
 
     local plen = #prefix
@@ -110,7 +111,11 @@ function M.complete_files(prefix, make_item)
                     pass1_paths[#pass1_paths + 1] = dir
                     pass1_dirs[#pass1_dirs + 1] = true
                 end
-            else
+            elseif not seen_files[path] then
+                -- FilesCache normally returns unique paths and directories are
+                -- already collapsed by `seen_dirs`; a corpus that repeats a path
+                -- still emits it exactly once.
+                seen_files[path] = true
                 pass1_paths[#pass1_paths + 1] = path
                 pass1_dirs[#pass1_dirs + 1] = false
             end
@@ -210,26 +215,53 @@ function M.complete_files(prefix, make_item)
             emitted_dirs[#emitted_dirs + 1] = dir
         end
 
+        --- Whether pass 1 lists this very directory (or the level above it does).
+        ---
+        --- Pass 1 derives a candidate from each matching file's first segment
+        --- boundary after the typed prefix, so "the trailing slash is the first
+        --- slash at/after the prefix" is exactly its own criterion, including its
+        --- case sensitivity (`path:sub(1, plen) == prefix`).
+        ---@param dir string directory path with a trailing "/"
+        ---@return boolean
+        local function pass1_lists(dir)
+            return #dir > plen and dir:sub(1, plen) == prefix and dir:find("/", plen + 1, true) == #dir
+        end
+
         --- Whether a fuzzy directory candidate would only repeat navigation
-        --- pass 1 already offers.
+        --- pass 1 already offers. A directory pass 1 does NOT list stays
+        --- reachable, including one whose own basename is the typed text.
         ---@param dir string directory path with a trailing "/"
         ---@param lower string `dir:lower()` from the memo
+        ---@param name string basename of `dir` in ORIGINAL case
         ---@return boolean
-        local function dir_blocked(dir, lower)
+        local function dir_blocked(dir, lower, name)
             if has_slash then
                 -- A query with a "/" is a navigation query: pass 1 owns it, and
                 -- the ranked pass must not re-list the levels it already shows.
                 return true
             end
+            if pass1_lists(dir) then
+                return true -- pass 1 already emits it, do not repeat it
+            end
+            if name == prefix then
+                -- NAME_EXACT: the directory's OWN basename is exactly the typed
+                -- text, which outranks the ancestor pass 1 collapsed it into
+                -- ("xylophone/src/x/" for "x"). Case-EXACT on purpose — a case
+                -- variant such as "LUA/" for "lua" falls to the rule below.
+                return false
+            end
             if lower:sub(1, nlen) == needle then
-                -- The user has already typed this directory's own name; pass 1
-                -- shows it (possibly under a different case).
+                -- The typed text already reaches this directory once case is
+                -- ignored. Pass 1 lists that level when the case matches, and
+                -- when it does not the same level is reachable there under the
+                -- spelling the cache uses — so a second entry here would only
+                -- duplicate that navigation ("LI/" for "li").
                 return true
             end
             for i = 1, #emitted_dirs do
                 local emitted = emitted_dirs[i]
                 if dir:sub(1, #emitted) == emitted then
-                    return true -- equal to, or below, a directory pass 1 emitted
+                    return true -- below a directory pass 1 emitted (deeper levels)
                 end
             end
             return false
@@ -250,18 +282,21 @@ function M.complete_files(prefix, make_item)
             end
             for i = 1, #dir_set.paths do
                 local dir = dir_set.paths[i]
-                if not dir_blocked(dir, dir_set.lower[i]) then
-                    local name = sensitive and dir_set.names[i] or dir_set.lnames[i]
-                    local score = Rank.score(name, dir, dir_set.bstart[i], needle)
+                local name = dir_set.names[i]
+                if not dir_blocked(dir, dir_set.lower[i], name) then
+                    -- `name` stays original-case for the blocking rule above; the
+                    -- score reads the same case the needle does.
+                    local scored = sensitive and name or dir_set.lnames[i]
+                    local score = Rank.score(scored, dir, dir_set.bstart[i], needle)
                     if score then
-                        push(dir, score + (name == needle and Rank.NAME_EXACT or Rank.NAME_BONUS))
+                        push(dir, score + (scored == needle and Rank.NAME_EXACT or Rank.NAME_BONUS))
                     end
                 end
             end
-            if top:full() then
-                emit_ranked()
-                return items
-            end
+            -- No early return when the window filled up in Tier A: Tier B must
+            -- still compete, or a much better whole-path match would be dropped
+            -- purely because 100 basename hits existed. The heap keeps the best
+            -- MAX_FUZZY_RESULTS of both tiers.
         end
 
         -- Tier B: whole-path scan tops the window up. A "/" query never ran
@@ -278,7 +313,7 @@ function M.complete_files(prefix, make_item)
         for i = 1, #dir_set.paths do
             local dir = dir_set.paths[i]
             local lower = dir_set.lower[i]
-            if not pushed[dir] and not dir_blocked(dir, lower) then
+            if not pushed[dir] and not dir_blocked(dir, lower, dir_set.names[i]) then
                 local score = Rank.score(sensitive and dir or lower, dir, 0, needle)
                 if score then
                     push(dir, score)

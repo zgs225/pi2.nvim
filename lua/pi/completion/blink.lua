@@ -21,6 +21,19 @@ local function decorate(path, kind, item_ctx)
     return label, { description = item_ctx.detail or "" }
 end
 
+--- LSP kind for a path item. A directory must stay `Folder`, never `File`:
+--- that is what blink's own path source emits (`sources/path/lib.lua`), and
+--- blink resolves it to `appearance.kinds.Folder` for the popup glyph (and to
+--- `sort.kind`'s bucket when that sort is configured).
+---@param kind "file"|"dir"
+---@return vim.lsp.protocol.CompletionItemKind
+local function lsp_kind(kind)
+    if kind == "dir" then
+        return vim.lsp.protocol.CompletionItemKind.Folder
+    end
+    return vim.lsp.protocol.CompletionItemKind.File
+end
+
 ---@type table<string, vim.lsp.protocol.CompletionItemKind>
 local source_kinds = {
     extension = vim.lsp.protocol.CompletionItemKind.Event,
@@ -113,16 +126,26 @@ function source:get_completions(ctx, callback)
         item_ctx = item_ctx or { dir_first = false, label = path, detail = nil }
         local label, label_details = decorate(path, kind, item_ctx)
         if is_fuzzy then
-            -- Ranked hits keep the full path as label (no compact prefix), sort
-            -- behind every prefix item ("1" vs "0") and, inside that block,
-            -- best score first: blink compares sortText lexicographically, so
-            -- emit (99999 - score) as a fixed-width 6-digit tail. Clamped because
-            -- the score is unbounded and must never spill past 6 digits.
+            -- Ranked hits keep the full path as label (no compact prefix) and
+            -- sort behind every prefix item ("1" vs "0"). Inside that block
+            -- sortText is a TIE-BREAK, not a rank order: blink's default
+            -- `fuzzy.sorts = { "score", "sort_text" }` compares its own fuzzy
+            -- score first and only looks at sortText when two scores are exactly
+            -- equal, so this tail cannot reorder unequal scores. The returned
+            -- order is fully honoured only by the built-in <C-x><C-u> popup
+            -- (see omnifunc.lua), which keeps it as-is. In blink, `score_offset`
+            -- is the only lever that reliably lifts items — hence the positive
+            -- offset for `dir_first` directories below.
+            -- sortText is compared lexicographically, so the tail is
+            -- (99999 - score) as a fixed-width 6-digit zero-padded number:
+            -- equal widths make lexicographic order equal numeric order. The
+            -- clamp keeps it non-negative and exactly 6 digits wide — a raw
+            -- score below 0 (or a missing one) clamps to 0, whose tail 099999
+            -- therefore ties with every other clamped/zero score.
             local clamped = math.max(0, math.min(item_ctx.score or 0, 99999))
             return {
                 label = label,
-                kind = kind == "dir" and vim.lsp.protocol.CompletionItemKind.Folder
-                    or vim.lsp.protocol.CompletionItemKind.File,
+                kind = lsp_kind(kind),
                 insertText = "@" .. path,
                 filterText = "@" .. path,
                 sortText = "1" .. string.format("%06d", 99999 - clamped) .. path,
@@ -132,8 +155,7 @@ function source:get_completions(ctx, callback)
         end
         return {
             label = label,
-            kind = kind == "dir" and vim.lsp.protocol.CompletionItemKind.Folder
-                or vim.lsp.protocol.CompletionItemKind.File,
+            kind = lsp_kind(kind),
             insertText = "@" .. path,
             filterText = "@" .. path,
             sortText = "0" .. path,

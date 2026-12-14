@@ -20,6 +20,17 @@ local function decorate(path, kind, item_ctx)
     return Icons.get(path, kind) .. " " .. item_ctx.label
 end
 
+--- Popup `kind` letter per item type, as documented under |complete-items|.
+--- That list is v/f/m/t/d only and **none of it means "directory"**: `d` is
+--- "#define or macro", which is what folder items used to be drawn as in the
+--- popup. `f` ("function or method") is already taken by files, so directories
+--- get `m` ("member of a struct or class") — the only remaining letter that
+--- describes a container, i.e. an entry of the file tree that holds others.
+--- Any of them is a stand-in (Vim has no folder kind); the point is that a
+--- directory is never labelled a macro. `abbr`/`word`/`menu` are unaffected.
+---@type table<"file"|"dir", string>
+local kind_letter = { file = "f", dir = "m" }
+
 ---@param findstart integer
 ---@param base string
 ---@return integer|table[]
@@ -77,7 +88,7 @@ function M.completefunc(findstart, base)
                 word = "@" .. path,
                 abbr = decorate(path, kind, item_ctx),
                 menu = item_ctx.detail and ("[Pi] " .. item_ctx.detail) or "[Pi]",
-                kind = kind == "dir" and "d" or "f",
+                kind = kind_letter[kind] or kind_letter.file,
             }
         end)
     )

@@ -1,10 +1,20 @@
 -- Performance budget for `@`-mention file completion (issue #136, step S5).
 --
---   nvim --headless -u NONE -l scripts/bench_completion.lua [--root <dir>]
+--   nvim --headless -u NONE -l scripts/bench_completion.lua [--root <dir>] [--impl <dir>]
 --
--- `--root` selects the checkout whose `lua/` is loaded (default: the repo that
--- contains this script). It exists so the SAME script measures the pre-change
--- baseline: `git archive <sha> | tar -x -C /tmp/base` then `--root /tmp/base`.
+-- `--root` selects the CORPUS: the checkout whose file list is measured
+-- (default: the repo that contains this script).
+--
+-- `--impl` selects only the `lua/` tree that is loaded (default: `--root`'s). It
+-- exists for a PAIRED A/B on the SAME corpus — the only comparison this machine
+-- can support, since load 8 vs load 26 moves every number by ~2x:
+--   git archive HEAD | tar -x -C /tmp/bench_head
+--   nvim … bench_completion.lua                     # current lua/
+--   nvim … bench_completion.lua --impl /tmp/bench_head   # pre-change lua/
+-- Both runs then score the identical file list, so a row that moves is the
+-- implementation's doing (as far as the load stamp agrees). Pointing `--root` at
+-- a `git archive` copy instead changes BOTH sides at once — it re-lists a
+-- different corpus (no `.git`) — which is why the two flags are separate.
 --
 -- The script stubs `pi.cache.files` (the corpus) and nothing else, so the only
 -- thing it measures is `complete_files`: pass 1 (prefix scan + directory
@@ -20,9 +30,20 @@
 -- for information only — it is a cold-start number, not a keystroke cost.
 --
 -- "steady-state" = the same `files` array across calls, i.e. the memo is warm;
--- that is what a keystroke after the first one costs. "first-call" pays for the
--- memo. Both use the median of ITERATIONS runs after WARMUPS discarded ones, timed
--- with `vim.loop.hrtime()`.
+-- that is what a keystroke after the first one costs. "first-call" is ONE call
+-- on a files array the memo has never seen, so it pays the index build (path,
+-- basename, lowercase and directory sets) over the whole corpus plus the scan.
+--
+-- When does a user pay the first-call number? NOT once per session. The memo is
+-- keyed on the identity of the files array, and `pi.cache.files` rebuilds that
+-- array on every refresh — the 5 s TTL re-lists the workspace, and
+-- `invalidate()` (a file created, written or deleted, a git state change) does
+-- the same. The realistic shape is "first mention completion after an idle gap",
+-- repeated all day, which is why it has its own budget instead of being folded
+-- into the steady-state median.
+--
+-- Load: the header stamps /proc/loadavg. This is a shared machine, so an
+-- unlabelled microsecond number looks trustworthy and is not.
 --
 -- Noise: this is a shared machine (test suites and other editors run next to the
 -- benchmark), so a round can come out several percent slower as a whole without
@@ -42,14 +63,19 @@ local BUDGET_REAL_STEADY = 500
 local BUDGET_SYNTHETIC_STEADY = 6000
 local BUDGET_REAL_FIRST = 3000
 
+--- Benchmark queries, run against both corpora. `pi` is the worst real query the
+--- reviewer measured (~528 us warm on this tree): it matches a segment in almost
+--- every path (`lua/pi/**`), so it is the only one that can miss the 500 us
+--- steady-state budget.
 ---@type string[]
-local QUERIES = { "init", "cfg", "ui/chat", "chat" }
+local QUERIES = { "init", "cfg", "ui/chat", "chat", "pi" }
 --- Files in the synthetic corpus (see `synthetic_corpus`).
 local SYNTHETIC_SIZE = 20000
 --- Of those, how many are `lua/pi/<mod>/<mod>NNN.lua`-shaped.
 local SYNTHETIC_MODULES = 300
 
 local root = nil
+local impl = nil
 ---@param argv string[]
 local function parse_args(argv)
     local i = 1
@@ -58,12 +84,22 @@ local function parse_args(argv)
         if a == "--root" then
             root = argv[i + 1]
             if not root or root == "" then
-                print("usage: nvim --headless -u NONE -l scripts/bench_completion.lua [--root <dir>]")
+                print("usage: nvim --headless -u NONE -l scripts/bench_completion.lua [--root <dir>] [--impl <dir>]")
                 vim.cmd("cq 2")
             end
             i = i + 2
         elseif a:sub(1, 7) == "--root=" then
             root = a:sub(8)
+            i = i + 1
+        elseif a == "--impl" then
+            impl = argv[i + 1]
+            if not impl or impl == "" then
+                print("usage: nvim --headless -u NONE -l scripts/bench_completion.lua [--root <dir>] [--impl <dir>]")
+                vim.cmd("cq 2")
+            end
+            i = i + 2
+        elseif a:sub(1, 7) == "--impl=" then
+            impl = a:sub(8)
             i = i + 1
         else
             i = i + 1
@@ -79,9 +115,22 @@ local default_root = vim.fn.fnamemodify(script, ":p:h:h")
 root = vim.fn.fnamemodify(root or default_root, ":p")
 root = root:gsub("/+$", "")
 
--- Load `pi.*` from the requested checkout. The `?/init.lua` pattern is what
--- resolves `pi.completion`-style packages; `?.lua` covers plain modules.
-package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+-- Load `pi.*` from the implementation tree; the corpus above stays `root`.
+-- The `--impl` entries go FIRST so that tree wins over anything else on the
+-- path, and `?.lua` covers plain modules while `?/init.lua` resolves
+-- `pi.completion`-style packages.
+impl = vim.fn.fnamemodify(impl or root, ":p")
+impl = impl:gsub("/+$", "")
+package.path = impl .. "/lua/?.lua;" .. impl .. "/lua/?/init.lua;" .. package.path
+
+-- Drop any `pi.*` module a previous `require` may have cached (a harness that
+-- sources this file twice, or a plugin loaded from 'runtimepath'): the loaded
+-- module, not the path order, is what decides which implementation runs.
+for name in pairs(package.loaded) do
+    if name == "pi" or name:sub(1, 3) == "pi." then
+        package.loaded[name] = nil
+    end
+end
 
 --- Files handed to `complete_files` by the stubbed cache (swapped per corpus).
 ---@type string[]
@@ -127,6 +176,23 @@ local function machine_model()
         f:close()
     end
     return vim.loop.os_uname().machine
+end
+
+--- 1/5/15-minute load average, straight from /proc/loadavg (plain `io`, no
+--- shell). Stamped next to the numbers: a shared machine produces repeatable
+--- microsecond tables only while this line says the machine is idle.
+---@return string
+local function load_average()
+    local handle = io.open("/proc/loadavg", "r")
+    if handle then
+        local line = handle:read("*l")
+        handle:close()
+        local one, five, fifteen = (line or ""):match("^(%S+)%s+(%S+)%s+(%S+)")
+        if one then
+            return string.format("%s %s %s (1/5/15 min)", one, five, fifteen)
+        end
+    end
+    return "unavailable (no /proc/loadavg on this platform)"
 end
 
 --- Project file list of a checkout. `git ls-files` is the real-world source
@@ -309,9 +375,11 @@ local synthetic = synthetic_corpus(SYNTHETIC_SIZE, SYNTHETIC_MODULES)
 
 print("bench_completion: @-mention file completion")
 print("model:    " .. machine_model())
+print("load:     " .. load_average())
 local version = vim.version()
 print(string.format("nvim:     NVIM v%d.%d.%d", version.major, version.minor, version.patch))
-print("root:     " .. root)
+print("root:     " .. root .. " (corpus)")
+print("impl:     " .. impl .. " (lua/)")
 print("module:   " .. debug.getinfo(completion.complete_files, "S").source:gsub("^@", ""))
 print(string.format("corpus:   real %d files (%s), synthetic %d files (generated)", #real, real_source, #synthetic))
 print(

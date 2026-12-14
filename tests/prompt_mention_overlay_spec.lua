@@ -11,9 +11,11 @@
 --
 -- The mention the cursor sits in keeps its raw path, an unresolvable or provider
 -- mention gets no label, and either label option being off means no label at
--- all. Conceal only happens at `conceallevel >= 2`, so a window below that gets
--- no label either — without conceal the label would be ADDED next to the
--- still-visible path and the mention would read twice.
+-- all. Conceal needs `conceallevel >= 2` AND — on the cursor line only — the
+-- current mode's letter in `'concealcursor'`, so a window below that, or a
+-- cursor line whose mode is not listed, gets no label either: without conceal
+-- the label would be ADDED next to the still-visible path and the mention would
+-- read twice.
 --
 -- Resolution is stubbed (`pi.cache.files.exists`), so the spec needs no
 -- filesystem, no session and no git: a pass only ever looks at the mentions of
@@ -56,6 +58,10 @@ describe("prompt mention labels", function()
         -- (`lua/pi/ui/chat/layout.lua`, `set_win_opts`): the label mechanism
         -- requires it, and below it the code deliberately draws no label.
         vim.wo[win].conceallevel = 2
+        -- Same source: the cursor line only conceals when the current mode is
+        -- listed, so the specs that expect a label on the cursor line must arm
+        -- this (the concealcursor specs below deliberately disarm it).
+        vim.wo[win].concealcursor = "nvic"
         -- Outside every mention by default: a path starts at least one byte past
         -- the "@".
         vim.api.nvim_win_set_cursor(win, { 1, 0 })
@@ -141,6 +147,26 @@ describe("prompt mention labels", function()
         end
         -- Never wider than the path it conceals: a label may not grow the line.
         assert.is_true(chunks_width(mark.chunks) <= vim.fn.strdisplaywidth(path))
+    end
+
+    --- The set of rows (0-based) carrying a label extmark.
+    ---@return table<integer, true>
+    local function label_rows()
+        local out = {}
+        for _, mark in ipairs(labels()) do
+            out[mark.row] = true
+        end
+        return out
+    end
+
+    --- The set of rows (0-based) carrying a `PiMention` highlight.
+    ---@return table<integer, true>
+    local function mention_rows()
+        local out = {}
+        for _, mark in ipairs(mentions()) do
+            out[mark[2]] = true
+        end
+        return out
     end
 
     before_each(function()
@@ -244,6 +270,80 @@ describe("prompt mention labels", function()
         vim.api.nvim_win_set_cursor(win, { 1, 25 })
         Decorators.update(buf)
         assert.are.equal(1, #labels())
+    end)
+
+    it("draws no label on the cursor line when 'concealcursor' misses the mode", function()
+        resolvable["lua/pi/ui/init.lua"] = true
+        -- A leading word keeps col 0 outside every mention, so the cursor can
+        -- sit on a mention's row without being inside the mention.
+        open({ "top @lua/pi/init.lua one", "bottom @lua/pi/ui/init.lua two" })
+        -- Vim's default: nothing concealed on the cursor line, whatever the mode.
+        vim.wo[win].concealcursor = ""
+
+        -- Cursor on the first mention's row: the row keeps its raw path, so no
+        -- label may be inserted there — while the highlight stays.
+        vim.api.nvim_win_set_cursor(win, { 1, 0 })
+        Decorators.update(buf)
+
+        assert.is_nil(label_rows()[0], "labelled cursor row with concealcursor=''")
+        assert.is_true(label_rows()[1] == true, "the non-cursor row keeps its label")
+        assert.is_true(mention_rows()[0] == true and mention_rows()[1] == true, "PiMention stays on both rows")
+
+        -- The suppression follows the cursor to the other row.
+        vim.api.nvim_win_set_cursor(win, { 2, 0 })
+        Decorators.update(buf)
+
+        assert.is_true(label_rows()[0] == true, "the non-cursor row keeps its label")
+        assert.is_nil(label_rows()[1], "labelled cursor row with concealcursor=''")
+        assert.is_true(mention_rows()[0] == true and mention_rows()[1] == true, "PiMention stays on both rows")
+
+        -- What π's own windows set: the cursor line conceals too, so both rows
+        -- get their label again.
+        vim.wo[win].concealcursor = "nvic"
+        for row = 1, 2 do
+            vim.api.nvim_win_set_cursor(win, { row, 0 })
+            Decorators.update(buf)
+            assert.are.equal(2, #labels(), "concealcursor=nvic, cursor on row " .. row)
+            assert.are.equal(2, #mentions(), "concealcursor=nvic, cursor on row " .. row)
+        end
+    end)
+
+    it("hides the label for a cursor anywhere in the path or the #L suffix", function()
+        local line = "see @lua/pi/init.lua#L10-20 now"
+        open({ line })
+        -- Conceal is armed on the cursor line, so any suppression below can only
+        -- come from the cursor being inside the mention.
+        vim.wo[win].concealcursor = "nvic"
+
+        -- 0-based: "see " is 4 bytes, so the "@" is col 4, the path occupies
+        -- [5, 20) and the suffix [20, 27); the space after it is col 27.
+        local path_start = line:find("lua/pi/init.lua", 1, true) - 1
+        local suffix_start = line:find("#L10-20", 1, true) - 1
+        local mention_end = suffix_start + #"#L10-20"
+        assert.are.equal(5, path_start)
+        assert.are.equal(20, suffix_start)
+        assert.are.equal(27, mention_end)
+
+        local suppressed = { path_start, path_start + 4, suffix_start - 1, suffix_start, suffix_start + 3, mention_end }
+        local drawn = { 0, path_start - 1, mention_end + 1 }
+
+        local function label_count(col)
+            vim.api.nvim_win_set_cursor(win, { 1, col })
+            Decorators.update(buf)
+            return #labels()
+        end
+
+        -- Inside the path and inside the `#L…` suffix: the mention is being
+        -- edited, so it shows its real path and gets no label.
+        for _, col in ipairs(suppressed) do
+            assert.are.equal(0, label_count(col), "cursor at col " .. col .. " is inside the mention")
+            assert.are.equal(1, #mentions(), "the highlight is unconditional (col " .. col .. ")")
+        end
+
+        -- Past the space following the mention the label is back.
+        for _, col in ipairs(drawn) do
+            assert.are.equal(1, label_count(col), "cursor at col " .. col .. " is outside the mention")
+        end
     end)
 
     it("gives an unresolvable mention neither a highlight nor a label", function()
