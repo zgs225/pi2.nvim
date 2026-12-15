@@ -345,16 +345,17 @@ describe("grouped render: parallel tool calls", function()
             end_tool(h, "bash", "b", txt("b-out-1\nb-out-2\nb-out-3\nb-out-4"), false)
 
             local run = h._runs[1]
+            local summary_row = rows_with(h, "2 steps · 2 bash")[1]
+            assert.is_truthy(summary_row, "summary row present")
+            vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
+            assert.is_true(h:toggle_run_block(), "run expands")
+            -- Member blocks are materialized only when the run is expanded;
+            -- the auto-collapse state is a property of that materialized view.
             local block_a = h._tool_blocks["a"]
             local block_b = h._tool_blocks["b"]
             assert.is_truthy(block_a and block_a.collapsed_inner_lines, "bash a auto-collapsed inside the run")
             assert.is_truthy(block_b and block_b.collapsed_inner_lines, "bash b auto-collapsed inside the run")
             assert.is_false(block_b.expanded, "bash b starts collapsed")
-
-            local summary_row = rows_with(h, "2 steps · 2 bash")[1]
-            assert.is_truthy(summary_row, "summary row present")
-            vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
-            assert.is_true(h:toggle_run_block(), "run expands")
             local initial_expanded = lines_of(h)
             assert.are.equal(2, #header_rows(h, "bash"), "both member headers restored")
 

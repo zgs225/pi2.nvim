@@ -256,7 +256,10 @@ message of the same turn continues under it with no second label (see
   order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
   `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
   toggles) survives collapse → re-expand losslessly, and a late member end event never consumes or
-  deletes prose/user content rendered after the sealed run. `pi.toggle_history_blocks()` covers runs
+  deletes prose/user content rendered after the sealed run. While a run is collapsed its member
+  blocks are not rendered into the buffer (events update the run's state and the summary/pinned
+  rows only); the first `<Tab>` materializes them from the recorded member data, and a later
+  collapse captures the expanded view so the next expand restores it directly. `pi.toggle_history_blocks()` covers runs
   too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
   Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader`, pinned failures in `PiToolError`,
   pinned edit rows in `PiToolHeader` / `PiToolCall` — no new groups.
