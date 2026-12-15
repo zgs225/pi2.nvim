@@ -2562,6 +2562,12 @@ end
 
 ---@param opts? { unmeasured?: boolean, replay?: boolean, started_at?: number, ended_at?: number }
 function Chat:on_thinking_start(opts)
+    -- A thinking-first turn must open the assistant block before the thinking
+    -- event opens a grouped run (or a classic thinking block): otherwise the
+    -- label is rendered lazily by the first tool/text and lands BELOW content
+    -- that already exists. Grouped mode still labels once per turn via
+    -- History._agent_label_rendered; classic labels each assistant message.
+    self:_ensure_assistant_block_open()
     self._history:on_thinking_start(opts)
 end
 
