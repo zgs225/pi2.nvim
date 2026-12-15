@@ -39,7 +39,7 @@ What π² does bind on its own:
 - Submission keys in the prompt buffer (`<CR>`, `<A-CR>`, `<S-CR>` — see [Usage → Prompt](usage.md#prompt)).
 - `<Esc>` / double-`<Esc>` abort gestures (see [Usage → Aborting](usage.md#aborting-with-double-esc)). The gesture covers a running compaction too, and a cancelled compaction is reported as a cancellation, not a failure.
 - `<C-p>` / `<C-n>` / `<Up>` / `<Down>` prompt-history recall (see [Usage → Prompt history](usage.md#prompt-history)).
-- `<Tab>` block expand/collapse — whichever is under the cursor: the startup block, a compaction summary, a [grouped run](usage.md#grouped-assistant-rendering) of thinking/tool calls, a thinking block or a tool block — `gf` open-file-under-cursor (the file opens in its own tab, `:q` returns to the agent), `dd` delete-queued-message and `gy` copy-message in the history buffer.
+- `<Tab>` in the **prompt buffer** (`pi-chat-prompt`) cycles the current model's thinking level, in both insert and normal mode. It is configured by `prompt.keys.cycle_thinking` (default `"<Tab>"`, accepts [key specs](#key-specs), and `false` disables it) — so by default inserting a literal `\t` in the prompt is intentionally no longer possible through `<Tab>`. When a completion popup (e.g. blink.cmp) is open, the completion engine can still use `<Tab>` to select candidates — π installs its mapping before `InsertEnter` and blink wraps it as a fallback; with the menu closed, `<Tab>` cycles the thinking level. In the history buffer `<Tab>` still expands/collapses the block under the cursor — the startup block, a compaction summary, a [grouped run](usage.md#grouped-assistant-rendering) of thinking/tool calls, a thinking block or a tool block — and outside π windows the key is unchanged. `gf` open-file-under-cursor (the file opens in its own tab, `:q` returns to the agent), `dd` delete-queued-message and `gy` copy-message in the history buffer.
 - `gy` on a message copies its **source** text (see [Usage → Copying messages](usage.md#copying-messages)); `[count]gy` copies that many consecutive messages, and in visual mode `gy` copies the selected range. `yy` is **not** remapped: it stays vim's yank (the line on screen, `[count]` lines), and [`:` `'<,'>PiCopy`](usage.md#copying-messages) does the source-text copy for a range from the command line. The key is configurable through `copy.key` (`gy` by default, see [Configuration](configuration.md)).
 - `[[` / `]]` turn navigation in the history buffer and in the prompt buffer (normal mode): previous / next turn, count-aware (`3]]`), and `]]` past the last turn returns to the live bottom and resumes following (see [Usage → Turn navigation](usage.md#turn-navigation)).
 - `dd` on a queued steer/follow-up message in the history buffer deletes just that message (from pi's queue too) and yanks its text into the unnamed register (see [Usage → Deleting queued messages](usage.md#deleting-queued-messages)).
@@ -107,7 +107,7 @@ Every key above except `1`–`9` is configurable through `ask.keys` (see [Config
 
 ## Key specs
 
-Several config fields (`diff.keys`, `dialog.keys`, `zen.keys`) accept a **key spec** instead of a plain string, so you can pin mappings to specific modes and bind multiple keys to the same action. A key spec is one of:
+Several config fields (`diff.keys`, `dialog.keys`, `prompt.keys.cycle_thinking`, `zen.keys`) accept a **key spec** instead of a plain string, so you can pin mappings to specific modes and bind multiple keys to the same action. A key spec is one of:
 
 ```lua
 -- 1. A plain string — single mapping in the default modes for that field.
@@ -241,7 +241,7 @@ vim.api.nvim_create_autocmd("FileType", {
         -- model & thinking
         map(event.buf, "<M-m>", pi.cycle_model)
         map(event.buf, "<M-M>", pi.select_model)
-        map(event.buf, "<M-t>", pi.cycle_thinking_level)
+        map(event.buf, "<M-t>", pi.cycle_thinking_level) -- <Tab> does this by default
         map(event.buf, "<M-T>", pi.select_thinking_level)
         -- sessions & context
         map(event.buf, "<M-n>", pi.new_session)

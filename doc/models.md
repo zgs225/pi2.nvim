@@ -91,15 +91,29 @@ models = "gpt-5.3-codex"                                -- == { cycle = { "gpt-5
 | `<leader>aM` | `:PiSelectModelAll` | Picker over **every** model the engine reports, ignoring both the shortlist and the scope |
 | — | `:PiCycleModel` | Step to the next model — within the shortlist when one is configured, otherwise through the engine's own cycle |
 | — | `:PiSelectThinking` | Picker with the thinking levels the **current model actually offers** |
-| — | `:PiCycleThinking` | Step to the next thinking level |
+| `<Tab>` (prompt) | `:PiCycleThinking` | Step to the next thinking level; in the prompt buffer insert and normal mode use `<Tab>` by default (`prompt.keys.cycle_thinking`, `false` disables) |
 | — | `:PiToggleThinking` | Show or hide thinking blocks (view only — see [Interface](ui.md#thinking-blocks)) |
 
-The two entry keys come from `keymaps.*` and are registered at `setup()`; set a key to `false` to
+The two model entry keys come from `keymaps.*` and are registered at `setup()`; set a key to `false` to
 bind nothing, `keymaps = { global = false }` to register none of them, or edit `keymaps.model` /
-`keymaps.model_all` to move them. There is **no default key for the thinking level** — bind your own:
+`keymaps.model_all` to move them. The thinking level has one default key: in the prompt buffer
+`<Tab>` cycles the current model's thinking level in both insert and normal mode, replacing literal
+`\t` insertion there. It is configured by `prompt.keys.cycle_thinking` — a [key spec](keymaps.md#key-specs)
+(a string, `{ key, modes = … }`, or a list of those; `false` disables the mapping):
 
 ```lua
-vim.keymap.set({ "n", "i" }, "<M-t>", function() vim.cmd("PiCycleThinking") end, { desc = "π²: cycle thinking" })
+require("pi").setup({
+    prompt = {
+        keys = {
+            cycle_thinking = "<Tab>", -- default: insert and normal mode
+        },
+    },
+})
+```
+
+`:PiSelectThinking` has no default key — bind it if you want the picker on `{ "n", "i" }`:
+
+```lua
 vim.keymap.set({ "n", "i" }, "<M-T>", function() vim.cmd("PiSelectThinking") end, { desc = "π²: select thinking" })
 ```
 

@@ -47,9 +47,13 @@
 ---@field enabled? boolean Record submitted prompts and allow recalling them (default: true)
 ---@field max? integer Maximum number of entries kept per workspace (oldest dropped, default: 500)
 
+---@class pi.PromptKeysConfig
+---@field cycle_thinking? pi.KeySpecs|false Key(s) that cycle the current model's thinking level in the prompt buffer, bound in insert and normal mode; default "<Tab>"; false binds nothing
+
 ---@class pi.PromptConfig
 ---@field history pi.PromptHistoryConfig
 ---@field draft pi.PromptDraftConfig
+---@field keys pi.PromptKeysConfig
 ---@field paste_image? boolean Intercept paste in the prompt: when the clipboard holds an image, attach it instead of inserting text (default: true, requires img-clip.nvim)
 ---@field image_compress pi.ImageCompressConfig
 
@@ -934,6 +938,9 @@ local defaults = {
         },
         draft = {
             enabled = true,
+        },
+        keys = {
+            cycle_thinking = "<Tab>",
         },
         paste_image = true,
         image_compress = {

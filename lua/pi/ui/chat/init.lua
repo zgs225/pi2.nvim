@@ -478,6 +478,25 @@ function Chat:_set_keymaps()
     local hbuf = self._history:buf()
     local pbuf = self._prompt:buf()
 
+    -- Prompt-local Tab to cycle the model's thinking level. It is installed in
+    -- show() before Prompt:focus() / InsertEnter so blink.cmp wraps this
+    -- pre-existing insert mapping and falls back to it when the completion menu
+    -- is closed, while selecting items when the menu is open. Keep it a plain
+    -- non-expr callback; do not move it after focus.
+    local prompt_keys = Config.options.prompt and Config.options.prompt.keys
+    local cycle_thinking = prompt_keys and prompt_keys.cycle_thinking
+    if cycle_thinking == nil then
+        cycle_thinking = "<Tab>"
+    end
+    if cycle_thinking ~= false then
+        local Keys = require("pi.keys")
+        for _, key in ipairs(Keys.resolve(cycle_thinking)) do
+            Keys.bind(pbuf, key, function()
+                require("pi").cycle_thinking_level()
+            end, { modes = { "n", "i" }, desc = "π: cycle thinking level" })
+        end
+    end
+
     -- Redirect insert-mode keys from history -> prompt
     for _, key in ipairs({ "i", "I", "a", "A", "o", "O", "c", "C" }) do
         vim.keymap.set("n", key, function()
