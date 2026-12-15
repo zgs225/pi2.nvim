@@ -342,6 +342,7 @@ end
 ---@return boolean opened
 ---@return string? reason `"busy"` when another float already owns this tab's
 --- screen, `"empty"` when the request carries no questions.
+---@return pi.DialogHandle? handle Silent close handle (close without on_done/on_hide).
 function M.open(req, opts)
     local tab = vim.api.nvim_get_current_tabpage()
     if active_wins[tab] and vim.api.nvim_win_is_valid(active_wins[tab]) then
@@ -666,6 +667,18 @@ function M.open(req, opts)
             end)
         end
     end
+
+    --- Close the float without answering and without notifying `on_done`/`on_hide`.
+    --- Used when the owning session ends while the questionnaire is on screen.
+    ---@return nil
+    local function silent_close()
+        if state.done then
+            return
+        end
+        state.done = true
+        close_window()
+    end
+    local handle = { close = silent_close }
 
     ---@param cancelled boolean
     local function finish(cancelled)
@@ -1044,7 +1057,7 @@ function M.open(req, opts)
         close_window()
         error(err, 0)
     end
-    return true
+    return true, nil, handle
 end
 
 return M

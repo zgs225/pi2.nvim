@@ -41,9 +41,18 @@ local autocmds_set = false
 local switching_tab = false
 local prune_timer = nil ---@type uv.uv_timer_t?
 local next_seq = 0
+local autocmd_group = nil ---@type integer?
+
+--- Global foreground dialog slot: at most ONE blocking extension dialog is on
+--- screen at a time (I4). The request's own session also records
+--- `session.attention.active` so per-session counts keep showing blocked; this
+--- module-level slot is what actually gates opening the next request.
+---@type { session: pi.Session, id: string, kind: pi.AttentionKind, close?: fun() }?
+local active_slot = nil
 
 local prune_stale_queue
 local reschedule_timer
+local advance_next_eligible ---@type fun(closed_session: pi.Session?): boolean
 
 ---@return pi.Session[]
 local function sessions()
@@ -169,6 +178,61 @@ local function is_visible(session, entry, now)
     return transition_seq == nil or entry.seq > transition_seq
 end
 
+---@param session pi.Session
+---@return boolean
+local function session_registered(session)
+    for _, s in ipairs(sessions()) do
+        if s == session or (session.id ~= nil and s.id == session.id) then
+            return true
+        end
+    end
+    return false
+end
+
+--- A slot whose session is gone/stopped must never block the queue forever.
+---@return boolean
+local function slot_is_stale()
+    local slot = active_slot
+    if not slot then
+        return false
+    end
+    local session = slot.session
+    if not session or not session_registered(session) then
+        return true
+    end
+    if not (session.rpc and session.rpc:is_running()) then
+        return true
+    end
+    if session.tab ~= nil and not vim.api.nvim_tabpage_is_valid(session.tab) then
+        return true
+    end
+    return false
+end
+
+--- Free a stale slot (e.g. its session was removed without clear_session).
+---@return boolean cleared
+local function prune_stale_slot()
+    if not slot_is_stale() then
+        return false
+    end
+    local slot = active_slot
+    active_slot = nil
+    if slot then
+        local close = slot.close
+        slot.close = nil
+        if close then
+            pcall(close)
+        end
+        local session = slot.session
+        local active = session and session.attention and session.attention.active
+        if active and active.id == slot.id then
+            session.attention.active = nil
+        end
+    end
+    request_redraw()
+    return true
+end
+
 --- Record that a request is currently *shown* (its dialog is on screen).
 ---
 --- A shown request is not in the queue any more, but the backend is just as
@@ -184,18 +248,61 @@ local function mark_active(session, id, kind)
         session.attention = { pending = {} }
     end
     session.attention.active = { id = id, kind = kind }
+    active_slot = { session = session, id = id, kind = kind }
     request_redraw()
 end
 
+--- Record the silent-close handle for the currently shown request.
+---@param session pi.Session
+---@param id string
+---@param close fun()
+local function attach_close(session, id, close)
+    local slot = active_slot
+    if slot and slot.session == session and slot.id == id then
+        slot.close = close
+    end
+end
+
+--- Silently close the on-screen dialog owned by `session`, if any.
+--- Must be called before clearing the slot so the handle is still available.
+---@param session pi.Session
+local function close_active_dialog(session)
+    local slot = active_slot
+    if slot and slot.session == session then
+        local fn = slot.close
+        slot.close = nil
+        if fn then
+            pcall(fn)
+        end
+    end
+end
+
+--- Clear the shown request and (unless suppressed) auto-open the next eligible
+--- queued request for the same tab / globally (FIFO by arrival seq). `auto = false`
+--- is used by `on_hide` (a user-minimized float must not immediately pop another
+--- dialog over their window) and by `clear_session` (which first drains its own
+--- queue before advancing to another session).
 ---@param session pi.Session
 ---@param id? string only clear when this is still the shown request
-local function clear_active(session, id)
+---@param opts? { auto?: boolean }
+local function clear_active(session, id, opts)
     local active = session.attention and session.attention.active
-    if active == nil or (id ~= nil and active.id ~= id) then
-        return
+    local active_matched = active ~= nil and (id == nil or active.id == id)
+    if active_matched then
+        session.attention.active = nil
     end
-    session.attention.active = nil
-    request_redraw()
+    local slot = active_slot
+    local slot_matched = slot ~= nil and slot.session == session and (id == nil or slot.id == id)
+    if slot_matched then
+        slot.close = nil
+        active_slot = nil
+    end
+    if active_matched or slot_matched then
+        request_redraw()
+    end
+    if slot_matched and (opts == nil or opts.auto ~= false) and advance_next_eligible then
+        advance_next_eligible(session)
+    end
 end
 
 ---@param current_tab? pi.TabId|0
@@ -211,28 +318,37 @@ local function build_state(current_tab)
 
     local now = now_ms()
 
+    local function add_count(session, minimized)
+        state.total_count = state.total_count + 1
+        if minimized then
+            state.hidden_count = state.hidden_count + 1
+        end
+        if session.tab ~= nil then
+            local tab_state = state.tabs[session.tab]
+            if not tab_state then
+                tab_state = {
+                    count = 0,
+                    hidden = 0,
+                }
+                state.tabs[session.tab] = tab_state
+            end
+            tab_state.count = tab_state.count + 1
+            if minimized then
+                tab_state.hidden = tab_state.hidden + 1
+            end
+        end
+    end
+
     for _, session in ipairs(sessions()) do
+        local active = session.attention and session.attention.active
+        local active_id = nil ---@type string?
+        if active and not is_stale(session, active, now) then
+            active_id = active.id
+            add_count(session, false)
+        end
         for _, entry in ipairs(pending_entries(session)) do
-            if is_visible(session, entry, now) then
-                state.total_count = state.total_count + 1
-                local minimized = entry.hidden == true
-                if minimized then
-                    state.hidden_count = state.hidden_count + 1
-                end
-                if session.tab ~= nil then
-                    local tab_state = state.tabs[session.tab]
-                    if not tab_state then
-                        tab_state = {
-                            count = 0,
-                            hidden = 0,
-                        }
-                        state.tabs[session.tab] = tab_state
-                    end
-                    tab_state.count = tab_state.count + 1
-                    if minimized then
-                        tab_state.hidden = tab_state.hidden + 1
-                    end
-                end
+            if is_visible(session, entry, now) and not (active_id ~= nil and entry.id == active_id) then
+                add_count(session, entry.hidden == true)
             end
         end
     end
@@ -392,28 +508,31 @@ local function build_entry(session, msg, opts)
                     -- entry dropped and the backend blocked forever, so the
                     -- failure is reported like an undecodable payload.
                     local finished = false
-                    local ok, opened, reason = pcall(Ask.open, req, {
+                    local ok, opened, reason, handle = pcall(Ask.open, req, {
                         timeout = timeout,
                         -- A draft from a previous minimize: the float reopens with
                         -- the answers already given instead of a blank form.
                         answers = draft,
                         on_done = function(result)
                             finished = true
-                            clear_active(session, id)
                             send_response(session, {
                                 type = "extension_ui_response",
                                 id = id,
                                 value = vim.json.encode(result),
                             })
+                            clear_active(session, id)
                         end,
                         -- Hiding the float (closed by any other means) must not
                         -- answer for the user: put the request back in the queue
                         -- so :PiAttention can reopen it, and the backend keeps
                         -- waiting exactly as it did before. The draft rides along
-                        -- so reopening restores what was already answered.
+                        -- so reopening restores what was already answered. The
+                        -- slot is freed without auto-opening another request: a
+                        -- different dialog popping over the window the user just
+                        -- dismissed would be surprising.
                         on_hide = function(draft)
                             finished = true
-                            clear_active(session, id)
+                            clear_active(session, id, { auto = false })
                             M.present(session, msg, { force_queue = true, hidden = true, draft = draft })
                         end,
                     })
@@ -431,6 +550,12 @@ local function build_entry(session, msg, opts)
                     -- to mark.
                     if opened and not finished then
                         mark_active(session, id, "ask")
+                        if handle and handle.close then
+                            attach_close(session, id, function()
+                                finished = true
+                                pcall(handle.close)
+                            end)
+                        end
                     end
                     if not opened and (reason == nil or reason == "busy") then
                         -- Another questionnaire already owns this tab's screen:
@@ -467,8 +592,21 @@ local function build_entry(session, msg, opts)
                     if timeout ~= nil and timeout <= 0 then
                         return false
                     end
-                    Diff.open(payload, function(result)
+                    if Diff.is_open and Diff.is_open() then
+                        -- Defense in depth: another review is on screen outside
+                        -- the attention slot; keep this request queued.
+                        M.present(session, msg, { force_queue = true, quiet = true })
+                        return true
+                    end
+                    mark_active(session, id, "diff")
+                    local finished = false
+                    local started, handle = Diff.open(payload, function(result)
+                        if finished then
+                            return
+                        end
+                        finished = true
                         send_response(session, { type = "extension_ui_response", id = id, value = result })
+                        clear_active(session, id)
                     end, {
                         timeout = timeout,
                         -- Anchor relative tool paths at the session's own workspace
@@ -476,9 +614,30 @@ local function build_entry(session, msg, opts)
                         -- checkout's copy of the file).
                         cwd = session.cwd,
                         on_timeout = function()
+                            if finished then
+                                return
+                            end
+                            finished = true
                             notify_expired("diff")
+                            clear_active(session, id)
                         end,
                     })
+                    if
+                        started == false
+                        and active_slot ~= nil
+                        and active_slot.session == session
+                        and active_slot.id == id
+                    then
+                        -- Refused without invoking the callback: keep it queued.
+                        finished = true
+                        clear_active(session, id, { auto = false })
+                        M.present(session, msg, { force_queue = true, quiet = true })
+                    elseif started and not finished and handle and handle.close then
+                        attach_close(session, id, function()
+                            finished = true
+                            pcall(handle.close)
+                        end)
+                    end
                     return true
                 end,
             }
@@ -494,15 +653,22 @@ local function build_entry(session, msg, opts)
                 if timeout ~= nil and timeout <= 0 then
                     return false
                 end
-                Dialog.select({
+                mark_active(session, id, "select")
+                local finished = false
+                local handle = Dialog.select({
                     title = "Select",
                     message = msg.title,
                     options = msg.options or {},
                     kind = "pi-extension-select",
                 }, function(choice)
+                    if finished then
+                        return
+                    end
+                    finished = true
                     local remaining = remaining_timeout_ms(expires_at)
                     if remaining ~= nil and remaining <= 0 then
                         notify_expired("select")
+                        clear_active(session, id)
                         return
                     end
                     if choice then
@@ -510,7 +676,14 @@ local function build_entry(session, msg, opts)
                     else
                         send_response(session, { type = "extension_ui_response", id = id, cancelled = true })
                     end
+                    clear_active(session, id)
                 end)
+                if not finished and handle and handle.close then
+                    attach_close(session, id, function()
+                        finished = true
+                        pcall(handle.close)
+                    end)
+                end
                 return true
             end,
         }
@@ -527,13 +700,20 @@ local function build_entry(session, msg, opts)
                 if timeout ~= nil and timeout <= 0 then
                     return false
                 end
-                Dialog.confirm({
+                mark_active(session, id, "confirm")
+                local finished = false
+                local handle = Dialog.confirm({
                     title = msg.title,
                     message = msg.message --[[@as string?]],
                 }, function(confirmed)
+                    if finished then
+                        return
+                    end
+                    finished = true
                     local remaining = remaining_timeout_ms(expires_at)
                     if remaining ~= nil and remaining <= 0 then
                         notify_expired("confirm")
+                        clear_active(session, id)
                         return
                     end
                     if confirmed then
@@ -541,7 +721,14 @@ local function build_entry(session, msg, opts)
                     else
                         send_response(session, { type = "extension_ui_response", id = id, cancelled = true })
                     end
+                    clear_active(session, id)
                 end)
+                if not finished and handle and handle.close then
+                    attach_close(session, id, function()
+                        finished = true
+                        pcall(handle.close)
+                    end)
+                end
                 return true
             end,
         }
@@ -558,20 +745,38 @@ local function build_entry(session, msg, opts)
                 if timeout ~= nil and timeout <= 0 then
                     return false
                 end
-                Dialog.input({
+                mark_active(session, id, msg.method --[[@as pi.AttentionKind]])
+                local finished = false
+                local handle = Dialog.input({
                     title = msg.title or "Input",
                     default = msg.prefill or msg.placeholder or "",
                     timeout = timeout,
                     on_timeout = function()
+                        if finished then
+                            return
+                        end
+                        finished = true
                         notify_expired(msg.method --[[@as pi.AttentionKind]])
+                        clear_active(session, id)
                     end,
                 }, function(value)
+                    if finished then
+                        return
+                    end
+                    finished = true
                     if value then
                         send_response(session, { type = "extension_ui_response", id = id, value = value })
                     else
                         send_response(session, { type = "extension_ui_response", id = id, cancelled = true })
                     end
+                    clear_active(session, id)
                 end)
+                if not finished and handle and handle.close then
+                    attach_close(session, id, function()
+                        finished = true
+                        pcall(handle.close)
+                    end)
+                end
                 return true
             end,
         }
@@ -716,9 +921,16 @@ function M.present(session, msg, opts)
     -- whenever its own tab is showing. Every other kind keeps the gate — popping
     -- a diff or a select over a window the user is typing in is what the queue is
     -- for.
+    prune_stale_slot()
     local blocking = entry.kind == "ask" and session.tab == vim.api.nvim_get_current_tabpage()
     local prompt_ready = session.chat ~= nil and session.chat:has_prompt_focus() and not session.chat:has_draft()
-    if not force_queue and (blocking or prompt_ready) then
+    -- I4: at most one foreground dialog. When the global slot is occupied this
+    -- request must queue even if it would otherwise open right away (e.g. two
+    -- concurrent `__pi_subagent__` / ask selects arriving in the same tick).
+    if not force_queue and not entry.hidden and (blocking or prompt_ready) and active_slot == nil then
+        remove_matching(session, function(existing)
+            return existing.id == entry.id
+        end)
         if not entry.open() then
             notify_expired(entry.kind)
         end
@@ -789,6 +1001,34 @@ local function find_oldest_visible_entry_for_tab(tab, kind)
     return best_session, best_index, best_entry
 end
 
+--- Oldest visible non-hidden queued request for auto-advance. `tab == nil`
+--- means any tab (global FIFO by arrival seq).
+---@param tab? pi.TabId
+---@return pi.Session?, integer?, pi.AttentionEntry?
+local function find_oldest_auto_entry(tab)
+    local best_session = nil ---@type pi.Session?
+    local best_index = nil ---@type integer?
+    local best_entry = nil ---@type pi.AttentionEntry?
+
+    for _, session in ipairs(sessions()) do
+        if tab == nil or session.tab == tab then
+            for i, entry in ipairs(pending_entries(session)) do
+                if
+                    not entry.hidden
+                    and is_visible(session, entry)
+                    and (not best_entry or entry.seq < best_entry.seq)
+                then
+                    best_session = session
+                    best_index = i
+                    best_entry = entry
+                end
+            end
+        end
+    end
+
+    return best_session, best_index, best_entry
+end
+
 ---@param session pi.Session
 ---@param index integer
 ---@param entry pi.AttentionEntry
@@ -796,6 +1036,10 @@ end
 ---@return boolean opened
 ---@return boolean expired
 local function open_pending_entry(session, index, entry, opts)
+    prune_stale_slot()
+    if active_slot ~= nil then
+        return false, false
+    end
     table.remove(pending_entries(session), index)
     reschedule_timer(true)
     request_redraw()
@@ -824,6 +1068,60 @@ local function open_pending_entry(session, index, entry, opts)
     return false, true
 end
 
+---@param closed_session pi.Session?
+---@return boolean opened
+local function auto_advance(closed_session)
+    -- Headless Neovim reports `vim.v.exiting` as vim.NIL (not 0): only a real
+    -- numeric non-zero value means Vim is actually shutting down.
+    local exiting = vim.v.exiting
+    if type(exiting) == "number" and exiting ~= 0 then
+        return false
+    end
+    prune_stale_slot()
+    if active_slot ~= nil then
+        return false
+    end
+    prune_stale_queue()
+    if active_slot ~= nil then
+        return false
+    end
+
+    local function try_open(finder, opts)
+        while true do
+            local session, index, entry = finder()
+            if not session or not index or not entry then
+                return false
+            end
+            local opened, expired = open_pending_entry(session, index, entry, opts)
+            if opened then
+                M.dismiss_notification(session.tab or 0)
+                return true
+            end
+            if not expired then
+                return false
+            end
+        end
+    end
+
+    -- Same tab first (the user is already there); then the global FIFO oldest
+    -- visible request, switching tabs when it belongs to another one.
+    local target_tab = nil
+    if closed_session and closed_session.tab ~= nil and vim.api.nvim_tabpage_is_valid(closed_session.tab) then
+        target_tab = closed_session.tab
+    end
+    if target_tab ~= nil then
+        if try_open(function()
+            return find_oldest_auto_entry(target_tab)
+        end, nil) then
+            return true
+        end
+    end
+    return try_open(function()
+        return find_oldest_auto_entry(nil)
+    end, { switch_tab = true })
+end
+advance_next_eligible = auto_advance
+
 --- Open the oldest queued attention request for a tab.
 --- Returns false silently when the tab has no pending visible requests.
 ---@param tab? pi.TabId|0
@@ -831,7 +1129,11 @@ end
 function M.open_next_for_tab(tab)
     local target_tab = resolve_tab(tab)
     M.dismiss_notification(target_tab)
+    prune_stale_slot()
     prune_stale_queue()
+    if active_slot ~= nil then
+        return false
+    end
 
     while true do
         local session, index, entry = find_oldest_visible_entry_for_tab(target_tab)
@@ -839,9 +1141,12 @@ function M.open_next_for_tab(tab)
             return false
         end
 
-        local opened = open_pending_entry(session, index, entry)
+        local opened, expired = open_pending_entry(session, index, entry)
         if opened then
             return true
+        end
+        if not expired then
+            return false
         end
     end
 end
@@ -862,16 +1167,24 @@ function M.open_ask_for_tab(tab)
     if target_tab ~= vim.api.nvim_get_current_tabpage() then
         return false
     end
+    prune_stale_slot()
     prune_stale_queue()
+    if active_slot ~= nil then
+        return false
+    end
 
     while true do
         local session, index, entry = find_oldest_visible_entry_for_tab(target_tab, "ask")
         if not session or not index or not entry then
             return false
         end
-        if open_pending_entry(session, index, entry) then
+        local opened, expired = open_pending_entry(session, index, entry)
+        if opened then
             M.dismiss_notification(target_tab)
             return true
+        end
+        if not expired then
+            return false
         end
     end
 end
@@ -881,7 +1194,11 @@ end
 function M.open_next()
     M.dismiss_notification(resolve_tab(nil))
     M.dismiss_notification(0)
+    prune_stale_slot()
     prune_stale_queue()
+    if active_slot ~= nil then
+        return false
+    end
 
     local expired = false
 
@@ -898,28 +1215,40 @@ function M.open_next()
         if opened then
             return true
         end
+        if not entry_expired then
+            return false
+        end
         expired = expired or entry_expired
     end
 end
 
---- Remove all queued requests for a session.
+--- Remove all queued requests for a session, and free the foreground slot if
+--- that session owned it. Other sessions' queued requests may then auto-open.
 ---@param session pi.Session
 function M.clear_session(session)
-    clear_active(session)
+    local owned_slot = active_slot ~= nil and active_slot.session == session
+    -- Silently close the dialog this session is showing before freeing the
+    -- slot: leaving it on screen while auto-advancing would put two blocking
+    -- dialogs up at once (I4) and a later answer on the stale dialog would
+    -- answer an already-cancelled request.
+    close_active_dialog(session)
+    clear_active(session, nil, { auto = false })
     local pending = pending_entries(session)
     local removed = #pending
-    if removed == 0 then
-        return
+    if removed > 0 then
+        -- Cancel each queued request before dropping it: the backend is blocked
+        -- in ctx.ui.*() until it receives an extension_ui_response, and dropping
+        -- the queue without one would leave it waiting forever.
+        for _, entry in ipairs(pending) do
+            send_response(session, { type = "extension_ui_response", id = entry.id, cancelled = true })
+        end
+        session.attention.pending = {}
+        reschedule_timer(true)
+        request_redraw()
     end
-    -- Cancel each queued request before dropping it: the backend is blocked in
-    -- ctx.ui.*() until it receives an extension_ui_response, and dropping the
-    -- queue without one would leave it waiting forever.
-    for _, entry in ipairs(pending) do
-        send_response(session, { type = "extension_ui_response", id = entry.id, cancelled = true })
+    if owned_slot and advance_next_eligible then
+        advance_next_eligible(session)
     end
-    session.attention.pending = {}
-    reschedule_timer(true)
-    request_redraw()
 end
 
 --- Count active attention requests for a tab.
@@ -965,19 +1294,21 @@ end
 function M.session_kinds(session)
     local count, ask = 0, 0
     local now = now_ms()
+    local active = session.attention and session.attention.active
+    local active_id = nil ---@type string?
+    if active and not is_stale(session, active, now) then
+        active_id = active.id
+        count = count + 1
+        if active.kind == "ask" then
+            ask = ask + 1
+        end
+    end
     for _, entry in ipairs(pending_entries(session)) do
-        if is_visible(session, entry, now) then
+        if is_visible(session, entry, now) and not (active_id ~= nil and entry.id == active_id) then
             count = count + 1
             if entry.kind == "ask" then
                 ask = ask + 1
             end
-        end
-    end
-    local active = session.attention and session.attention.active
-    if active and not is_stale(session, active, now) then
-        count = count + 1
-        if active.kind == "ask" then
-            ask = ask + 1
         end
     end
     return { count = count, ask = ask }
@@ -1002,13 +1333,32 @@ function M.pending_count()
     return M.total_count()
 end
 
+--- Test hook: reset module-level state (foreground slot, seq, timers, autocmds).
+function M._reset()
+    close_timer()
+    if active_slot and active_slot.close then
+        pcall(active_slot.close)
+    end
+    active_slot = nil
+    next_seq = 0
+    redraw_scheduled = false
+    switching_tab = false
+    if autocmd_group then
+        pcall(vim.api.nvim_del_augroup_by_id, autocmd_group)
+        autocmd_group = nil
+    end
+    autocmds_set = false
+end
+
 function M.setup_autocmds()
     if autocmds_set then
         return
     end
     autocmds_set = true
+    autocmd_group = vim.api.nvim_create_augroup("PiAttention", { clear = true })
 
     vim.api.nvim_create_autocmd("TabEnter", {
+        group = autocmd_group,
         callback = function()
             request_redraw()
             -- Coming back to a tab that is blocked on a questionnaire shows it
@@ -1022,6 +1372,7 @@ function M.setup_autocmds()
     })
 
     vim.api.nvim_create_autocmd("VimLeavePre", {
+        group = autocmd_group,
         callback = function()
             close_timer()
         end,

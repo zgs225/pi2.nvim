@@ -58,6 +58,9 @@
 ---@field _worktree_lock_refreshed? boolean True once the worktree lock was relocked with the agent pid (guards the once-per-session relock in bind_session_worktree).
 ---@field changed_files table<string, true> Set of file paths modified by edit/write tools during the current session.
 ---@field _pending_file_change_args? table<string, table> Pending tool args by tool call id for file-changing tools.
+---@field _tool_seq? integer Emission sequence of the last tool call this session handed out. Monotonic for the whole session (never reset per turn), so a stash left over from an earlier turn can never look newer than a later call.
+---@field _tool_calls? table<string, { name: string?, seq: integer }> Running tool calls by `toolCallId`: the name they STARTED with and their emission sequence. Consumed by `tool_execution_end`, dropped on abort/process exit so it cannot leak.
+---@field _todo_seq? integer Highest emission sequence whose todo result was applied to this session's mirror (I5: an earlier-emitted todo call finishing late must not overwrite a later one).
 ---@field _compaction_rebuilding? boolean True while compacted messages are being fetched/replayed.
 ---@field _view_rebuilding? boolean True while the tab UI is being rebound to this live session (no switch_session).
 ---@field _models_cache? { fetched_at: integer, list: table[] } Cached get_available_models result for provider-ambiguity detection (TTL-bounded).
@@ -1025,6 +1028,83 @@ local function track_changed_file(session, args)
     end
 end
 
+--- Last emission sequence handed out to any session's tool call.
+---
+--- Deliberately shared across sessions, not per session: `pi.quickfix` keeps
+--- ONE `last_applied_seq` (a Neovim instance has one quickfix list), so the
+--- numbers have to stay comparable across tabs — a per-session counter would
+--- let tab A's grep list block tab B's (whose seq would restart at 1). Every
+--- session still sees strictly increasing values, so per-session ordering (the
+--- todo mirror) is intact.
+---@type integer
+local tool_call_seq = 0
+
+--- Take the next emission sequence for a tool call (I2: row order is emission
+--- order, never completion order). Assigned on `tool_execution_start` arrival,
+--- so the order survives out-of-order `tool_execution_end` events.
+---@param session pi.Session
+---@return integer
+local function next_tool_seq(session)
+    tool_call_seq = tool_call_seq + 1
+    session._tool_seq = tool_call_seq
+    return tool_call_seq
+end
+
+--- Remember a running tool call by `toolCallId` (I1: no "current tool"
+--- singleton). `tool_execution_end` resolves the call through this stash, so
+--- consumers are keyed by id and see the name the call STARTED with.
+---@param session pi.Session
+---@param tool_name string?
+---@param tool_call_id string?
+---@param seq integer
+local function stash_tool_call(session, tool_name, tool_call_id, seq)
+    if type(tool_call_id) ~= "string" or tool_call_id == "" then
+        return
+    end
+    session._tool_calls = session._tool_calls or {}
+    session._tool_calls[tool_call_id] = { name = tool_name, seq = seq }
+end
+
+--- Resolve and consume a stashed tool call.
+---@param session pi.Session
+---@param tool_call_id string?
+---@return string? tool_name, integer? seq nil when the call has no stash (its
+---   start was never seen: a replayed result or a missed event)
+local function take_tool_call(session, tool_call_id)
+    if type(tool_call_id) ~= "string" or tool_call_id == "" then
+        return nil, nil
+    end
+    local stash = session._tool_calls
+    if not stash then
+        return nil, nil
+    end
+    local meta = stash[tool_call_id]
+    if not meta then
+        return nil, nil
+    end
+    stash[tool_call_id] = nil
+    if next(stash) == nil then
+        -- Do not leave an empty table behind: it is indistinguishable from a
+        -- leak when someone reads `session._tool_calls` to debug.
+        session._tool_calls = nil
+    end
+    return meta.name, meta.seq
+end
+
+--- A run that was aborted, or a process that is gone, can never complete its
+--- in-flight tool calls: drop their stash so it cannot leak, and cancel this
+--- session's unresolved blocking extension-UI requests.
+---
+--- Dropping the requests unblocks the backend (it is parked in `ctx.ui.*()`
+--- until each request is answered, and those answers will never come) and frees
+--- the single foreground dialog slot (I4) so another session's queued request
+--- can open.
+---@param session pi.Session
+local function abandon_inflight_tool_calls(session)
+    session._tool_calls = nil
+    Attention.clear_session(session)
+end
+
 --- Mirror a todo tool result into the todo panel state (read-only; the panel
 --- re-renders itself). Lazy requires keep the todo modules out of the hot
 --- path for every other tool and avoid load-order/circular issues. A failing
@@ -1044,7 +1124,11 @@ end
 ---@param result any tool result message (details are read off result.details
 --- or off result itself for replayed toolResult messages, which carry details
 --- at the top level)
-local function update_todo_mirror(session, tool_name, result)
+---@param seq? integer Emission sequence of the call this result belongs to, as
+---   handed out at `tool_execution_start`. Omitted by callers without one
+---   (replayed `toolResult` messages, which arrive in assistant source order,
+---   and the test hook): those apply unconditionally, exactly as before.
+local function update_todo_mirror(session, tool_name, result, seq)
     if type(tool_name) ~= "string" then
         return
     end
@@ -1053,12 +1137,22 @@ local function update_todo_mirror(session, tool_name, result)
         if not (type(ToolUi.is_todo_tool) == "function" and ToolUi.is_todo_tool(tool_name)) then
             return
         end
+        -- I5 (deterministic ownership): the mirror belongs to the
+        -- latest-EMITTED todo call of the session, never to whichever call
+        -- happens to finish last. A late completion of an earlier-emitted call
+        -- is ignored.
+        if seq ~= nil and session and session._todo_seq ~= nil and seq < session._todo_seq then
+            return
+        end
         local details = ToolUi.result_details(result)
         if details and session then
             -- Keyed to the session OBJECT (per-session state): detached
             -- sessions store silently; auto-open only fires when this session
             -- is the viewed session of its tab (checked by the todo module).
             require("pi.todo").update_from_details(details, session)
+            if seq ~= nil then
+                session._todo_seq = seq
+            end
         end
     end)
     if not ok then
@@ -1604,6 +1698,12 @@ function M.handle_event(session, msg)
         -- compaction/retry branches above restore state piecemeal; this is the
         -- final fallback that converges any leftover spinner.
         mark_run_end(session)
+        if msg.aborted == true then
+            -- The run ended because it was aborted (pi >= 1.1.0; older pi
+            -- omits the flag and the message_end path above covers it):
+            -- nothing queued can be answered any more.
+            abandon_inflight_tool_calls(session)
+        end
         if session.parent_id then
             -- `aborted` is authoritative on pi >= 1.1.0; older pi omits it, so
             -- the child settle path falls back to the session file's stop reason.
@@ -1647,18 +1747,27 @@ function M.handle_event(session, msg)
         end
     elseif t == "tool_execution_start" then
         local args = normalize_tool_args(msg.args) or msg.args
+        -- Emission order for this call, taken at start arrival and stashed by
+        -- `toolCallId`: downstream consumers (quickfix precedence, the todo
+        -- mirror) must key on the call, not on which one finished last.
+        local seq = next_tool_seq(session)
+        stash_tool_call(session, msg.toolName, msg.toolCallId, seq)
         -- Stash args for file-changing tools; tool_execution_end doesn't carry args.
         stash_file_tool_args(session, msg.toolName, msg.toolCallId, args)
         if chat then
             chat:on_tool_start(msg.toolName or "tool", msg.toolCallId, args)
             -- Stash search-tool args so the quickfix list can be titled with the pattern.
-            require("pi.quickfix").on_tool_start(msg.toolName, msg.toolCallId, args)
+            require("pi.quickfix").on_tool_start(msg.toolName, msg.toolCallId, args, seq)
         end
     elseif t == "tool_execution_end" then
         -- Capture the cwd at event time: the scheduled quickfix/reload work
         -- runs later and the session may have been rebound to another cwd
         -- (worktree fork/revive) by then.
         local session_cwd = session.cwd
+        -- Resolved by `toolCallId`, with the name and emission seq recorded on
+        -- start: ends arrive in completion order, the stash is what makes the
+        -- downstream side effects deterministic anyway.
+        local started_name, started_seq = take_tool_call(session, msg.toolCallId)
         if chat then
             -- pi 1.1.0+ carries the monotonic tool duration (ms) as a sibling
             -- of `result` on the event; forward it on the result table so the
@@ -1672,7 +1781,7 @@ function M.handle_event(session, msg)
                 require("pi.quickfix").on_tool_end(msg.toolName, msg.toolCallId, msg.result, msg.isError, session_cwd)
             end)
         end
-        update_todo_mirror(session, msg.toolName, msg.result)
+        update_todo_mirror(session, started_name or msg.toolName, msg.result, started_seq)
         if session._pending_file_change_args and not msg.isError then
             local args = session._pending_file_change_args[msg.toolCallId]
             track_changed_file(session, args)
@@ -1860,6 +1969,9 @@ function M.handle_event(session, msg)
         end
     elseif t == "_process_exit" then
         mark_run_end(session)
+        -- The process is gone: its queued dialogs can never be answered and
+        -- its in-flight tool stash is dead weight.
+        abandon_inflight_tool_calls(session)
         -- Crash vs intentional stop: close_session()/stop() unregister the
         -- session synchronously before the async on_exit dispatch, so a
         -- session still registered here died unexpectedly.
@@ -1947,6 +2059,12 @@ function M.handle_event(session, msg)
         end
         if type(message) == "table" and message.stopReason == "error" then
             require("pi.ui.sessions").mark_error(session)
+        end
+        if type(message) == "table" and message.role == "assistant" and message.stopReason == "aborted" then
+            -- An abort kills every in-flight tool of the run (backend
+            -- contract), so no dialog this session queued can still be
+            -- answered: cancel them and free the foreground slot (I4).
+            abandon_inflight_tool_calls(session)
         end
         if type(message) == "table" and message.role == "toolResult" and session._pending_file_change_args then
             local tool_call_id = message.toolCallId or message.toolUseId
@@ -4311,13 +4429,26 @@ function M._update_todo_mirror(...)
     update_todo_mirror(session, tool_name, result)
 end
 
+--- Drop the per-session tool-call/todo emission state stashed for a test
+--- session so a held reference cannot leak into the next test.
+---@param session table
+local function clear_session_tool_state(session)
+    session._tool_calls = nil
+    session._todo_seq = nil
+    session._tool_seq = nil
+end
+
 --- Test-only reset: stop all sessions and clear registry state.
 function M._reset()
     for id, session in pairs(registry) do
+        clear_session_tool_state(session)
         if session.rpc and session.rpc:is_running() then
             session.rpc:stop()
         end
         registry[id] = nil
+    end
+    if detached_shim then
+        clear_session_tool_state(detached_shim)
     end
     for tab in pairs(tab_chats) do
         pcall(tab_chats[tab].dispose, tab_chats[tab])
@@ -4330,6 +4461,11 @@ function M._reset()
     detached_shim = nil
     cwd_reservations = {}
     next_temp_id = 0
+    -- Keep the global seq coherent with `pi.quickfix`: zeroing our counter
+    -- while its `last_applied_seq` stayed high would silently drop the next
+    -- run's results (a fresh seq 1 behind the old high-water mark).
+    tool_call_seq = 0
+    require("pi.quickfix")._reset()
 end
 
 --- Set up the TabClosed autocmd (called once from init.setup).

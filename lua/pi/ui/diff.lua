@@ -12,6 +12,16 @@ local Highlights = require("pi.ui.highlights")
 local DEFAULT_DIFF_CONTEXT = 6
 local note_ns = vim.api.nvim_create_namespace("pi-diff-review-notes")
 
+---@class pi.DiffActiveReview
+---@field prev_diffopt string
+---@field last_diffopt string The last value this review itself wrote to `diffopt`
+---@field prev_tab integer
+
+--- Single-instance guard (defense in depth; attention's foreground slot is the
+--- primary gate that queues concurrent reviews).
+---@type pi.DiffActiveReview?
+local active_review = nil
+
 ---@return string[]
 local function diffopt_items()
     return vim.split(vim.go.diffopt, ",", { plain = true, trimempty = true })
@@ -355,17 +365,30 @@ local function set_note_sign_mark(buf, row, text, priority)
     })
 end
 
---- Open a diff review for a tool call.
+--- Whether a review tab is currently open.
+---@return boolean
+function M.is_open()
+    return active_review ~= nil
+end
+
+--- Open a diff review for a tool call. Refuses (returns false, without calling
+--- `callback` or touching any state) while another review is open; the caller
+--- (attention) queues the request and opens it after the current one closes.
 ---@param payload { prompt: string, toolName: string, toolInput: table }
 ---@param callback fun(result: string) Called with json-encoded review result, or "Reject" for no-note rejection/backcompat
 ---@param opts? { timeout?: integer, on_timeout?: fun(), cwd?: string } `cwd` is the session's workspace (default: Neovim's cwd) and anchors relative tool paths.
+---@return boolean opened
+---@return pi.DialogHandle? handle Silent close handle when opened.
 function M.open(payload, callback, opts)
+    if active_review ~= nil then
+        return false
+    end
     opts = opts or {}
     local input = payload.toolInput
     local path = abs(input.path, opts.cwd)
     if not path then
         callback("Reject")
-        return
+        return false
     end
 
     -- Prefer buffer content over disk — the tool already matched against the
@@ -396,12 +419,12 @@ function M.open(payload, callback, opts)
             proposed_lines = apply_edits(before_lines, input.edits)
             if not proposed_lines then
                 callback("Reject")
-                return
+                return false
             end
         else
             Notify.error("diff: edit tool input missing edits[]")
             callback("Reject")
-            return
+            return false
         end
     elseif payload.toolName == "write" then
         local content = input.content or ""
@@ -409,7 +432,7 @@ function M.open(payload, callback, opts)
     else
         Notify.error("diff: unexpected tool: " .. tostring(payload.toolName))
         callback("Reject")
-        return
+        return false
     end
 
     -- Strip the trailing empty-string EOL marker that vim.split / read_file
@@ -424,6 +447,7 @@ function M.open(payload, callback, opts)
 
     local rel_path = vim.fn.fnamemodify(path, ":~:.")
     local after_name = "pi://review" .. path
+    local prev_tab = vim.api.nvim_get_current_tabpage()
     local prev_diffopt = vim.go.diffopt
     local diff_context_config = Config.options.diff.context
     local initial_context = diff_context_config.base or diff_context()
@@ -431,8 +455,9 @@ function M.open(payload, callback, opts)
     local notes = {} ---@type pi.DiffReviewNote[]
 
     set_diff_context(initial_context)
+    local review = { prev_diffopt = prev_diffopt, last_diffopt = vim.go.diffopt, prev_tab = prev_tab }
+    active_review = review
 
-    local prev_tab = vim.api.nvim_get_current_tabpage()
     -- Open the real file directly rather than leaving an unnamed tabnew buffer behind.
     vim.cmd("tabedit " .. vim.fn.fnameescape(path))
     local review_tab = vim.api.nvim_get_current_tabpage()
@@ -675,6 +700,7 @@ function M.open(payload, callback, opts)
     local function update_context(delta)
         local next_context = math.max(initial_context, diff_context() + delta)
         set_diff_context(next_context)
+        review.last_diffopt = vim.go.diffopt
         refresh_diff_windows(left_win, right_win)
     end
 
@@ -1263,7 +1289,14 @@ function M.open(payload, callback, opts)
             end
         end
         -- Drop all diff state, including hidden buffers remembered by the diff engine.
-        vim.go.diffopt = prev_diffopt
+        -- Restore only if nobody changed diffopt since our last write: an
+        -- external change belongs to the user/another plugin and must survive.
+        if vim.go.diffopt == review.last_diffopt then
+            vim.go.diffopt = review.prev_diffopt
+        end
+        if active_review == review then
+            active_review = nil
+        end
         local diff_win = first_valid_review_win()
         if diff_win then
             vim.api.nvim_win_call(diff_win, function()
@@ -1278,6 +1311,8 @@ function M.open(payload, callback, opts)
     end
 
     local function close_review_tab()
+        local current_before = vim.api.nvim_get_current_tabpage()
+        local was_on_review = current_before == review_tab
         cleanup_review_resources()
         -- Close all windows except left_win — this handles right_win
         -- plus any plugin floats that landed in
@@ -1293,11 +1328,16 @@ function M.open(payload, callback, opts)
             vim.api.nvim_buf_delete(after_buf, { force = true })
         end
         if review_tab and vim.api.nvim_tabpage_is_valid(review_tab) and #vim.api.nvim_list_tabpages() > 1 then
-            vim.api.nvim_set_current_tabpage(review_tab)
+            if vim.api.nvim_get_current_tabpage() ~= review_tab then
+                vim.api.nvim_set_current_tabpage(review_tab)
+            end
             pcall(vim.cmd, "tabclose") -- E784 when it is the last tab
         end
-        if vim.api.nvim_tabpage_is_valid(prev_tab) then
-            vim.api.nvim_set_current_tabpage(prev_tab)
+        -- Only return to the pre-review tab when the review tab was still the
+        -- current one; if the user moved elsewhere, keep their tab.
+        local restore_tab = was_on_review and prev_tab or current_before
+        if vim.api.nvim_tabpage_is_valid(restore_tab) and vim.api.nvim_get_current_tabpage() ~= restore_tab then
+            vim.api.nvim_set_current_tabpage(restore_tab)
         end
         local session = require("pi.sessions.manager").get()
         if session then
@@ -1385,6 +1425,17 @@ function M.open(payload, callback, opts)
         end
         close_review_tab()
     end
+
+    --- Close the review without calling back (session ended while it was open).
+    --- Marks responded first so the TabClosed autocmd cannot send a Reject.
+    local function silent_close()
+        if responded then
+            return
+        end
+        responded = true
+        close_review_tab()
+    end
+    local handle = { close = silent_close }
 
     if type(opts.timeout) == "number" and opts.timeout > 0 then
         timeout = vim.fn.timer_start(opts.timeout, function()
@@ -1495,6 +1546,12 @@ function M.open(payload, callback, opts)
             accept()
         end,
     })
+    return true, handle
+end
+
+--- Test hook: release the single-instance guard.
+function M._reset()
+    active_review = nil
 end
 
 return M

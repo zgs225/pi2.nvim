@@ -69,8 +69,63 @@ function M.reload_buffers(paths, cwd)
     return { reloaded = reloaded, skipped = skipped }
 end
 
+--- Paths waiting for the per-tick notification flush, and the canonical paths
+--- already handled this tick (concurrent edit/write tool ends report the same
+--- file more than once).
+---@type { reloaded: string[], skipped: string[] }
+local pending_notify = { reloaded = {}, skipped = {} }
+---@type table<string, boolean>
+local seen = {}
+local flush_scheduled = false
+local flush_generation = 0
+
+--- Schedule one flush for the current event-loop tick. Any number of
+--- on_file_changed calls collapse into a single coalesced notification.
+local function schedule_flush()
+    if flush_scheduled then
+        return
+    end
+    flush_scheduled = true
+    local gen = flush_generation
+    vim.schedule(function()
+        if gen ~= flush_generation then
+            return
+        end
+        flush_scheduled = false
+        M._flush()
+    end)
+end
+
+--- Flush coalesced reload notifications and clear the per-tick path dedup.
+---@return { reloaded: string[], skipped: string[] } summary (raw paths, in call order)
+function M._flush()
+    flush_generation = flush_generation + 1
+    flush_scheduled = false
+    local reloaded = pending_notify.reloaded
+    local skipped = pending_notify.skipped
+    pending_notify = { reloaded = {}, skipped = {} }
+    seen = {}
+    if #reloaded > 0 then
+        Notify.info("Reloaded: " .. table.concat(reloaded, ", "))
+    end
+    if #skipped > 0 then
+        Notify.warn("Modified (not reloaded): " .. table.concat(skipped, ", "))
+    end
+    return { reloaded = reloaded, skipped = skipped }
+end
+
+--- Test hook: drop pending coalesced state without notifying.
+function M._reset()
+    flush_generation = flush_generation + 1
+    flush_scheduled = false
+    pending_notify = { reloaded = {}, skipped = {} }
+    seen = {}
+end
+
 --- Called after a file-changing tool completes. Reads the reload mode from
---- config (never cached) and acts accordingly.
+--- config (never cached) and acts accordingly. Same-tick calls coalesce by
+--- canonical path: a path reloads once, and `notify` emits at most one info
+--- and one warn notification per tick listing every path.
 ---@param path string The file path that was just modified (as recorded in changed_files).
 ---@param cwd? string workspace cwd the path is relative to (default: Neovim's current cwd)
 function M.on_file_changed(path, cwd)
@@ -79,17 +134,24 @@ function M.on_file_changed(path, cwd)
         return
     end
 
+    local key = canonical(path, cwd)
+    if seen[key] then
+        return
+    end
+    seen[key] = true
+    schedule_flush()
+
     local result = M.reload_buffers({ path }, cwd)
 
     if mode == "notify" then
-        if #result.reloaded > 0 then
-            Notify.info("Reloaded: " .. table.concat(result.reloaded, ", "))
+        for _, p in ipairs(result.reloaded) do
+            pending_notify.reloaded[#pending_notify.reloaded + 1] = p
         end
-        if #result.skipped > 0 then
-            Notify.warn("Modified (not reloaded): " .. table.concat(result.skipped, ", "))
+        for _, p in ipairs(result.skipped) do
+            pending_notify.skipped[#pending_notify.skipped + 1] = p
         end
     end
-    -- "silent": no notifications at all
+    -- "silent": reload only, no notifications at all
 end
 
 return M

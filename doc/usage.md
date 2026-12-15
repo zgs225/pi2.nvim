@@ -627,7 +627,7 @@ The **center** group is centered in the window and has placement priority: when 
 | `attention` | `󰵚` / `󰵚 2` / `󰆆` | There's at least one pending attention request. `󰆆` (the `hidden_icon`) means every one of them was minimized — an [`ask`](ask.md) closed with `q` keeps the model blocked, but nothing reopens it on its own except `:PiAttention` |
 | `model` | `claude-opus-4-6` / `claude-opus-4-6  [anthropic]` | A model is active. The `[provider]` suffix appears when the same model id is served by several providers (or by one provider through several base URLs) — see the `provider` option below |
 | `thinking` | `󰌵 H` / `󰹏` | The current model supports reasoning |
-| `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
+| `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While two or more concurrent tool calls are running it appends `· N tools` (`⠋ Working… 12s · 2 tools`) and pushes the change promptly rather than waiting for the next spinner tick; a lone running tool is left unannotated. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
 | `queue` | `⏵ 2` | There are pending steer/follow-up messages |
 
 Any component that has nothing to show returns `nil` and is silently skipped (along with its adjacent separator).
@@ -709,7 +709,7 @@ return {
 }
 ```
 
-The `state` table exposes everything the built-ins see — model info (`state.model_id`, `state.model_provider`, and `state.model_ambiguity_suffix` — the `[provider]` suffix the `model` component appends, non-nil only when the same id is served by several providers or endpoints), thinking level, token totals, cost, context usage, a `state.extensions` map of per-extension status values (populated via the RPC `setStatus` call from extensions), plus the busy/queue status: `state.busy` (spinner display model: `frame`, `text`, `elapsed`, `thinking`), `state.queue_count`, `state.abort_hint`, and `state.aborted_notice`.
+The `state` table exposes everything the built-ins see — model info (`state.model_id`, `state.model_provider`, and `state.model_ambiguity_suffix` — the `[provider]` suffix the `model` component appends, non-nil only when the same id is served by several providers or endpoints), thinking level, token totals, cost, context usage, a `state.extensions` map of per-extension status values (populated via the RPC `setStatus` call from extensions), plus the busy/queue status: `state.busy` (spinner display model: `frame`, `text`, `elapsed`, `thinking`, and `tools` — the number of running tool calls from 2 up, `nil` for 0 or 1), `state.queue_count`, `state.abort_hint`, and `state.aborted_notice`.
 
 Drop a custom component anywhere in the layout array. For example, surfacing a status from an extension:
 
@@ -939,7 +939,7 @@ It recognizes a bare path (the tool body lines contain the path — shortened as
 
 When the `grep` tool finishes, its matches are parsed (`path:line[:col]: text`) and loaded into the quickfix list, so you can jump between them with `:cnext` / `:cprev`. The `find` tool's file list can be loaded the same way (disabled by default; `glob` is accepted as an alias for older pi versions that named the tool `glob`). Reported paths are relative to the **session's workspace**, so they are resolved against the session cwd — a [worktree session](worktrees.md#what-a-worktree-session-is) (or a session resumed from another directory) loads entries for the files it actually searched, not for a same-named file in your own cwd.
 
-The quickfix window is **never opened automatically** — use `:copen` to see it. Each list is titled `pi <tool>: <pattern>` (or `pi <tool>` when there is no pattern). Errors are never loaded, and an empty match list leaves your current quickfix state untouched.
+The quickfix window is **never opened automatically** — use `:copen` to see it. Each list is titled `pi <tool>: <pattern>` (or `pi <tool>` when there is no pattern). Errors are never loaded, and an empty match list leaves your current quickfix state untouched. Ownership follows **emission order globally**: there is one Neovim quickfix list and the emission sequence is shared across sessions and tabs, so an earlier-emitted search call that finishes late (even one emitted in another tab) does not overwrite a later-emitted call's list.
 
 ```lua
 require("pi").setup({
@@ -997,6 +997,8 @@ While a run is collapsed it takes no live updates: streaming thinking previews a
 ## Tool blocks
 
 When the agent invokes a tool, pi2.nvim renders the call inline in the chat history as a **tool block**. Each block shows the tool name, its input summary, and its output. Blocks use a fold indicator (`▾`/`▸`) and indentation instead of box-drawing borders — chrome stays out of the way. In the default [grouped layout](#grouped-assistant-rendering) a call is usually a member of a run until you expand it; everything below describes the block itself, which is what you see expanded, and what you always see with `assistant_render = "classic"`.
+
+Tool calls of one assistant message run concurrently by default and render as separate blocks in **emission order** — completion never reorders rows, each running call has its own spinner, and output, duration and footer stay inside the call's own block. The real-backend proof is `make e2e-parallel-tools`, covering plain two-call overlap and interleaved streaming from both calls. See [Interface → Tool blocks](ui.md#tool-blocks) and [Troubleshooting → Concurrent tool calls](troubleshooting.md#concurrent-tool-calls).
 
 ```
 ▾ 󰻂 bash
@@ -1160,7 +1162,7 @@ Each `todo_write` call renders as a [tool block](#tool-blocks) with a checklist 
 
 ### The `:PiTodo` panel
 
-`:PiTodo` toggles a read-only side panel with the viewed session's current list — the same three-state checklist, mirrored live from every `todo_write` result, including replayed history.
+`:PiTodo` toggles a read-only side panel with the viewed session's current list — the same three-state checklist, mirrored live from every `todo_write` result, including replayed history. The mirror is keyed by tool call and owned by the latest-emitted `todo_write`: when several overlap in one turn, an earlier call finishing late does not overwrite a later-emitted call's list.
 
 The panel renders the shared side-panel container (`lua/pi/ui/panel_header.lua`, the same container as `:PiTasks` and `:PiCompactions`): a blank spacer, a dimmed [`PiPanelTitle`](highlight-groups.md#side-panels) title line carrying the checklist icon and the progress count (`󰝖 Todo · 2/5 completed`), a blank spacer, then the checklist rows with the same 2-space indent. An empty list keeps the bare `Todo` title and renders the panel's **empty state** under it instead of dropping the header, and the panel's scratch buffer uses the dedicated `pi-todo` filetype (the [sessions overview](sessions.md#sessions-overview-pisessions) keeps `pi-sessions`).
 
@@ -1326,6 +1328,8 @@ require("pi").setup({
 ```
 
 A buffer is considered *modified* when `vim.bo[buf].modified` is true (i.e. the user has unsaved changes). pi2.nvim never overwrites unsaved work — modified buffers are always skipped regardless of mode. Paths are canonicalized (symlinks resolved) before matching, and a relative path is resolved against the **session's workspace** rather than Neovim's cwd, so a [worktree session](worktrees.md) reloads the file it actually edited.
+
+Same-tick calls coalesce: when several `edit`/`write` tools finish in the same event-loop tick, each unique canonicalized path is reloaded once and `"notify"` mode emits at most one reloaded and one skipped notification listing every path.
 
 ## Startup block
 

@@ -194,7 +194,7 @@ The shipped groups are `left = { context, attention, queue, compaction }`, `cent
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
 | `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
-| `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status |
+| `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status. When two or more tool calls are running concurrently it appends a `· N tools` suffix (`⠋ Working… 12s · 2 tools`); a single running tool is left unannotated. The suffix is pushed as soon as the running count changes, not on the next spinner tick |
 | `model` / `thinking` | `icon`, `provider = "ambiguous"` / `icon`, `colored = false`, `levels.<level>.{icon,text}` | Active model — `"ambiguous"` appends `[provider]` only when the id is served by several providers — and the active thinking level as a letter (`H`, `MIN`, `X`, `MAX`, or the off icon) |
 | `tokens` / `cache` / `cost` | `icon` each | Session token totals, prompt-cache read/write totals, cost (hidden at zero) |
 
@@ -284,6 +284,22 @@ Each tool call renders as a block: a header row with the tool's icon, name and i
 indicator (`▾` expanded, `▸` collapsed), then the indented input and output. A spinner animates on
 the header while the tool runs, and a finished call shows its duration (`Took 1.2s`) where the
 engine reports one.
+- **Concurrent calls**: pi's backend runs the tool calls of one assistant message in parallel by
+  default (since pi 0.58), and π² renders each call as its own block in **emission order** — the
+  order the calls were issued. Completion never reorders rows: a faster, later call finishing first
+  keeps its row below the earlier one. Each running call has its own spinner, and every block's
+  live output, final output and footer stay inside its own header-to-footer range. A tool end whose
+  call was never started still gets its own synthesized block instead of writing under the block
+  above. A batch containing a tool declared `executionMode: "sequential"` runs sequentially (see
+  [Troubleshooting](troubleshooting.md#concurrent-tool-calls)); no setting forces either mode. Side
+  effects follow the same emission order: there is one Neovim quickfix list with global
+  emission-order precedence across sessions and tabs, so a late-completing earlier search call
+  (even one emitted in another tab) cannot overwrite a later-emitted call's list, and same-tick
+  file reload notifications coalesce into one message (see [Quickfix](usage.md#quickfix) and
+  [Buffer reload](usage.md#buffer-reload)). The real-backend proof is `make e2e-parallel-tools`
+  (`scripts/e2e/parallel_tools.lua`): it asserts plain two-call overlap and, in a second scenario,
+  interleaved streaming where both calls emit `tool_execution_update` while the other runs and
+  each block's live and final rows stay in its own range.
 - **Inline tools** stay on one line however large the payload — `read` is the canonical case
   (`read tools.lua (42 lines)`). Consecutive inline calls are grouped without blank lines.
 - **Full blocks** carry the payload: `bash`, `edit`, `write`, the search tools (`grep`, `find`,

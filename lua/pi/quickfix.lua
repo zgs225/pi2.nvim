@@ -19,10 +19,16 @@ local TOOL_CONFIG_KEY = {
     glob = "glob",
 }
 
---- Pending search-tool args by tool call id, used to build a titled list.
---- tool_execution_end does not carry args, so we stash them on start.
----@type table<string, table>
+--- Pending search-tool args and emission seq by tool call id, used to build a
+--- titled list and to keep the emission-order precedence. tool_execution_end
+--- does not carry args, so we stash them on start.
+---@type table<string, { args: table?, seq: integer? }>
 local pending_args = {}
+
+--- Highest emission seq applied so far. A late completion of an earlier-emitted
+--- search tool must not overwrite the list of a later-emitted one (I5 / Q1).
+---@type integer?
+local last_applied_seq = nil
 
 --- Extract concatenated text from a tool result's content blocks.
 ---@param result? table
@@ -133,12 +139,14 @@ local function build_title(tool_name, args)
     return "pi " .. tool_name
 end
 
---- Record search-tool args so the title can include the pattern. Called on
+--- Record search-tool args (and optional emission seq) so the title can
+--- include the pattern and the quickfix precedence is deterministic. Called on
 --- tool_execution_start; pure Lua, safe to call off the main loop.
 ---@param tool_name string?
 ---@param tool_call_id string?
 ---@param args any
-function M.on_tool_start(tool_name, tool_call_id, args)
+---@param seq? integer Emission order within the turn (monotonic, from the session)
+function M.on_tool_start(tool_name, tool_call_id, args, seq)
     if not tool_name or not TOOL_CONFIG_KEY[tool_name] then
         return
     end
@@ -152,8 +160,9 @@ function M.on_tool_start(tool_name, tool_call_id, args)
             decoded = parsed
         end
     end
-    if decoded then
-        pending_args[tool_call_id] = decoded
+    local entry_seq = type(seq) == "number" and seq or nil
+    if decoded or entry_seq ~= nil then
+        pending_args[tool_call_id] = { args = decoded, seq = entry_seq }
     end
 end
 
@@ -165,6 +174,14 @@ end
 ---@param is_error? boolean
 ---@param cwd? string workspace cwd the result paths are relative to (default: Neovim's current cwd)
 function M.on_tool_end(tool_name, tool_call_id, result, is_error, cwd)
+    -- Always consume the stashed entry on every end path (error, disabled,
+    -- unparsable/empty result, non-search tool) so nothing leaks.
+    local pending = nil
+    if type(tool_call_id) == "string" and tool_call_id ~= "" then
+        pending = pending_args[tool_call_id]
+        pending_args[tool_call_id] = nil
+    end
+
     if not tool_name or is_error then
         return
     end
@@ -173,9 +190,13 @@ function M.on_tool_end(tool_name, tool_call_id, result, is_error, cwd)
         return
     end
 
-    local args = tool_call_id and pending_args[tool_call_id] or nil
-    if tool_call_id then
-        pending_args[tool_call_id] = nil
+    local args = pending and pending.args or nil
+    local seq = pending and pending.seq or nil
+    -- Emission-order precedence (Q1): an earlier-emitted call finishing late
+    -- must not overwrite a later-emitted call's list. Legacy callers pass no
+    -- seq and keep the historical last-completion-wins behaviour.
+    if seq ~= nil and last_applied_seq ~= nil and seq < last_applied_seq then
+        return
     end
 
     local quickfix = Config.options.quickfix
@@ -194,11 +215,15 @@ function M.on_tool_end(tool_name, tool_call_id, result, is_error, cwd)
     end
 
     vim.fn.setqflist({}, " ", { title = build_title(tool_name, args), items = items })
+    if seq ~= nil then
+        last_applied_seq = seq
+    end
 end
 
 --- Test hook: clear module state.
 function M._reset()
     pending_args = {}
+    last_applied_seq = nil
 end
 
 return M
