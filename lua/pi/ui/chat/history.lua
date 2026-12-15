@@ -2095,6 +2095,7 @@ function History:_run_refresh_pinned(run)
     end)
     run.collapsed_inner_lines = pinned
     set_single_line_extmark(self, run, inner_start + #pinned - 1)
+    self:_maybe_scroll()
 end
 
 --- Re-render a run's members in an isolated classic History buffer (scratch),

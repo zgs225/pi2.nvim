@@ -84,6 +84,23 @@ local function open_window(h)
     return win
 end
 
+--- A short float so growing pinned rows must auto-follow the bottom.
+---@param h pi.ChatHistory
+---@return integer
+local function open_small_window(h)
+    local win = vim.api.nvim_open_win(h:buf(), false, {
+        relative = "editor",
+        row = 1,
+        col = 1,
+        width = 100,
+        height = 8,
+        style = "minimal",
+    })
+    h:set_win(win)
+    pump(60)
+    return win
+end
+
 local function txt(s)
     return { content = { { type = "text", text = s } } }
 end
@@ -397,6 +414,38 @@ describe("grouped render: runs", function()
         assert.is_true(h:toggle_tool_block(), "and collapses again")
         assert.is_false(block.expanded, "member block collapsed")
 
+        h:clear()
+    end)
+
+    it("follows the bottom as collapsed pinned rows grow during a live run", function()
+        local h = History.new(TAB + 8)
+        local win = open_small_window(h)
+        h:add_user_message("Update eight files.", os.time() * 1000, 0, nil)
+        pump()
+        h:on_agent_start(nil)
+        pump()
+        for i = 1, 8 do
+            local id = "live-edit-" .. i
+            h:on_tool_start("edit", id, {
+                path = "src/file" .. i .. ".ts",
+                edits = { { oldText = "a", newText = "b" } },
+            })
+            pump(80)
+            h:on_tool_end("edit", id, txt("Successfully replaced 1 block"), false)
+            pump(80)
+        end
+
+        local total = vim.api.nvim_buf_line_count(h:buf())
+        local last_visible = vim.api.nvim_win_call(win, function()
+            return vim.fn.line("w$")
+        end)
+        local cursor_line = vim.api.nvim_win_get_cursor(win)[1]
+        assert.are.equal(total, last_visible, "the live window follows the growing pinned rows")
+        assert.are.equal(total, cursor_line, "the cursor stays parked on the last line")
+        assert.is_true(h._auto_follow, "follow stays enabled")
+
+        h:on_agent_end("Completed", nil)
+        pump(120)
         h:clear()
     end)
 
