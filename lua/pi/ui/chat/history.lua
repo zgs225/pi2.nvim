@@ -180,6 +180,17 @@ History._stream_flush_ms = 30
 ---@field expanded_inner_lines string[]? saved full inner rows
 ---@field expanded_inner_marks table[]? saved inner extmarks, with ids, rows relative to the first inner row
 ---@field collapsed_inner_lines string[]? pinned rows currently rendered
+---@field active_thinking? boolean live grouped run: a thinking block is streaming right now
+---@field active_tools? table<string, pi.HistoryRunActiveTool> live grouped run: calls executing right now, keyed by tool_call_id
+---@field live_lines? integer extmark id of the live activity `virt_lines` below the summary row
+---@field live_key? string last activity text drawn, so an identical redraw is skipped
+
+--- One executing tool call of a live run, as the live activity row names it.
+---@class pi.HistoryRunActiveTool
+---@field name string tool name
+---@field display_name? string flattened display name (same string the tool's own block header shows)
+---@field detail? string flattened argument detail (the same string the inline row shows)
+---@field seq integer emission sequence; rows are ordered oldest-first
 
 ---@class pi.CompactionBlock
 ---@field summary string
@@ -1316,6 +1327,20 @@ local function format_run_duration(ms)
     return (text:gsub("%.0s$", "s"))
 end
 
+--- Live elapsed wall time of an open run, from its own monotonic start.
+---
+--- `run.elapsed_ms` is only refreshed when a member ends, so it freezes while a
+--- long call runs; the animated tail needs the value as of this tick. Replay
+--- runs have no hrtime start and fall back to the recorded span.
+---@param run pi.HistoryRun
+---@return number ms
+local function run_live_elapsed_ms(run)
+    if type(run.t0) ~= "number" then
+        return run.elapsed_ms or 0
+    end
+    return math.max(0, (vim.uv.hrtime() / 1e9 - run.t0) * 1000)
+end
+
 ---@param self pi.ChatHistory
 ---@param run pi.HistoryRun
 ---@param row integer
@@ -1398,6 +1423,15 @@ function History:_run_end_row(run)
     return self:_run_visible_end_row(run) or summary_row
 end
 
+--- Whether `run` is the open run of a live turn: the only summary row that
+--- animates. Grouped mode only; a replayed (resumed/historical) run must never
+--- animate, and an aborted run is already frozen for deterministic output.
+---@param run pi.HistoryRun
+---@return boolean
+function History:_run_is_live(run)
+    return self:_grouped() and not run.sealed and not run.replay and not run.aborted and self._run == run
+end
+
 --- Text of the run summary row.
 --- @param run pi.HistoryRun
 --- @return string
@@ -1412,7 +1446,9 @@ function History:_run_summary_text(run)
     if run.thoughts > 0 then
         parts[#parts + 1] = run.thoughts .. (run.thoughts == 1 and " thought" or " thoughts")
     end
-    if not run.aborted then
+    -- A live run leaves the duration to the animated tail (`_run_sync_live`),
+    -- which ticks it. The sealed row keeps it here, where it has always been.
+    if not run.aborted and not self:_run_is_live(run) then
         local duration = format_run_duration(run.elapsed_ms)
         if duration then
             parts[#parts + 1] = duration
@@ -1441,24 +1477,172 @@ function History:_run_render_summary(run)
             vim.api.nvim_buf_set_text(self._buf, row, 0, row, #cur, { text })
         end)
     end
-    for _, id in ipairs(run.summary_hl or {}) do
-        pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, id)
-    end
-    run.summary_hl = {}
+    -- Re-apply the highlight marks IN PLACE under their own ids. The rewrite
+    -- above moved every mark on this row to its boundaries, and a live run
+    -- re-enters here on every member event, so deleting and recreating the ids
+    -- would churn extmarks for nothing.
     local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
+    run.summary_hl = run.summary_hl or {}
+    local ranges = {
+        { 0, #fold, "PiToolBorder" },
+        { #fold, #text, "PiToolHeader" },
+    }
+    for i, range in ipairs(ranges) do
+        local ok, id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, range[1], {
+            id = run.summary_hl[i],
+            end_col = range[2],
+            hl_group = range[3],
+        })
+        if ok then
+            run.summary_hl[i] = id
+        end
+    end
+    self:_run_sync_live(run)
+end
+
+--- Display rows the live activity row may use for executing calls; further
+--- parallel calls collapse into ` (+N)` on the last row.
+local LIVE_ACTIVITY_ROWS = 3
+
+--- Chunks of the live activity row of an open run: one line per executing call
+--- (oldest first, with the tool's own icon and the same display name/detail its
+--- block header shows), then the streaming thought with a rolling tail of its
+--- text, or `working…` while the run waits for the model.
+---
+--- Buffer-free: it runs on an animation tick, so it reads nothing beyond the run
+--- itself and the thinking accumulator (and that only for the rolling tail).
+---@param run pi.HistoryRun
+---@return { [1]: string, [2]: string }[][] virt_lines chunk lists
+function History:_run_live_virt_lines(run)
+    local indent = Tools.GLYPHS.INDENT
+    local width = math.max(12, self:_history_width() - 1)
+    local frames = self._spinner_frames or {}
+    local spin = (frames[self._spinner_index] or "") .. " "
+    local activity = Tools.run_live_activity(run.active_thinking, run.active_tools)
+    if run.active_thinking and self._thinking_accum then
+        -- The newest lines of the streaming thought, flattened: a rolling tail
+        -- of what the model is saying right now beats the first words.
+        local lines = self._thinking_accum.lines or {}
+        local tail = {}
+        for i = math.max(1, #lines - 2), #lines do
+            tail[#tail + 1] = lines[i]
+        end
+        local preview = Text.thinking_flat(tail)
+        for _, act in ipairs(activity) do
+            if act.kind == "thinking" then
+                act.preview = preview
+            end
+        end
+    end
+    local duration = format_run_duration(run_live_elapsed_ms(run))
+    local out = {}
+    local function new_line()
+        local chunks = { { indent, "PiToolStatus" }, { spin, "PiToolRunning" } }
+        return chunks, vim.fn.strdisplaywidth(indent) + vim.fn.strdisplaywidth(spin)
+    end
+    --- Append `text` when it fits the window; the under-cap slice is the HEAD
+    --- for an argument detail and the TAIL for streaming thought (`tail_mode`).
+    local function add(chunks, used, text, hl, tail_mode)
+        if type(text) ~= "string" or text == "" then
+            return used
+        end
+        local room = width - used
+        if room <= 1 then
+            return used
+        end
+        if vim.fn.strdisplaywidth(text) > room then
+            text = tail_mode and Text.thinking_tail(text, room) or Text.thinking_head(text, room)
+        end
+        chunks[#chunks + 1] = { text, hl }
+        return used + vim.fn.strdisplaywidth(text)
+    end
+    if #activity == 0 then
+        local chunks, used = new_line()
+        used = add(chunks, used, "working…", "PiToolStatus")
+        add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
+        return { chunks }
+    end
+    local limit = math.min(#activity, LIVE_ACTIVITY_ROWS)
+    for i = 1, limit do
+        local act = activity[i]
+        local chunks, used = new_line()
+        if act.kind == "thinking" then
+            used = add(chunks, used, (act.icon or "") .. " ", "PiThinking")
+            if act.preview and act.preview ~= "" then
+                used = add(chunks, used, act.preview, "PiThinkingPreview", true)
+            else
+                used = add(chunks, used, "thinking…", "PiThinkingPreview")
+            end
+        else
+            used = add(chunks, used, (act.icon or "") .. " ", "PiToolHeader")
+            used = add(chunks, used, act.name or "", "PiToolHeader")
+            if act.detail and act.detail ~= "" then
+                used = add(chunks, used, "  ", "PiToolStatus")
+                used = add(chunks, used, act.detail, "PiToolCall")
+            end
+        end
+        if i == limit and #activity > limit then
+            used = add(chunks, used, " (+" .. (#activity - limit) .. ")", "PiToolStatus")
+        end
+        if i == 1 then
+            add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
+        end
+        out[#out + 1] = chunks
+    end
+    return out
+end
+
+--- Draw (or remove) the live activity row of an open run.
+---
+--- One extmark carrying `virt_lines` below the summary row, re-set on every
+--- spinner tick: a tick never rewrites or inserts buffer text, so a streaming
+--- turn's pinned/expanded view stays byte-identical (the collapsed view takes no
+--- live update), copy keeps returning source text, the cursor is never
+--- displaced, and 12 frames a second cost no undo entry, no `changedtick` bump
+--- and no `modifiable` toggle. The row's own text is rebuilt by
+--- `_run_render_summary` on structural events only.
+---
+--- Idempotent: it re-anchors the mark (a summary rewrite moves every mark on the
+--- row) and skips the write when the rendered text did not change.
+---@param run pi.HistoryRun
+function History:_run_sync_live(run)
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return
+    end
+    local function drop()
+        if run.live_lines then
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, run.live_lines)
+            run.live_lines = nil
+        end
+        run.live_key = nil
+    end
+    local row = self:_run_summary_row(run)
+    if not row or not self:_run_is_live(run) then
+        drop()
+        return
+    end
+    local virt_lines = self:_run_live_virt_lines(run)
+    local texts = {}
+    for _, chunks in ipairs(virt_lines) do
+        local parts = {}
+        for _, chunk in ipairs(chunks) do
+            parts[#parts + 1] = chunk[1]
+        end
+        texts[#texts + 1] = table.concat(parts)
+    end
+    local key = table.concat(texts, "\n")
+    if run.live_lines and key == run.live_key then
+        return
+    end
     local ok, id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, 0, {
-        end_col = #fold,
-        hl_group = "PiToolBorder",
+        id = run.live_lines,
+        virt_lines = virt_lines,
+        virt_lines_above = false,
+        priority = 60,
     })
     if ok then
-        run.summary_hl[#run.summary_hl + 1] = id
-    end
-    local ok2, id2 = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, #fold, {
-        end_col = #text,
-        hl_group = "PiToolHeader",
-    })
-    if ok2 then
-        run.summary_hl[#run.summary_hl + 1] = id2
+        run.live_lines = id
+        run.live_key = key
     end
 end
 
@@ -1543,7 +1727,11 @@ function History:_run_open(opts)
         expanded_inner_lines = {},
         expanded_inner_marks = {},
         collapsed_inner_lines = {},
+        active_tools = {},
     }
+    -- Set before the summary text is built: an open live run's row omits the
+    -- duration (the animated tail ticks it), and `_run_is_live` reads identity.
+    self._run = run
     local last_row = self:_content_end_row()
     local cur = vim.api.nvim_buf_get_lines(self._buf, last_row, last_row + 1, false)[1] or ""
     local summary_text = self:_run_summary_text(run)
@@ -1552,7 +1740,6 @@ function History:_run_open(opts)
     local row = lines[1] == "" and start + 1 or start
     run.summary_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
     self._runs[#self._runs + 1] = run
-    self._run = run
     self._last_was_inline = false
     self:_run_render_summary(run)
     -- The summary row opens the label-less assistant segment of this message.
@@ -1563,6 +1750,9 @@ function History:_run_open(opts)
     if not self._segment_start_row then
         self._segment_start_row = row
     end
+    -- An open run animates its summary row even when no tool block and no
+    -- status text hold the timer (pure thinking, or the model round-trip).
+    self:_sync_spinner_timer()
     return run
 end
 
@@ -1673,7 +1863,8 @@ end
 
 --- Replace the run's inner rows with the pinned view.
 ---@param run pi.HistoryRun
-function History:_run_hide(run)
+---@param skip_capture? boolean the caller already refreshed the expanded snapshot
+function History:_run_hide(run, skip_capture)
     if run.hidden then
         return
     end
@@ -1681,10 +1872,13 @@ function History:_run_hide(run)
     if not summary_row then
         return
     end
-    -- Snapshot the current visible expanded view first: member updates and
-    -- member-block toggles that happened while the run was expanded must
-    -- survive collapse -> re-expand.
-    self:_run_capture(run)
+    if not skip_capture then
+        -- Snapshot the current visible expanded view first: member updates and
+        -- member-block toggles that happened while the run was expanded must
+        -- survive collapse -> re-expand. Callers that just captured the run
+        -- (`_with_run`, `_run_seal`) skip this second, identical read.
+        self:_run_capture(run)
+    end
     local end_row = self:_run_end_row(run) or summary_row
     local inner_start = summary_row + 1
     local pinned, marks = self:_run_build_pinned(run)
@@ -1752,7 +1946,9 @@ function History:_with_run(run, fn)
         run.hidden = false
         self:_run_render_summary(run)
     else
-        self:_run_hide(run)
+        -- The capture above already refreshed the snapshot `_run_hide` would
+        -- take again before pinning.
+        self:_run_hide(run, true)
     end
     if not ok then
         error(err)
@@ -1772,12 +1968,16 @@ function History:_run_seal()
         -- keeps the content-end range.
         self:_run_capture(run)
         if not run.expanded then
-            self:_run_hide(run)
+            self:_run_hide(run, true)
         end
     end
     run.sealed = true
-    self._needs_breathing_line = true
     self._run = nil
+    -- Freeze the row: the live tail and its spinner go away and the duration
+    -- returns to its usual place inside the summary.
+    self:_run_render_summary(run)
+    self:_sync_spinner_timer()
+    self._needs_breathing_line = true
 end
 
 --- Expand or collapse one run.
@@ -2750,7 +2950,12 @@ function History:_sync_spinner_timer()
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
-    local wanted = self._status_text ~= nil or self:running_tool_count() > 0
+    -- An open live run animates its summary row, so it holds the timer even when
+    -- no status text and no tool block are busy (pure thinking, model waiting).
+    local open_run = self._run
+    local wanted = self._status_text ~= nil
+        or self:running_tool_count() > 0
+        or (open_run ~= nil and self:_run_is_live(open_run))
     if not wanted then
         if self._spinner_timer then
             self._spinner_timer:stop()
@@ -2796,6 +3001,12 @@ function History:_sync_spinner_timer()
                         })
                     end
                 end
+            end
+            -- The open run's summary row animates from this same tick: one frame,
+            -- one cadence, no second timer.
+            local live_run = self._run
+            if live_run and self:_run_is_live(live_run) then
+                self:_run_sync_live(live_run)
             end
         end)
     )
@@ -4535,6 +4746,18 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
                 run.members[#run.members + 1] = member
                 run.steps = run.steps + 1
                 run.tool_names[#run.tool_names + 1] = tool_name
+                -- Live state for the activity row: this call is executing
+                -- until its matching end arrives. Name and detail are the same
+                -- strings the tool's own block shows, so the two never
+                -- disagree.
+                if not replay and type(tool_call_id) == "string" then
+                    run.active_tools[tool_call_id] = {
+                        name = tool_name,
+                        display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input)),
+                        detail = Tools.tool_row_detail(tool_name, tool_input),
+                        seq = seq,
+                    }
+                end
                 if replay then
                     if run.replay then
                         self:_run_note_replay_timing(run, started_at, nil)
@@ -4837,6 +5060,11 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
                 end
             elseif not run.aborted then
                 run.elapsed_ms = math.max(0, (vim.uv.hrtime() / 1e9 - (run.t0 or (vim.uv.hrtime() / 1e9))) * 1000)
+            end
+            -- This call stops being live activity (its row leaves the activity
+            -- row; the summary keeps counting it).
+            if run.active_tools and type(tool_call_id) == "string" then
+                run.active_tools[tool_call_id] = nil
             end
         end
         local function render()
@@ -5157,8 +5385,9 @@ end
 
 ---@param target_block pi.ToolBlock
 ---@param expanded boolean
+---@param skip_run_refresh? boolean caller batches run snapshot refreshes itself
 ---@return boolean changed true if a tool block was changed
-function History:_set_tool_block_expanded(target_block, expanded)
+function History:_set_tool_block_expanded(target_block, expanded, skip_run_refresh)
     if not target_block.end_extmark or not target_block.collapsed_inner_lines then
         return false
     end
@@ -5212,7 +5441,9 @@ function History:_set_tool_block_expanded(target_block, expanded)
             vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #old_fold, { new_fold })
         end
     end)
-    self:_refresh_tool_run_snapshot(target_block)
+    if not skip_run_refresh then
+        self:_refresh_tool_run_snapshot(target_block)
+    end
     return true
 end
 
@@ -5304,8 +5535,17 @@ function History:set_blocks_expanded(expanded)
         changed = self:_set_compaction_block_expanded(block, expanded) or changed
     end
 
+    -- Batch the run snapshot refresh: capturing once per toggled block re-read
+    -- the whole run per member (O(members²)); collect the distinct runs and
+    -- refresh each once after every member toggle has landed.
+    local touched_runs, touched = {}, {}
     for _, block in pairs(self._tool_blocks) do
-        changed = self:_set_tool_block_expanded(block, expanded) or changed
+        local toggled = self:_set_tool_block_expanded(block, expanded, true)
+        changed = toggled or changed
+        if toggled and block.run and not touched_runs[block.run] then
+            touched_runs[block.run] = true
+            touched[#touched + 1] = block.run
+        end
     end
 
     for _, block in ipairs(self._thinking_blocks) do
@@ -5358,6 +5598,12 @@ function History:set_blocks_expanded(expanded)
                 end
             end
         end
+    end
+
+    -- After both member loops, so a run's single capture sees tool AND
+    -- thinking toggles. A collapsed run no-ops inside `_run_refresh_expanded`.
+    for _, run in ipairs(touched) do
+        self:_run_refresh_expanded(run)
     end
 
     if not expanded then
@@ -5640,7 +5886,10 @@ function History:mark_pending_tools_errored(error_message)
             if run and not run.aborted then
                 run.aborted = true
                 run.elapsed_ms = 0
+                run.active_thinking = nil
+                run.active_tools = nil
                 self:_run_render_summary(run)
+                self:_sync_spinner_timer()
             end
         end
     end
@@ -6105,6 +6354,7 @@ function History:on_thinking_start(opts)
             elseif not run.replay then
                 run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
             end
+            run.active_thinking = true
             self._active_thinking_run = run
         end
         local function render()
@@ -6231,6 +6481,9 @@ function History:on_thinking_end()
         self._active_thinking_run = nil
         if not self:_grouped() then
             run = nil
+        end
+        if run then
+            run.active_thinking = false
         end
         local function render()
             -- Land queued thinking deltas before freezing the block.

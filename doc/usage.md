@@ -975,6 +975,22 @@ A **run** is a maximal stretch of consecutive thinking blocks and tool calls —
 - The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker. Live, it measures monotonic wall time; on a resumed or replayed session it is derived from the session's recorded timestamps (first assistant message start to the last finished tool or assistant message end) instead of the replay clock. A legacy record with no timing data omits the duration entirely, an aborted run omits it too (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`), and a sub-millisecond span is never printed as `0ms`. Expanded member tool blocks still show their own `Took …` from recorded `durationMs`.
 - `N failed` — only when something in the run failed.
 
+While the run is **open** — the current turn's assistant has not sealed it — a **live activity row** is drawn just below the summary row (virtual lines on it, display only):
+
+```
+▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
+  ⠋ 󰆍 bash  git status --short --branch · 1.4s
+  ⠋ 󰟶 thinking…
+```
+
+- One row per executing tool call, oldest first, each with the tool's own icon, its display name and the same detail string its block header shows. Past three concurrent calls the rest collapse into ` (+N)` on the last row.
+- The streaming thought gets its own row, after the calls, with the thinking icon (`labels.thinking`) and a rolling tail of the text being generated — or `thinking…` before any text arrives.
+- With the run open but nothing executing — waiting for the model — the row reads `  ⠋ working…`.
+- The spinner in each row advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
+- Rows are capped to the window width and shortened with `…` — a tool's detail from its head, the thinking preview from its tail — so a narrow window truncates where it still reads instead of clipping at the edge.
+
+Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and restores the static summary (`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row. It is drawn as virtual lines, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
+
 ### Pinned rows
 
 What a reader can act on is never folded away. Each failed call and each `edit` / `write` keeps one row under the summary while the run is collapsed:
@@ -988,11 +1004,11 @@ A successful `read`, a passing `bash` and a thought get no row at all: the summa
 
 `<Tab>` on the summary row — or on any pinned row — expands the run into the original member blocks in emission order: thinking one-liners and tool blocks with their own thresholds (a `bash` block inside an expanded run is still collapsed to its first line by its own threshold, and `<Tab>` on its header toggles that block). `<Tab>` on the summary row collapses it again, restoring the pinned view exactly. Expanded state is snapshotted coherently: live member updates and member `<Tab>` toggles survive collapse → re-expand losslessly, and a late tool/thinking end on a sealed run updates only that run's member rows — never consuming or deleting prose or user content rendered after the run. Runs are also included in [`pi.toggle_history_blocks()`](api.md) (expand/collapse everything at once), and the copy key (`gy`) on a run copies the members' source text, never the summary line.
 
-While a run is collapsed it takes no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. The summary itself keeps counting — steps, duration, failures — so a long turn shows one row that ticks rather than a wall of blocks.
+While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the activity row below the summary, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — steps and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
 
 ### Classic layout
 
-`assistant_render = "classic"` restores the flat waterfall: one label per assistant message, no runs, no pinned rows, every block rendered as described below. It is the escape hatch for reading a turn's machinery block by block (or for a frontend that diffs the buffer). The option is read at render time, so a switch applies to the content drawn after it; what is already on screen keeps its layout until the history is re-rendered (a resume, a reload, a layout toggle).
+`assistant_render = "classic"` restores the flat waterfall: one label per assistant message, no runs, no pinned rows, every block rendered as described below (there is no summary row and no activity row; each running block keeps its own header spinner). It is the escape hatch for reading a turn's machinery block by block (or for a frontend that diffs the buffer). The option is read at render time, so a switch applies to the content drawn after it; what is already on screen keeps its layout until the history is re-rendered (a resume, a reload, a layout toggle).
 
 ## Tool blocks
 

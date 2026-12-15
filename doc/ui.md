@@ -263,6 +263,39 @@ message of the same turn continues under it with no second label (see
 - `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
   block on its own rows, nothing combined.
 
+While a run is still **open** — the current turn's assistant has not sealed it — a **live activity
+row** is drawn just below the summary row, as virtual lines on it:
+
+```
+▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
+  ⠋ 󰆍 bash  git status --short --branch · 1.4s
+  ⠋ 󰟶 thinking…
+```
+
+- One row per executing tool call, oldest first: the tool's own icon and display name in
+  `PiToolHeader`, the detail string its block header shows in `PiToolCall`, and past three concurrent
+  calls a ` (+N)` on the last row in `PiToolStatus`.
+- The streaming thought gets its own row, after the calls, with the thinking icon
+  (`labels.thinking`) in `PiThinking` and a rolling tail of the text being generated in
+  `PiThinkingPreview` — or `thinking…` before text arrives. With the run open and nothing executing,
+  the row reads `working…` in `PiToolStatus`.
+- The spinner at the start of every row is `PiToolRunning`, advancing with the same `spinner` option
+  (preset and `refresh_rate`) as the statusline and running tool headers; the indent behind it is
+  `PiToolStatus`. The run's live elapsed time is appended to the first activity row (` · 1.4s`), so it
+  ticks up while a long call runs — while live, the summary row itself omits the duration.
+- Rows are capped to the window width and shortened with `…` — a tool detail from its head, the
+  thinking preview from its tail — never clipped at the edge.
+
+Sealing the run — the turn end, a following user message, prose/system/error/compaction content,
+abort, or a breaker tool — removes the activity row and restores the static summary
+(`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
+Replayed/historical sessions never show it, and `assistant_render = "classic"` is unaffected.
+`<Tab>` keeps the activity row: it always sits below the summary row, collapsed or expanded. Because
+the row is virtual lines, the buffer holds the static summary — a yank or `:PiCopy` returns the source text
+and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
+`PiToolBorder` / `PiToolHeader`, and the activity rows use the existing `PiToolRunning`, `PiThinking`,
+`PiThinkingPreview`, `PiToolHeader`, `PiToolCall` and `PiToolStatus`.
+
 A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
 standalone. An assistant-message boundary inside a turn does not end a run, and parallel tool calls
 of one assistant message join one run in emission order. In grouped mode an end event for an unknown
@@ -323,8 +356,10 @@ engine reports one.
   sub-agent tools.
 - **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
   the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
-  the block described above. Concurrent calls are members of the same run in emission order; a late
-  member end updates only that run's rows and never touches content after the sealed run. With
+  the block described above. While it executes, the run's live activity row names it with the same
+  icon and detail (`󰆍 bash  git status --short --branch`) — see [Assistant runs](#assistant-runs).
+  Concurrent calls are members of the same run in emission order; a
+  late member end updates only that run's rows and never touches content after the sealed run. With
   `assistant_render = "classic"` every call is its own block.
 - **Colours**: ANSI SGR sequences in tool output become real highlights; the escape bytes never
   reach the buffer.
