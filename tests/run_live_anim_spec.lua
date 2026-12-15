@@ -277,7 +277,11 @@ describe("grouped render: live run activity row", function()
         local m = live_mark(h, run)
         assert.is_truthy(m, "the activity extmark resolves")
         assert.are.equal(row, m.row, "the activity row is anchored on the summary row")
-        assert.are.equal(false, m.details.virt_lines_above, "the activity row renders BELOW the summary row")
+        local above = m.details.virt_lines_above
+        assert.is_true(
+            above == nil or above == false,
+            "the activity row renders BELOW the summary row, got virt_lines_above=" .. vim.inspect(above)
+        )
         local lines = m.details.virt_lines
         assert.are.equal(1, #lines, "one executing call is one activity row")
 

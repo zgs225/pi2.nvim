@@ -151,6 +151,7 @@ local script = debug.getinfo(1, "S").source:gsub("^@", "")
 local default_root = vim.fn.fnamemodify(script, ":p:h:h:h")
 local root = vim.fn.fnamemodify(default_root, ":p"):gsub("/+$", "")
 local impl = vim.fn.fnamemodify(opts.impl or root, ":p"):gsub("/+$", "")
+impl = vim.uv.fs_realpath(impl) or impl
 
 -- Neovim's 'runtimepath' Lua loader runs before the `package.path` loader, and
 -- `tests/minimal_init.lua` already put the repo root on 'runtimepath' before
@@ -183,6 +184,7 @@ end
 -- `package.searchpath`, which describes the search path rather than what was
 -- actually loaded).
 local history_source = module_source(History.new)
+history_source = vim.uv.fs_realpath(history_source) or history_source
 if not vim.startswith(history_source, impl .. "/") then
     io.stderr:write(
         string.format(
@@ -249,7 +251,7 @@ local function machine_model()
         end
         f:close()
     end
-    return vim.loop.os_uname().machine
+    return vim.uv.os_uname().machine
 end
 
 local function load_average()

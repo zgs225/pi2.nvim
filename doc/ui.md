@@ -256,7 +256,10 @@ message of the same turn continues under it with no second label (see
   order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
   `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
   toggles) survives collapse → re-expand losslessly, and a late member end event never consumes or
-  deletes prose/user content rendered after the sealed run. `pi.toggle_history_blocks()` covers runs
+  deletes prose/user content rendered after the sealed run. While a run is collapsed its member
+  blocks are not rendered into the buffer (events update the run's state and the summary/pinned
+  rows only); the first `<Tab>` materializes them from the recorded member data, and a later
+  collapse captures the expanded view so the next expand restores it directly. `pi.toggle_history_blocks()` covers runs
   too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
   Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader`, pinned failures in `PiToolError`,
   pinned edit rows in `PiToolHeader` / `PiToolCall` — no new groups.
@@ -284,7 +287,11 @@ row** is drawn just below the summary row, as virtual lines on it:
   `PiToolStatus`. The run's live elapsed time is appended to the first activity row (` · 1.4s`), so it
   ticks up while a long call runs — while live, the summary row itself omits the duration.
 - Rows are capped to the window width and shortened with `…` — a tool detail from its head, the
-  thinking preview from its tail — never clipped at the edge.
+  thinking preview from its tail — so they fit without clipping at the edge. The budget is computed
+  with `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a
+  single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or
+  more cells wider than the window, and because virtual lines do not wrap its tail (the elapsed
+  time / ` (+N)`) may clip.
 
 Sealing the run — the turn end, a following user message, prose/system/error/compaction content,
 abort, or a breaker tool — removes the activity row and restores the static summary

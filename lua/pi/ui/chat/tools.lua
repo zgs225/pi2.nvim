@@ -2639,8 +2639,11 @@ local function compute_edit_diffstat(tool_name, tool_input)
 end
 
 --- One-line diffstat of an `edit`/`write` call, or nil when there is none.
+---
+--- Memoized: the answer is a pure function of the tool name and its text, so a
+--- repeated call (summary re-render, pinned-view rebuild) skips `vim.diff`.
 ---@param tool_name string
----@param tool_input? table tool call arguments
+---@param tool_input? table
 ---@return string? diffstat
 function M.edit_diffstat(tool_name, tool_input)
     if type(tool_input) ~= "table" then
