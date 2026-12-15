@@ -235,12 +235,12 @@ message of the same turn continues under it with no second label (see
   live one:
 
   ```
-  ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+  ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
     ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
     󰏫 edit  src/auth.ts  +4 -2
   ```
 
-  The row reads fold glyph, `labels.thinking`, then the parts that have something to say: `N steps`
+  The row reads the fold glyph then the parts that have something to say: `N steps`
   (thinking blocks + tool calls), the tool breakdown in first-appearance order with repeats counted
   (`2 reads, grep`), the thought count (`1 thought` / `2 thoughts`), the run's own wall time
   (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
@@ -261,31 +261,38 @@ message of the same turn continues under it with no second label (see
   rows only); the first `<Tab>` materializes them from the recorded member data, and a later
   collapse captures the expanded view so the next expand restores it directly. `pi.toggle_history_blocks()` covers runs
   too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
-  Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader`, pinned failures in `PiToolError`,
-  pinned edit rows in `PiToolHeader` / `PiToolCall` — no new groups.
+  The summary row carries no thinking icon — a thinking block inside the run is counted by the
+  `N thought(s)` part. Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader` (a live run's
+  spinner after the fold is `PiToolRunning`), pinned failures in `PiToolError`, pinned edit rows in
+  `PiToolHeader` / `PiToolCall` — no new groups.
 - `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
   block on its own rows, nothing combined.
 
-While a run is still **open** — the current turn's assistant has not sealed it — a **live activity
-row** is drawn just below the summary row, as virtual lines on it:
+While a run is still **open** — the current turn's assistant has not sealed it — the summary row
+carries an animated spinner right after its fold glyph, and a **live activity row** is drawn just
+below it, as virtual lines on it:
 
 ```
-▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
-  ⠋ 󰆍 bash  git status --short --branch · 1.4s
-  ⠋ 󰟶 thinking…
+▸ ⠋ 4 steps · 2 bash, find, dispatch_subagents
+  󰆍 bash  git status --short --branch · 1.4s
+  󰟶 thinking…
 ```
 
-- One row per executing tool call, oldest first: the tool's own icon and display name in
-  `PiToolHeader`, the detail string its block header shows in `PiToolCall`, and past three concurrent
-  calls a ` (+N)` on the last row in `PiToolStatus`.
+- One row per executing tool call, oldest first: after the two-space indent the tool's own icon and
+  display name in `PiToolHeader`, the detail string its block header shows in `PiToolCall`, and past
+  three concurrent calls a ` (+N)` on the last row in `PiToolStatus`. The activity rows carry no
+  spinner, so each icon sits in the same column as a pinned row's icon.
 - The streaming thought gets its own row, after the calls, with the thinking icon
   (`labels.thinking`) in `PiThinking` and a rolling tail of the text being generated in
   `PiThinkingPreview` — or `thinking…` before text arrives. With the run open and nothing executing,
   the row reads `working…` in `PiToolStatus`.
-- The spinner at the start of every row is `PiToolRunning`, advancing with the same `spinner` option
-  (preset and `refresh_rate`) as the statusline and running tool headers; the indent behind it is
-  `PiToolStatus`. The run's live elapsed time is appended to the first activity row (` · 1.4s`), so it
-  ticks up while a long call runs — while live, the summary row itself omits the duration.
+- The spinner is drawn inline on the summary row after the fold glyph, in `PiToolRunning`, and
+  advances with the same `spinner` option (preset and `refresh_rate`) as the statusline and running
+  tool headers. It is inline virtual text, so the summary row's buffer text stays the canonical
+  `▸ <parts>` (no duration, no thinking icon); each activity row begins with the two-space indent in
+  `PiToolStatus` and its own icon. The run's live elapsed time is appended to the first activity row
+  (` · 1.4s`), so it ticks up while a long call runs — while live, the summary row itself omits the
+  duration.
 - Rows are capped to the window width and shortened with `…` — a tool detail from its head, the
   thinking preview from its tail — so they fit without clipping at the edge. The budget is computed
   with `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a
@@ -294,14 +301,15 @@ row** is drawn just below the summary row, as virtual lines on it:
   time / ` (+N)`) may clip.
 
 Sealing the run — the turn end, a following user message, prose/system/error/compaction content,
-abort, or a breaker tool — removes the activity row and restores the static summary
-(`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
-Replayed/historical sessions never show it, and `assistant_render = "classic"` is unaffected.
-`<Tab>` keeps the activity row: it always sits below the summary row, collapsed or expanded. Because
-the row is virtual lines, the buffer holds the static summary — a yank or `:PiCopy` returns the source text
-and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
-`PiToolBorder` / `PiToolHeader`, and the activity rows use the existing `PiToolRunning`, `PiThinking`,
-`PiThinkingPreview`, `PiToolHeader`, `PiToolCall` and `PiToolStatus`.
+abort, or a breaker tool — removes the activity row and the summary spinner and restores the static
+summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
+Replayed/historical sessions never show it and their summary rows carry no thinking icon either;
+`assistant_render = "classic"` is unaffected. `<Tab>` keeps the activity row: it always sits below
+the summary row, collapsed or expanded. Because the activity row is virtual lines and the spinner is
+inline virtual text, the buffer holds the static summary — a yank or `:PiCopy` returns the source
+text and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
+`PiToolBorder` / `PiToolHeader`, its live spinner reuses `PiToolRunning`, and the activity rows use
+the existing `PiThinking`, `PiThinkingPreview`, `PiToolHeader`, `PiToolCall` and `PiToolStatus`.
 
 A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
 standalone. An assistant-message boundary inside a turn does not end a run, and parallel tool calls
@@ -421,7 +429,7 @@ patching renderers:
 | `tool_success` / `tool_failure` | `` / `` | Tool status |
 | `steer_message` / `follow_up_message` | `󰾘` / `󱇼` | Queued steering / follow-up message |
 | `vision_pending` | `󰈈` | Image being described by the vision fallback |
-| `thinking` | `󰟶` | Thinking block header |
+| `thinking` | `󰟶` | Thinking block header / live streaming-thought row |
 | `compaction` | `󰏗` | Compaction summary block |
 | `attachment` / `attachments` | `` / `` | One pending attachment / the attachments panel |
 | `error` | `` | Error block |

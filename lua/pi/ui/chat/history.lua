@@ -172,6 +172,7 @@ History._stream_flush_ms = 30
 ---@class pi.HistoryRun
 ---@field summary_extmark integer? zero-width extmark at col 0 of the summary row
 ---@field summary_hl integer[] highlight extmark ids on the summary row
+---@field summary_spin? integer extmark id of the inline spinner frame after the fold glyph (live runs only)
 ---@field end_extmark integer? zero-width single-line extmark on the last inner row (summary row when empty)
 ---@field steps integer thinking blocks + tool calls in the run
 ---@field tool_names string[] tool names in call order (feeds `Tools.run_breakdown`)
@@ -1571,7 +1572,6 @@ end
 --- @param run pi.HistoryRun
 --- @return string
 function History:_run_summary_text(run)
-    local labels = Config.options.labels
     local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
     local parts = { run.steps .. (run.steps == 1 and " step" or " steps") }
     local breakdown = Tools.run_breakdown(run.tool_names)
@@ -1592,7 +1592,7 @@ function History:_run_summary_text(run)
     if run.failed > 0 then
         parts[#parts + 1] = run.failed .. " failed"
     end
-    return sanitize_line(fold .. sanitize_line(labels.thinking) .. " " .. table.concat(parts, " · "))
+    return sanitize_line(fold .. table.concat(parts, " · "))
 end
 
 --- Rewrite the summary row (text + highlights) from the run's current stats.
@@ -1645,7 +1645,8 @@ local LIVE_ACTIVITY_ROWS = 3
 --- Chunks of the live activity row of an open run: one line per executing call
 --- (oldest first, with the tool's own icon and the same display name/detail its
 --- block header shows), then the streaming thought with a rolling tail of its
---- text, or `working…` while the run waits for the model.
+--- text, or `working…` while the run waits for the model. The spinner lives on
+--- the summary row above, so each activity row starts with its own icon.
 ---
 --- Buffer-free: it runs on an animation tick, so it reads nothing beyond the run
 --- itself and the thinking accumulator (and that only for the rolling tail).
@@ -1654,8 +1655,6 @@ local LIVE_ACTIVITY_ROWS = 3
 function History:_run_live_virt_lines(run)
     local indent = Tools.GLYPHS.INDENT
     local width = math.max(12, self:_history_width() - 1)
-    local frames = self._spinner_frames or {}
-    local spin = (frames[self._spinner_index] or "") .. " "
     local activity = Tools.run_live_activity(run.active_thinking, run.active_tools)
     if run.active_thinking and self._thinking_accum then
         -- The newest lines of the streaming thought, flattened: a rolling tail
@@ -1675,8 +1674,8 @@ function History:_run_live_virt_lines(run)
     local duration = format_run_duration(run_live_elapsed_ms(run))
     local out = {}
     local function new_line()
-        local chunks = { { indent, "PiToolStatus" }, { spin, "PiToolRunning" } }
-        return chunks, vim.fn.strdisplaywidth(indent) + vim.fn.strdisplaywidth(spin)
+        local chunks = { { indent, "PiToolStatus" } }
+        return chunks, vim.fn.strdisplaywidth(indent)
     end
     --- Append `text` when it fits the window; the under-cap slice is the HEAD
     --- for an argument detail and the TAIL for streaming thought (`tail_mode`).
@@ -1734,18 +1733,20 @@ function History:_run_live_virt_lines(run)
     return out
 end
 
---- Draw (or remove) the live activity row of an open run.
+--- Draw (or remove) the live animation of an open run: the inline spinner frame
+--- after the summary row's fold glyph and the `virt_lines` activity rows below
+--- it.
 ---
---- One extmark carrying `virt_lines` below the summary row, re-set on every
---- spinner tick: a tick never rewrites or inserts buffer text, so a streaming
---- turn's pinned/expanded view stays byte-identical (the collapsed view takes no
---- live update), copy keeps returning source text, the cursor is never
---- displaced, and 12 frames a second cost no undo entry, no `changedtick` bump
---- and no `modifiable` toggle. The row's own text is rebuilt by
---- `_run_render_summary` on structural events only.
+--- Both are extmarks, re-set on every spinner tick: a tick never rewrites or
+--- inserts buffer text, so a streaming turn's pinned/expanded view stays
+--- byte-identical (the collapsed view takes no live update), copy keeps
+--- returning source text, the cursor is never displaced, and 12 frames a second
+--- cost no undo entry, no `changedtick` bump and no `modifiable` toggle. The
+--- summary row's own text is rebuilt by `_run_render_summary` on structural
+--- events only.
 ---
---- Idempotent: it re-anchors the mark (a summary rewrite moves every mark on the
---- row) and skips the write when the rendered text did not change.
+--- Idempotent: it re-anchors the marks (a summary rewrite moves every mark on
+--- the row) and skips the activity write when the rendered text did not change.
 ---@param run pi.HistoryRun
 function History:_run_sync_live(run)
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -1756,12 +1757,29 @@ function History:_run_sync_live(run)
             pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, run.live_lines)
             run.live_lines = nil
         end
+        if run.summary_spin then
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, run.summary_spin)
+            run.summary_spin = nil
+        end
         run.live_key = nil
     end
     local row = self:_run_summary_row(run)
     if not row or not self:_run_is_live(run) then
         drop()
         return
+    end
+    -- The status glyph lives after the fold glyph: `▸ <frame> <stats>` while
+    -- live. Inline virtual text keeps the buffer text (`▸ <stats>`) canonical
+    -- and lets the frame change without touching the buffer.
+    local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
+    local frame = (self._spinner_frames or {})[self._spinner_index] or ""
+    local ok_spin, spin_id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, #fold, {
+        id = run.summary_spin,
+        virt_text = { { frame .. " ", "PiToolRunning" } },
+        virt_text_pos = "inline",
+    })
+    if ok_spin then
+        run.summary_spin = spin_id
     end
     local virt_lines = self:_run_live_virt_lines(run)
     local texts = {}

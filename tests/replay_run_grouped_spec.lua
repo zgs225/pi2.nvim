@@ -198,7 +198,7 @@ describe("grouped render: replayed runs", function()
         replay_two_messages(h, false, "first command --one", "second command --two")
 
         assert.are.equal(1, #h._runs, "legacy replay still merges into one run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking .. " 4 steps · 2 bash · 2 thoughts"
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "4 steps · 2 bash · 2 thoughts"
         local line = summary_line(h, "4 steps")
         assert.are.equal(expected, line, "legacy replay summary has no duration part")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
@@ -298,7 +298,7 @@ describe("grouped render: replayed runs", function()
         pump(200)
 
         assert.are.equal(1, #h._runs, "one thinking-only run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking .. " 1 step · 1 thought · 7.2s"
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought · 7.2s"
         assert.are.equal(expected, summary_line(h, "1 step"))
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
@@ -324,7 +324,7 @@ describe("grouped render: replayed runs", function()
         pump(200)
 
         assert.are.equal(1, #h._runs, "one thinking-only run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking .. " 1 step · 1 thought"
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought"
         assert.are.equal(expected, summary_line(h, "1 step"), "zero span renders no duration token")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
@@ -355,7 +355,7 @@ describe("grouped render: replayed runs", function()
             elapsed > 0 and elapsed < 1,
             "sub-ms elapsed is recorded as a positive number, got " .. tostring(elapsed)
         )
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking .. " 1 step · 1 thought"
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought"
         assert.are.equal(expected, summary_line(h, "1 step"), "sub-ms span renders no duration token")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
@@ -404,11 +404,7 @@ describe("grouped render: replayed runs", function()
         local text = text_of(h)
         assert.is_truthy(text:find("first command --one", 1, true), "first bash block renders normally")
         assert.is_truthy(text:find("second command --two", 1, true), "second bash block renders normally")
-        assert.are.equal(
-            0,
-            #rows_with(h, Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking),
-            "no run summary rows in classic mode"
-        )
+        assert.are.equal(0, #rows_with(h, "2 thoughts"), "no run summary rows in classic mode")
         assert.is_nil(text:find("35.4s", 1, true), "classic mode shows no grouped run duration")
 
         h:clear()
