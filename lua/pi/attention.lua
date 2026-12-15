@@ -32,6 +32,7 @@ local Notify = require("pi.notify")
 ---@field total_count integer
 ---@field hidden_count integer Minimized requests across all tabs (the subset of `total_count`)
 ---@field tabs table<pi.TabId, pi.AttentionTabState>
+---@field kinds table<pi.AttentionKind, integer>
 
 local uv = vim.uv or vim.loop
 local redraw_scheduled = false
@@ -80,6 +81,12 @@ local function pending_entries(session)
     return session.attention.pending
 end
 
+local function notify_terminal_status()
+    pcall(function()
+        require("pi.terminal_status").schedule()
+    end)
+end
+
 local function request_redraw()
     if redraw_scheduled then
         return
@@ -87,6 +94,7 @@ local function request_redraw()
     redraw_scheduled = true
     vim.schedule(function()
         redraw_scheduled = false
+        notify_terminal_status()
         pcall(vim.cmd, "redrawstatus!")
         pcall(vim.cmd, "redrawtabline")
         require("pi.ui.sessions").request_refresh()
@@ -314,15 +322,17 @@ local function build_state(current_tab)
         total_count = 0,
         hidden_count = 0,
         tabs = {},
+        kinds = {},
     }
 
     local now = now_ms()
 
-    local function add_count(session, minimized)
+    local function add_count(session, minimized, kind)
         state.total_count = state.total_count + 1
         if minimized then
             state.hidden_count = state.hidden_count + 1
         end
+        state.kinds[kind] = (state.kinds[kind] or 0) + 1
         if session.tab ~= nil then
             local tab_state = state.tabs[session.tab]
             if not tab_state then
@@ -344,11 +354,11 @@ local function build_state(current_tab)
         local active_id = nil ---@type string?
         if active and not is_stale(session, active, now) then
             active_id = active.id
-            add_count(session, false)
+            add_count(session, false, active.kind)
         end
         for _, entry in ipairs(pending_entries(session)) do
             if is_visible(session, entry, now) and not (active_id ~= nil and entry.id == active_id) then
-                add_count(session, entry.hidden == true)
+                add_count(session, entry.hidden == true, entry.kind)
             end
         end
     end

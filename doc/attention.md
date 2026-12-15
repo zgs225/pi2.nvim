@@ -71,7 +71,12 @@ tell "not opened yet" from "the user put it aside": `state.hidden_count` is the
 minimized share of `state.total_count`, and `state.tabs[tab].hidden` is that tab's
 own share. Both count as pending, because the model is still blocked — the built-in
 `attention` component uses the difference to swap its icon (see
-[Statusline](usage.md#built-in-components)).
+[Statusline](usage.md#built-in-components)). `state.kinds` maps each request kind
+(`"confirm"`, `"diff"`, `"ask"`, `"select"`, `"input"`, `"editor"`) to its
+pending count, so a statusline can badge what is waiting and not only how much.
+
+The same state is what [terminal status](#terminal-status-osc-7501) reports to the
+host terminal.
 
 pi2.nvim also fires a `User` autocmd when a new request is added to the queue:
 
@@ -87,6 +92,91 @@ vim.api.nvim_create_autocmd("User", {
 ```
 
 The built-in `attention` statusline component already uses this state — see [Statusline](usage.md#statusline) for its icon/counter options.
+
+## Terminal status (OSC 7501)
+
+π² reports its own state to the hosting terminal with the **Program Status Protocol, OSC 7501** (revision 0.4 — [spec](https://www.superlogical.com/rex/docs/build/program-status)). A terminal that implements it decides how to show the report — a tab indicator, an inbox of running programs, a desktop notification — and knows what the program is doing natively instead of guessing it from the window title or the screen contents. A terminal that does not know the sequence ignores it, so there is nothing to probe or configure per terminal; π² sends no capability probe, because the protocol makes one optional and Neovim cannot safely read a terminal reply out of its TUI input stream.
+
+A report is one OSC 7501 sequence carrying the state, a kind, a message and the program name:
+
+```text
+ESC ] 7501 ; state=blocked:kind=permission:app=pi:msg=<base64> ESC \
+```
+
+### What is reported
+
+One record per Neovim instance describes every session in it (no per-tab child records), and it is written edge-triggered and deduplicated — only a changed state produces a report, there is no heartbeat. `app` is repeated in every state report because each report replaces the record instead of patching it; the one exception is `clear`, which is `state=clear` alone — it removes the record and carries no `app`.
+
+- **`blocked`** — any pending or active attention request: queued, on screen, or minimized/hidden (a hidden `ask` still stalls the model, so it still counts). `kind=permission` when a confirmation or a diff review is pending, otherwise `kind=question` (an `ask`, select, input or editor request). The message names the request: `Agent needs <label> — :PiAttention` for one, `Agent needs input (N pending) — :PiAttention` for several.
+- **`working`** — any agent run in flight: streaming, compacting, retrying. This includes background sessions and sub-sessions, whose work is just as real as the tab you are looking at.
+- **`error`** — a top-level session settled in error that you have not seen yet (`Agent failed`, or `Agent failed: <first line>` when the error has text).
+- **`done`** — a top-level session finished normally and not yet seen: `Agent finished — waiting for your input`. It clears when you focus that chat/tab or start a new run.
+- **`idle`** — live sessions with none of the above.
+- **`clear`** — no live sessions left, or Neovim is exiting.
+
+Priority is `blocked > error > done > working > idle`: a stalled request outranks a failure you have not read, which outranks a finished turn, which outranks work still running, which outranks an idle session. Hidden and minimized requests take part at full weight — the agent is blocked either way.
+
+### Privacy and limits
+
+The message is the only free text that leaves the editor. It is sanitized to a single line (control characters removed), base64-encoded, and truncated to the protocol's limit; nothing is read back from the terminal. If that is too much — a shared, recorded or streamed terminal — set `terminal_status.enabled = false`.
+
+### tmux
+
+Inside tmux the report has three layers, and which ones apply depends on the tmux version:
+
+- **tmux 3.9+** (in development at the time of writing; 3.8a does not) parses OSC 7501 itself. It exposes the resulting state as pane-scoped format variables — `pane_program_state` (tmux's own names: `running`, `input`, `approval`, `done`, `error`), `pane_program_name` and `pane_program_message` — so a statusline can read them directly. π² always sends the raw report, so tmux sees it.
+- **tmux 3.8 and older** drop an unknown OSC sequence. π² therefore also wraps the report (together with the WezTerm user vars, when those apply) in a tmux passthrough — `DCS tmux; … ST` — which requires `set -g allow-passthrough on` (off by default). Without it the wrapper is dropped and nothing breaks; the raw report is still there for a tmux that parses it.
+- **Pane options** are the third layer and work on every version: when `$TMUX` is set, π² stores the same state in the pane options `@pi_status`, `@pi_kind`, `@pi_msg` and `@pi_app` — asynchronously, in one `tmux set-option -p` call, with the options emptied/unset on `clear` and removed synchronously when Neovim exits — so a statusline needs neither passthrough nor a new tmux. For example:
+
+```tmux
+set -g status-right '#{?#{@pi_status},π #{@pi_status}#{?#{@pi_kind}, · #{@pi_kind},}#{?#{@pi_msg}, · #{@pi_msg},} ,}#{host}'
+```
+
+That renders `π blocked · permission · Agent needs input (2 pending) — :PiAttention` followed by the host while a request waits, and just the host when the pane has no π session — the status half of the line clears to nothing rather than leaving a bare `π`. tmux's default `status-right-length` is 40 columns, which truncates a long message; raise it (e.g. `set -g status-right-length 120`) for the full line. On tmux 3.9+ you can use `#{pane_program_state}` instead, at the price of tmux's own state names.
+
+### WezTerm
+
+WezTerm does not parse OSC 7501 natively (as of December 2026; the request is open), so π² additionally emits OSC 1337 `SetUserVar=pi_status=…`, `pi_kind` and `pi_msg` when it detects WezTerm (`WEZTERM_PANE`, `WEZTERM_EXECUTABLE` or `TERM_PROGRAM=WezTerm`). WezTerm decodes the base64 for you: the `value` handed to `user-var-changed` is already plain text. `pi_kind` and `pi_msg` are sent as empty strings whenever they do not apply (a non-blocked state, or no message), and `pi_status` is `clear` when nothing is running, so a hook checks for both.
+
+```lua
+-- .wezterm.lua
+local wezterm = require("wezterm")
+local status = {}
+
+wezterm.on("user-var-changed", function(window, pane, name, value)
+    if not name:match("^pi_") then
+        return -- leave other programs' user vars alone
+    end
+    status[name] = value -- values arrive base64-decoded
+    if status.pi_status == "clear" then
+        if window:active_tab() then
+            window:active_tab():set_title("")
+        end
+        window:set_right_status("")
+        return
+    end
+    local label = "π " .. (status.pi_status or "idle")
+    for _, key in ipairs({ "pi_kind", "pi_msg" }) do
+        if status[key] and status[key] ~= "" then
+            label = label .. " · " .. status[key]
+        end
+    end
+    if window:active_tab() then
+        window:active_tab():set_title(label)
+    end
+    window:set_right_status(wezterm.format({ { Text = label } }))
+end)
+```
+
+Inside tmux the user vars travel in the passthrough wrapper, so they need `allow-passthrough on` there.
+
+### Nested terminal
+
+Inside a Neovim `:terminal` (`$NVIM` / `$VIM_TERMINAL` set), π² skips the DCS passthrough wrapper — libvterm would otherwise print the wrapper as literal garbage — and still sends the raw report to the tmux around it.
+
+### Configuration
+
+All of it is on by default and lives under `terminal_status` in `setup()`: `enabled` (the whole feature), `app` (the `app=` identifier, default `"pi"`), `tmux` (pane options plus passthrough) and `wezterm` (`SetUserVar`). `enabled = false` turns it off entirely. There is no new `:Pi*` command, keymap, highlight group or Lua API for it.
 
 ## Dialog UI
 

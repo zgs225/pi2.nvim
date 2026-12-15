@@ -135,7 +135,8 @@ pi.attention()                -- open the oldest queued request, switching tab i
 pi.attention_count(tab?)      -- integer: pending requests in a tab (current tab if omitted)
 pi.attention_total()          -- integer: pending requests across all tabs
 pi.attention_state(tab?)      -- full state snapshot for custom UI (hidden_count / tabs[tab].hidden
-                              --  report the requests the user minimized)
+                              --  report the requests the user minimized; kinds maps a request
+                              --  kind to its pending count)
 pi.has_attention(tab?)        -- boolean shortcut for attention_count > 0
 
 -- Navigation inside the chat

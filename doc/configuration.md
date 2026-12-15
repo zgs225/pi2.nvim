@@ -328,6 +328,26 @@ require("pi").setup({
         notify_on_completion = true,
     },
 
+    -- Terminal status: report attention and agent run state to the hosting
+    -- terminal with the Program Status Protocol (OSC 7501), so a tab
+    -- indicator, inbox or notification shows it without watching the screen.
+    -- Terminals that do not know the sequence ignore it. See
+    -- doc/attention.md#terminal-status-osc-7501.
+    terminal_status = {
+        -- Report state with OSC 7501; unsupported terminals ignore it.
+        enabled = true,
+        -- Program identifier sent as `app=` in every state report
+        -- (`clear` carries `state=clear` alone).
+        app = "pi",
+        -- Inside tmux, set the pane options `@pi_status` / `@pi_kind` /
+        -- `@pi_msg` / `@pi_app` and pass reports to the outer terminal through
+        -- tmux passthrough (`set -g allow-passthrough on` for tmux < 3.9).
+        tmux = true,
+        -- Inside WezTerm, also emit OSC 1337 SetUserVar (`pi_status`,
+        -- `pi_kind`, `pi_msg`).
+        wezterm = true,
+    },
+
     -- Buffer reload: what to do when pi modifies a file that is open in a buffer.
     reload = {
         -- "silent" : reload unmodified buffers silently; skip modified ones (default)
@@ -948,6 +968,10 @@ Keys that belong to one surface live inside that surface's table rather than her
 |---|---|---|
 | `attention.auto_open_on_prompt_focus` | `true` | Auto-open the next pending attention request when the current tab's prompt is refocused and empty. A blocking `ask` ignores the gate. `false` leaves them for `:PiAttention`. |
 | `attention.notify_on_completion` | `true` | Notify when the agent finishes a turn, unless history is being replayed or you are already looking at that chat / `:PiSessions`. |
+| `terminal_status.enabled` | `true` | Report attention and agent run state to the host terminal with OSC 7501 (Program Status Protocol). Unsupported terminals ignore it. |
+| `terminal_status.app` | `"pi"` | Program identifier sent as `app=` in every state report; the `clear` report carries only `state=clear`. |
+| `terminal_status.tmux` | `true` | Inside tmux, set the `@pi_status` / `@pi_kind` / `@pi_msg` / `@pi_app` pane options and pass reports to the outer terminal through tmux passthrough. |
+| `terminal_status.wezterm` | `true` | Inside WezTerm, also emit OSC 1337 `SetUserVar` (`pi_status`, `pi_kind`, `pi_msg`). |
 | `reload.mode` | `"silent"` | Open buffers when pi modifies their file: `"silent"` reloads unmodified buffers and skips modified ones, `"notify"` also lists them, `false` never touches a buffer. |
 | `quickfix.grep` | `true` | Fill the quickfix list from grep results (`path:line[:col]: text`). |
 | `quickfix.find` | `false` | Fill it from the find tool's file list. |
@@ -1061,6 +1085,7 @@ A few of these need more than a table row:
 - `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
 - `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
 - The 15 built-in verb pairs: `rm -rf'ing /` · `Cooking spaghetti` · `Burning tokens` · `Shaving yaks` · `Racking up debt` · `Mining bitcoins` · `Stacking overflow` · `Deploying on Friday` (Saturdays only) · `Jiggling wiggling` · `Rewriting in Rust` · `Git blaming` · `Tail-recursing` · `Making no mistakes` · `Dangerously skipping permissions` · `Agently replacing you`.
+- `terminal_status` reports one state record for the whole Neovim instance — `blocked`, `working`, `done`, `error`, `idle` or `clear` — to the terminal, and additionally to tmux (pane options, passthrough) and WezTerm (`SetUserVar`). No capability probe is sent, so a terminal that ignores OSC 7501 simply shows nothing. The mapping, the tmux/WezTerm snippets and the nested-`:terminal` exception are in [Attention → Terminal status](attention.md#terminal-status-osc-7501).
 - `worktree` runs each worktree session's pi process in a linked checkout under `<repo>/.worktrees/<name>` (detached HEAD); the retention sweep runs after a create, never at startup, and only touches checkouts carrying π's own `<git dir>/pi2-worktree.json` metadata. See [Worktrees](worktrees.md).
 
 Behaviour of a running session is also covered by [Usage](usage.md) (turns, attention, compaction timeline, todo list), [Sessions](sessions.md) (session list, sub-sessions, titles), [Diff review](diff-review.md), [Attention](attention.md), [Extensions](extensions.md) and [Worktrees](worktrees.md).
