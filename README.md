@@ -103,7 +103,7 @@ Hand this to your coding agent:
 - **Isolate** — `:PiNewTab worktree=<name>` gives a conversation its own git checkout, with `pi.worktree_apply` / `worktree_ship` / `worktree_remove` for the git side. → [Worktrees](doc/worktrees.md)
 - **Stay in flow** — blocking requests land in an attention queue instead of stealing focus, a finished turn notifies you, queued steer and follow-up messages are labelled, and buffers the agent edits reload in place. → [Attention](doc/attention.md)
 - **Let the model ask you** — the `ask` tool poses up to four multiple-choice questions in a vim-keyed float, so a decision only you can make comes back as an answer. → [The ask tool](doc/ask.md)
-- **Extend the engine** — TypeScript extensions, ten of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools). → [Extensions](doc/extensions.md)
+- **Extend the engine** — TypeScript extensions, eleven of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance). → [Extensions](doc/extensions.md)
 
 ## Screenshots
 

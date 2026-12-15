@@ -564,7 +564,7 @@ local function main()
     write_agent_dir(agent_dir, port)
     step(("fixtures ready, provider on 127.0.0.1:%d"):format(port))
 
-    require("pi").setup({ title = { enabled = false } })
+    require("pi").setup({ title = { enabled = false }, assistant_render = "classic" })
     step("plugin setup (pi.setup)")
 
     require("pi").show({ layout = "side" })

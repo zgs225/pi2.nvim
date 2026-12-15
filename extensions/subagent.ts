@@ -54,6 +54,7 @@ const HOST_TITLE = "__pi_subagent__";
  */
 const ORCHESTRATOR_NOTE = [
 	"You are a coding agent that may spawn subagents. Use them for parallelizable, modular, or context-heavy work: independent modules, broad exploration, large migrations, batch fixes, and separate review/testing. Keep architecture, interfaces, and final integration. Avoid them for small edits, tightly coupled changes, sequential dependencies, or shared runtime context. Give each subagent clear scope, exclusive files, acceptance criteria, and concise reports. Spawn only when coordination cost beats doing it yourself.",
+	"When delegating independent sub-tasks, send them together in one dispatch_subagents batch (items run in parallel), and keep their file scopes disjoint.",
 	'Constrain a read-only child with tools: ["read", "grep", "find", "ls"] so it cannot edit — a prompt alone will not stop it.',
 	"Correct a child that is already running with message_subagent instead of spawning a replacement: mode steer (the default) lands after its current tool calls and before its next LLM call, queue waits until it stops. It never starts a run — a child that is not running belongs in dispatch_subagents({ target, message }).",
 ].join("\n");
