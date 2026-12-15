@@ -237,7 +237,9 @@ first.  · 12s · 58 tok/s
   prose renders as a single summary row. A run spans assistant-message boundaries
   within a turn — consecutive assistant messages carrying only thinking and tool
   calls merge into one run — and replay/resume keeps that same maximal-run grouping
-  instead of splitting at a message boundary:
+  instead of splitting at a message boundary. Multiple tool calls of one assistant
+  message that run concurrently are members of the same run, in emission order,
+  rather than separate runs:
 
   ```
   ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
@@ -255,8 +257,10 @@ first.  · 12s · 58 tok/s
   message end) rather than the replay clock. A run with no recorded timing — a
   legacy session record — omits the duration, just like a thinking/tool block
   without `durationMs`, and a sub-millisecond span is never rendered as `0ms`.
-  Expanded member tool blocks still show their own `Took …` from recorded
-  `durationMs`. A part that would say nothing is omitted; no part is padded to make
+  An aborted turn's run also omits its wall time, keeping aborted rendering
+  deterministic: `N failed`, the pinned failure rows and emission order, with no
+  `…ms` duration. Expanded member tool blocks still show their own `Took …` from
+  recorded `durationMs`. A part that would say nothing is omitted; no part is padded to make
   rows uniform. No new colours: the run row is a tool header that happens to count,
   not a fifth voice.
 - **What can be acted on is pinned.** Under the summary, one row per failed call
@@ -268,15 +272,27 @@ first.  · 12s · 58 tok/s
   blocks** — thinking one-liners, tool blocks with their own thresholds — and
   swaps back to the pinned view byte for byte. On an expanded run, `<Tab>` on a
   member row reaches that member's own toggle, so a bash block inside a run still
-  folds on its own. `pi.toggle_history_blocks()` does the same for every run at
-  once; the copy key (`gy`) on a run copies the members' source, never the summary
-  line.
+  folds on its own. Expanding restores each member block in emission order, and the
+  expanded snapshot is coherent: live member updates and per-member `<Tab>` toggles
+  survive collapse → re-expand losslessly. `pi.toggle_history_blocks()` does the same
+  for every run at once; the copy key (`gy`) on a run copies the members' source,
+  never the summary line.
+- **A run's geometry is bounded to the run.** A late tool end or thinking end on a
+  sealed run updates only that run's member rows — never consuming or deleting prose
+  or user content rendered after the run, collapsed or expanded. This matches the
+  rule that prose/user events seal a run; the fix guarantees trailing content is
+  untouched.
 - **Prose, `ask`, `todo_write`, direct bash and the turn end seal a run.** They
-  are the events that end a stretch of machinery, so they render standalone.
+  are the events that end a stretch of machinery, so they render standalone. In
+  grouped mode, an end event for an unknown `toolCallId` (its start was never seen)
+  joins the open run — or opens a new run after prose or a sealed run — counts in the
+  summary and expands to its own block with output, instead of becoming a standalone
+  ghost row; breaker tools such as `ask` / `todo_write` stay standalone.
 - **A collapsed run takes no live traffic.** Streaming thinking previews and
-  partial tool output are suppressed while the run is hidden; the summary row is
-  rewritten in place (steps, duration, failures) and the finished content is there
-  the moment the run is expanded.
+  partial tool output — including concurrent updates from parallel calls — are
+  suppressed while the run is hidden, with each member's updates staying inside its
+  own member block; the summary row is rewritten in place (steps, duration, failures)
+  and the finished content is there the moment the run is expanded.
 
 ### 4.4 Thinking
 

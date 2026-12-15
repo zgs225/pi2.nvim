@@ -246,22 +246,29 @@ message of the same turn continues under it with no second label (see
   (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
   the last tool's end while live; on replay it is derived from the session's recorded timestamps
   (assistant message start to the last finished tool or assistant message end), not the replay
-  clock, and is omitted when a legacy record carries no timing data. A sub-millisecond span is
-  never rendered as `0ms`, and expanded member tool blocks keep their own `Took …` from recorded
-  `durationMs`. Failed
+  clock, and is omitted when a legacy record carries no timing data. An aborted run also omits the
+  duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`).
+  A sub-millisecond span is never rendered as `0ms`, and expanded member tool blocks keep their own
+  `Took …` from recorded `durationMs`. Failed
   calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
   actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
-  the summary row (or on a pinned row) expands the run into the original blocks — thinking one-liners
-  and tool blocks with their own thresholds — and collapses it again; `<Tab>` on a member row still
-  toggles that member. `pi.toggle_history_blocks()` covers runs too, and the copy key (`gy`) on a run
-  copies the members' source text, not the summary line. Colours: fold glyph in `PiToolBorder`, text
-  in `PiToolHeader`, pinned failures in `PiToolError`, pinned edit rows in `PiToolHeader` /
-  `PiToolCall` — no new groups.
+  the summary row (or on a pinned row) expands the run into the original member blocks in emission
+  order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
+  `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
+  toggles) survives collapse → re-expand losslessly, and a late member end event never consumes or
+  deletes prose/user content rendered after the sealed run. `pi.toggle_history_blocks()` covers runs
+  too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
+  Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader`, pinned failures in `PiToolError`,
+  pinned edit rows in `PiToolHeader` / `PiToolCall` — no new groups.
 - `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
   block on its own rows, nothing combined.
 
 A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
-standalone. An assistant-message boundary inside a turn does not end a run. The option is read at render time, so a switch applies to the content drawn after it —
+standalone. An assistant-message boundary inside a turn does not end a run, and parallel tool calls
+of one assistant message join one run in emission order. In grouped mode an end event for an unknown
+`toolCallId` (its start was never seen) joins the open run — or opens a new run after prose or a
+sealed run — counts in the summary and expands to its own block with output, instead of becoming a
+standalone ghost row; breaker tools such as `ask` / `todo_write` stay standalone. The option is read at render time, so a switch applies to the content drawn after it —
 the history already on screen keeps its layout until it is re-rendered (a resume, a reload, a layout
 toggle).
 
@@ -289,9 +296,13 @@ engine reports one.
   order the calls were issued. Completion never reorders rows: a faster, later call finishing first
   keeps its row below the earlier one. Each running call has its own spinner, and every block's
   live output, final output and footer stay inside its own header-to-footer range. A tool end whose
-  call was never started still gets its own synthesized block instead of writing under the block
-  above. A batch containing a tool declared `executionMode: "sequential"` runs sequentially (see
-  [Troubleshooting](troubleshooting.md#concurrent-tool-calls)); no setting forces either mode. Side
+  call was never started synthesizes its own block instead of writing under the block above in the
+  classic layout; in the grouped layout it joins the open run (or opens one after prose or a sealed
+  run; breaker tools like `ask` / `todo_write` stay standalone), counts in the summary and expands
+  to its block with output. Parallel calls of one assistant message are members of one run in
+  emission order, while a batch containing a tool declared `executionMode: "sequential"` runs
+  sequentially (see [Troubleshooting](troubleshooting.md#concurrent-tool-calls)); no setting
+  forces either mode. Side
   effects follow the same emission order: there is one Neovim quickfix list with global
   emission-order precedence across sessions and tabs, so a late-completing earlier search call
   (even one emitted in another tab) cannot overwrite a later-emitted call's list, and same-tick
@@ -312,7 +323,9 @@ engine reports one.
   sub-agent tools.
 - **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
   the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
-  the block described above. With `assistant_render = "classic"` every call is its own block.
+  the block described above. Concurrent calls are members of the same run in emission order; a late
+  member end updates only that run's rows and never touches content after the sealed run. With
+  `assistant_render = "classic"` every call is its own block.
 - **Colours**: ANSI SGR sequences in tool output become real highlights; the escape bytes never
   reach the buffer.
 
