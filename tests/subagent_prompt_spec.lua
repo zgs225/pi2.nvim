@@ -100,6 +100,13 @@ describe("extensions/subagent.ts orchestrator note", function()
         assert.is_truthy(content:match("concise reports"), "note must require concise reports per subagent")
     end)
 
+    it("note tells the model to batch independent delegations and keep scopes disjoint", function()
+        local note = assert(content:match("const ORCHESTRATOR_NOTE%s*=%s*%[(.-)%]%.join"))
+        assert.is_truthy(note:match("dispatch_subagents batch"), "note must batch independent delegations")
+        assert.is_truthy(note:match("items run in parallel"), "note must state batch items run in parallel")
+        assert.is_truthy(note:match("file scopes disjoint"), "note must require disjoint file scopes")
+    end)
+
     it("note frames delegation as a two-sided tradeoff resolved by coordination cost", function()
         -- Both directions must be named so the model weighs the decision per
         -- task instead of defaulting either way; the tie-breaker is the

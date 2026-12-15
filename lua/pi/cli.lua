@@ -335,6 +335,12 @@ function M.search_tools_extension_path()
     return plugin_root() .. "/extensions/search-tools.ts"
 end
 
+--- Absolute path to the bundled parallel-tools guidance extension.
+---@return string
+function M.parallel_tools_extension_path()
+    return plugin_root() .. "/extensions/parallel-tools.ts"
+end
+
 --- The two tools that make every `codemode` / `deferred` exposure tool reachable
 --- (see pi's docs/mcp.md, "Control tool exposure").
 ---@type string[]
@@ -534,6 +540,15 @@ function M.command(opts)
             cmd[#cmd + 1] = "--extension"
             cmd[#cmd + 1] = st_ext
         end
+    end
+    -- Inject the parallel-tool guidance extension unconditionally into every
+    -- RPC process (parent and sub-session child). It adds one byte-constant
+    -- promptGuidelines bullet so the model batches independent read-only calls
+    -- in one assistant message while keeping dependent/mutating calls serial.
+    local parallel_ext = M.parallel_tools_extension_path()
+    if vim.fn.filereadable(parallel_ext) == 1 then
+        cmd[#cmd + 1] = "--extension"
+        cmd[#cmd + 1] = parallel_ext
     end
 
     -- A child tool allowlist replaces the whole tool selection on the pi side,
