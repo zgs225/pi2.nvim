@@ -38,6 +38,10 @@ describe("config defaults", function()
             assert.is_false(Config.options.expand_startup_details)
         end)
 
+        it("cycles the prompt thinking level with <Tab>", function()
+            assert.are.equal("<Tab>", Config.options.prompt.keys.cycle_thinking)
+        end)
+
         it("carves the chat column out of the left edge at 55% width", function()
             local side = Config.resolve_side_layout()
             assert.are.equal("left", side.position)

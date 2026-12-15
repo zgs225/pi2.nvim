@@ -123,6 +123,12 @@ Three buffer-local mappings control submission:
 > [!NOTE]
 > These keys are currently hardcoded. If you'd like them to be configurable, please open an issue.
 
+`<Tab>` in the prompt buffer cycles the current model's thinking level, in both insert and normal mode;
+inserting a literal `\t` there is intentionally no longer possible. It is configured by
+`prompt.keys.cycle_thinking` (default `"<Tab>"`, accepts key specs, `false` disables it). When a
+completion popup (e.g. blink.cmp) is open, the completion engine can still use `<Tab>` to select
+candidates; with the menu closed, `<Tab>` cycles the thinking level. See [Thinking → Thinking levels](#thinking-levels).
+
 Pasting into the prompt turns those same newlines into buffer lines even when the terminal encoded them as Kitty CSI-u / xterm modifyOtherKeys (`^[[106;5u` for Ctrl+J, `^[[13;2u` for Shift+Enter) instead of a raw LF. Plain `\n` pastes are unchanged. `<CR>` still submits; use `<S-CR>` (or `<C-j>`) to type a newline.
 
 When the agent is **idle**, `<CR>` and `<A-CR>` behave identically — they both send a regular prompt and start a new turn.
@@ -1069,7 +1075,7 @@ Every full-block tool has two collapse thresholds:
 - `input_visible` — how many lines of the input/arguments to show when collapsed. Extra lines become `+N lines`.
 - `output_visible` — how many lines of the tool output to show when collapsed. The remaining output becomes `…N lines`.
 
-When a tool's input or output exceeds its threshold, the block is auto-collapsed on first render (the fold indicator changes from `▾` to `▸`). You can toggle between the collapsed and fully-expanded view with `<Tab>` while the cursor is on the block in the history buffer. The same `<Tab>` also toggles a [grouped run](#grouped-assistant-rendering), the [startup block](#startup-block) and [thinking blocks](#thinking) when the cursor is on one of those instead — pi2.nvim dispatches based on what you're hovering over.
+When a tool's input or output exceeds its threshold, the block is auto-collapsed on first render (the fold indicator changes from `▾` to `▸`). You can toggle between the collapsed and fully-expanded view with `<Tab>` while the cursor is on the block in the history buffer. The same `<Tab>` also toggles a [grouped run](#grouped-assistant-rendering), the [startup block](#startup-block) and [thinking blocks](#thinking) when the cursor is on one of those instead — pi2.nvim dispatches based on what you're hovering over. In the prompt buffer `<Tab>` is not this toggle: it cycles the current model's thinking level (see [Prompt](#prompt)).
 
 A few renderers opt out with `always_expanded`. It bypasses the auto-collapse path entirely — window-width elision included — so the block keeps the `▾` fold indicator and `<Tab>` has nothing to toggle on it. `edit` and `write` use it because the rendered diff is the content you came to read (a collapsed block used to replace exactly that diff with a `…N lines` marker), and `todo_write` uses it so the checklist is always whole. `dispatch_subagents` simply declares no thresholds, so it never folds by line count but is still elided when a line is too wide for the window, and `<Tab>` expands it back.
 
@@ -1298,12 +1304,12 @@ off | minimal | low | medium | high | xhigh
 
 Two ways to change it mid-session:
 
-- **Cycle**: `:PiCycleThinking` / `pi.cycle_thinking_level()` — steps to the next level in the list. Handy for a single key you can tap repeatedly.
+- **Cycle**: `:PiCycleThinking` / `pi.cycle_thinking_level()` — steps to the next level in the list. Handy for a single key you can tap repeatedly; in the prompt buffer `<Tab>` does this by default in insert and normal mode, configured by `prompt.keys.cycle_thinking` (default `"<Tab>"`, accepts key specs, `false` disables it and leaves insert `<Tab>` to Neovim/your other mappings).
 - **Pick**: `:PiSelectThinking` / `pi.select_thinking_level()` — opens a picker (`vim.ui.select`) with the levels the **current model actually supports** (fetched via the RPC `get_available_thinking_levels` command); if the fetch fails it falls back to the full built-in list.
 
 Both operations require an active session with a reasoning-capable model; on a non-reasoning model they warn _"Current model does not support thinking"_ and leave state unchanged.
 
-Typical setup binds both in the prompt buffer: cycle on a fast key (e.g. `<M-t>`) and pick on a shifted variant (`<M-T>`) — the [Keymaps](keymaps.md) example already does this.
+The default prompt `<Tab>` handles cycling; `:PiSelectThinking` has no default key, so bind it in the prompt buffer if you want the picker on a key (the [Keymaps](keymaps.md) example uses `<M-T>`). When a completion popup is open, its own `<Tab>` still selects candidates; with the menu closed, `<Tab>` cycles the thinking level.
 
 ## Markdown rendering
 

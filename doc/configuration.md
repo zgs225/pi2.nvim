@@ -587,6 +587,12 @@ require("pi").setup({
 
     -- Prompt buffer behavior.
     prompt = {
+        -- Keys bound in the prompt buffer. `cycle_thinking` steps the current
+        -- model's thinking level in insert and normal mode (default `<Tab>`);
+        -- set false to bind nothing (so Neovim's default insert <Tab> applies).
+        keys = {
+            cycle_thinking = "<Tab>",
+        },
         -- Readline-style recall of previously submitted prompts, scoped per
         -- workspace (the cwd the session started in).
         history = {
@@ -923,7 +929,7 @@ More on the pieces themselves: [Interface](ui.md).
 
 A single entry set to `false` binds nothing; mapping descriptions are prefixed `π: `. π² deliberately remaps no `<C-g>` cluster — the recipe for binding your own keys is in [Keymaps](keymaps.md).
 
-Keys that belong to one surface live inside that surface's table rather than here: `diff.keys` (see [Interface](#interface-rarely-changes)), `dialog.keys.confirm` / `.cancel`, `ask.keys`, `zen.keys`. They all accept **key specs** — a string, `{ key, modes = … }`, or a list of those. See [Keymaps → Key specs](keymaps.md#key-specs).
+Keys that belong to one surface live inside that surface's table rather than here: `diff.keys` (see [Interface](#interface-rarely-changes)), `dialog.keys.confirm` / `.cancel`, `ask.keys`, `prompt.keys.cycle_thinking`, `zen.keys`. They all accept **key specs** — a string, `{ key, modes = … }`, or a list of those. See [Keymaps → Key specs](keymaps.md#key-specs).
 
 ## Behaviour (rarely changes)
 
@@ -1013,6 +1019,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `completion.compact_paths` | `true` | Label candidates with the shortest unique trailing path (`pi/init.lua`, detail `lua/`) instead of the full path; a directory keeps its trailing `/`. |
 | `completion.dir_first` | `true` | A `@` query ending in `/` lists directories before files. |
 | `completion.prompt_labels` | `true` | Draw a finished `@mention` in the prompt as glyph + compact label by concealing the path and inserting it inline, so the line closes up (needs `conceallevel=2`; the mention being edited, the buffer text, yanks and the sent message keep the real path). |
+| `prompt.keys.cycle_thinking` | `<Tab>` | `KeySpecs` (default modes `n` and `i`) cycling the current model's thinking level in the prompt buffer; `false` disables the mapping. See [Keymaps → Key specs](keymaps.md#key-specs). |
 | `prompt.history.enabled` | `true` | Record submissions and allow `<C-p>`/`<C-n>`, `<Up>`/`<Down>` recall. |
 | `prompt.history.max` | `500` | Entries kept per workspace; oldest dropped first. |
 | `prompt.draft.enabled` | `true` | Persist the unsent prompt and restore it once after a restart. |

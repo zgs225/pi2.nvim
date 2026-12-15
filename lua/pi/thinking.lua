@@ -33,20 +33,23 @@ local function set_level(session, level, pin)
     end)
 end
 
---- Send set_thinking_level RPC and refresh state on success.
+--- Send set_thinking_level RPC, pin the level, and refresh state on success.
 ---@param session pi.Session
 ---@param level string
 function M.set(session, level)
-    set_level(session, level)
+    set_level(session, level, true)
 end
 
---- Cycle to the next thinking level.
+--- Cycle to the next thinking level, pinning it and refreshing state on success.
 ---@param session pi.Session
 function M.cycle(session)
     local Sessions = require("pi.sessions.manager")
     session.rpc:send({ type = "cycle_thinking_level" }, function(res)
         vim.schedule(function()
-            if res.success and res.data then
+            if res.success and type(res.data) == "table" then
+                if type(res.data.level) == "string" then
+                    Sessions.update_pinned_config(session, { thinking_level = res.data.level })
+                end
                 Sessions.refresh_state(session)
             else
                 Notify.warn("Current model does not support thinking")
