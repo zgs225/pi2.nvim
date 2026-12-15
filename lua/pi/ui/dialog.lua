@@ -5,8 +5,18 @@ local M = {}
 
 local Ft = require("pi.filetypes")
 local Keys = require("pi.keys")
+local Ansi = require("pi.ui.chat.ansi")
 
 local ns = vim.api.nvim_create_namespace("pi-dialog")
+
+---@param text any
+---@return string
+local function sanitize_text(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
 
 local WINHIGHLIGHT = require("pi.ui.highlights").DIALOG_WINHIGHLIGHT
 
@@ -68,6 +78,12 @@ end
 ---@return { buf: integer, win: integer }
 local function open_float(lines, title, opts)
     opts = opts or {}
+    local clean_lines = {}
+    for i, line in ipairs(lines) do
+        clean_lines[i] = sanitize_text(line)
+    end
+    lines = clean_lines
+    title = sanitize_text(title)
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].buftype = "nofile"
@@ -149,9 +165,9 @@ function M.select(opts, callback)
         }
     end
 
-    local prompt = opts.title or "Select"
+    local prompt = sanitize_text(opts.title or "Select")
     if opts.message and opts.message ~= "" then
-        prompt = prompt .. ": " .. (opts.message:gsub("%s+", " "))
+        prompt = prompt .. ": " .. (sanitize_text(opts.message):gsub("%s+", " "))
     end
 
     local closed = false
@@ -163,6 +179,11 @@ function M.select(opts, callback)
     vim.ui.select(options, {
         prompt = prompt,
         kind = opts.kind or "pi-select",
+        -- Sanitize only the displayed label; the options array itself and the
+        -- callback's chosen value stay untouched.
+        format_item = function(item)
+            return sanitize_text(item)
+        end,
     }, function(choice)
         if closed then
             return
@@ -177,6 +198,9 @@ end
 ---@param opts { title: string, lines: string[], highlights?: table<integer, {start_col: integer, end_col: integer, hl: string}[]> }
 function M.info(opts)
     local lines = vim.deepcopy(opts.lines or {})
+    for i, line in ipairs(lines) do
+        lines[i] = sanitize_text(line)
+    end
     local close_keys = {}
     local seen = {}
     for _, action in ipairs({ "cancel", "confirm" }) do
@@ -211,8 +235,16 @@ function M.info(opts)
     -- exclusive). Rows are stable: the footer above is appended after the
     -- caller's lines, so its indices never shift.
     for row, ranges in pairs(opts.highlights or {}) do
+        local max_col = #(lines[row + 1] or "")
         for _, range in ipairs(ranges) do
-            vim.api.nvim_buf_add_highlight(buf, ns, range.hl, row, range.start_col, range.end_col)
+            vim.api.nvim_buf_add_highlight(
+                buf,
+                ns,
+                range.hl,
+                row,
+                math.min(range.start_col, max_col),
+                math.min(range.end_col, max_col)
+            )
         end
     end
     local closed = false

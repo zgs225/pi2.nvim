@@ -64,6 +64,8 @@
 ---@field _realign_aucmd? integer WinResized/VimResized watcher (created with the first right-aligned block)
 ---@field _entries pi.HistoryEntry[] rendered messages in append order (copy source)
 ---@field _text_batches pi.TextBatch[] sealed/open text-delta batches, one per structural boundary
+---@field _ansi_text_tail string trailing partial escape carried across streamed text deltas
+---@field _ansi_helper_tail string trailing partial escape held by the direct write helpers
 ---@field _structural_inflight integer structural dispatches whose callback has not run yet
 ---@field _pending_thinking table<integer, string[]> coalesced thinking deltas awaiting flush, keyed by block generation
 ---@field _pending_bash table<string, string[]> coalesced bash output chunks by block id
@@ -296,13 +298,6 @@ local function now_ms()
     return os.time() * 1000
 end
 
----@param image_count integer
----@return string
-local function format_attachment_info(image_count)
-    local icon = Config.options.labels.attachments
-    return image_count == 1 and (icon .. " 1 image attached") or (icon .. " %d images attached"):format(image_count)
-end
-
 ---@param value integer
 ---@return string
 local function format_number(value)
@@ -314,6 +309,129 @@ local function format_number(value)
             return formatted
         end
     end
+end
+
+--- Sanitize one display string destined for a single buffer row: strip ANSI
+--- escapes / C0 controls and flatten any embedded newline (a buffer line item
+--- may not contain one). `Ansi.strip` is idempotent for escape-free text.
+---@param text any
+---@return string
+local function sanitize_line(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
+
+---@param image_count integer
+---@return string
+local function format_attachment_info(image_count)
+    local icon = sanitize_line(Config.options.labels.attachments)
+    return image_count == 1 and (icon .. " 1 image attached") or (icon .. " %d images attached"):format(image_count)
+end
+
+--- Sanitize every line written through a History write helper. Line count is
+--- preserved one-for-one; returns the input table untouched when it is clean.
+---@param lines string[]
+---@return string[]
+local function sanitize_lines(lines)
+    local out = nil
+    for i = 1, #lines do
+        local line = lines[i]
+        local clean = Ansi.strip(line)
+        if out then
+            out[i] = clean
+        elseif clean ~= line then
+            out = {}
+            for j = 1, i - 1 do
+                out[j] = lines[j]
+            end
+            out[i] = clean
+        end
+    end
+    return out or lines
+end
+
+--- Split `text` into a complete prefix and a trailing, unterminated ANSI
+--- escape sequence (if any). Streaming producers can slice an escape across
+--- deltas; holding the tail lets the next delta complete it instead of having
+--- `Ansi.strip` swallow it and leak the remainder as visible text.
+---@param text string
+---@return string prefix
+---@return string tail
+local function split_incomplete_ansi(text)
+    local n = #text
+    local pos = 1
+    while pos <= n do
+        local start = text:find("\27", pos, true)
+        if not start then
+            return text, ""
+        end
+        local i = start
+        local next_byte = text:byte(i + 1)
+        local len = 1
+        if next_byte == nil then
+            return text:sub(1, start - 1), text:sub(start)
+        elseif next_byte == 0x5b then -- CSI
+            local j = i + 2
+            local complete = false
+            while j <= n do
+                local c = text:byte(j)
+                if c >= 0x40 and c <= 0x7e then
+                    len = j - i + 1
+                    complete = true
+                    break
+                end
+                if not ((c >= 0x30 and c <= 0x3f) or (c >= 0x20 and c <= 0x2f)) then
+                    len = 1
+                    complete = true
+                    break
+                end
+                j = j + 1
+            end
+            if not complete then
+                return text:sub(1, start - 1), text:sub(start)
+            end
+        elseif
+            next_byte == 0x5d
+            or next_byte == 0x50
+            or next_byte == 0x58
+            or next_byte == 0x5e
+            or next_byte == 0x5f
+        then
+            -- OSC (']') and DCS/SOS/PM/APC ('P','X','^','_') terminate with
+            -- BEL/0x9c (OSC) or ST (ESC \ or 0x9c).
+            local string_terminated = next_byte == 0x5d
+            local j = i + 2
+            local complete = false
+            while j <= n do
+                local c = text:byte(j)
+                if c == 0x9c or (string_terminated and c == 0x07) then
+                    len = j - i + 1
+                    complete = true
+                    break
+                end
+                if c == 0x1b and text:byte(j + 1) == 0x5c then
+                    len = j - i + 2
+                    complete = true
+                    break
+                end
+                j = j + 1
+            end
+            if not complete then
+                return text:sub(1, start - 1), text:sub(start)
+            end
+        elseif next_byte >= 0x20 and next_byte <= 0x2f then
+            if text:byte(i + 2) == nil then
+                return text:sub(1, start - 1), text:sub(start)
+            end
+            len = 3
+        elseif next_byte >= 0x30 and next_byte <= 0x7e then
+            len = 2
+        end
+        pos = start + len
+    end
+    return text, ""
 end
 
 --- Extmark details copied across a collapse swap. Extmark ids are excluded on
@@ -778,6 +896,8 @@ function History.new(tab)
     self._realign_aucmd = nil
     self._entries = {}
     self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
+    self._ansi_text_tail = ""
+    self._ansi_helper_tail = ""
     self._structural_inflight = 0
     self._pending_thinking = {}
     self._pending_bash = {}
@@ -1182,13 +1302,13 @@ function History:_update_status_extmark()
         -- Vision fallback in progress: the latest submission is being rewritten
         -- (images described by the configured vision model).
         if self._vision_pending then
-            local label = Config.options.labels.vision_pending .. " "
-            local preview = self._vision_pending.text:gsub("\n", " ")
+            local label = sanitize_line(Config.options.labels.vision_pending) .. " "
+            local preview = sanitize_line(self._vision_pending.text)
             if preview == "" and self._vision_pending.image_count and self._vision_pending.image_count > 0 then
                 preview = format_attachment_info(self._vision_pending.image_count)
             end
             preview = Text.thinking_head(preview, PENDING_PREVIEW_WIDTH)
-            local suffix = " → " .. self._vision_pending.model .. "…"
+            local suffix = " → " .. sanitize_line(self._vision_pending.model) .. "…"
             local prefix = "  " .. label
             local line = prefix .. preview .. suffix
             rows[#rows + 1] = {
@@ -1203,9 +1323,9 @@ function History:_update_status_extmark()
 
         -- Pending queue rows (left-aligned with a 2-space indent)
         for _, entry in ipairs(self._pending_queue) do
-            local label = entry.queue_type == "steer" and (Config.options.labels.steer_message .. " ")
-                or (Config.options.labels.follow_up_message .. " ")
-            local preview = entry.text:gsub("\n", " ")
+            local label = entry.queue_type == "steer" and (sanitize_line(Config.options.labels.steer_message) .. " ")
+                or (sanitize_line(Config.options.labels.follow_up_message) .. " ")
+            local preview = sanitize_line(entry.text)
             if preview == "" and entry.image_count and entry.image_count > 0 then
                 preview = format_attachment_info(entry.image_count)
             end
@@ -1472,7 +1592,7 @@ function History:_run_summary_text(run)
     if run.failed > 0 then
         parts[#parts + 1] = run.failed .. " failed"
     end
-    return fold .. labels.thinking .. " " .. table.concat(parts, " · ")
+    return sanitize_line(fold .. sanitize_line(labels.thinking) .. " " .. table.concat(parts, " · "))
 end
 
 --- Rewrite the summary row (text + highlights) from the run's current stats.
@@ -1545,7 +1665,7 @@ function History:_run_live_virt_lines(run)
         for i = math.max(1, #lines - 2), #lines do
             tail[#tail + 1] = lines[i]
         end
-        local preview = Text.thinking_flat(tail)
+        local preview = sanitize_line(Text.thinking_flat(tail))
         for _, act in ipairs(activity) do
             if act.kind == "thinking" then
                 act.preview = preview
@@ -1562,6 +1682,10 @@ function History:_run_live_virt_lines(run)
     --- for an argument detail and the TAIL for streaming thought (`tail_mode`).
     local function add(chunks, used, text, hl, tail_mode)
         if type(text) ~= "string" or text == "" then
+            return used
+        end
+        text = sanitize_line(text)
+        if text == "" then
             return used
         end
         local room = width - used
@@ -1681,11 +1805,12 @@ function History:_run_build_pinned(run)
                 local detail = Tools.tool_row_detail(name, member.input) or ""
                 local err = Tools.tool_error_summary(name, member.result, true, member.input)
                     or Tools.resolve_status(member.result, true)
-                local line = indent .. labels.tool_failure .. " " .. icon .. " " .. name
+                local line = indent .. sanitize_line(labels.tool_failure) .. " " .. icon .. " " .. sanitize_line(name)
                 if detail ~= "" then
                     line = line .. "  " .. detail
                 end
                 line = line .. " — " .. err
+                line = sanitize_line(line)
                 lines[#lines + 1] = line
                 marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolError" }
             elseif name == "edit" or name == "write" then
@@ -2026,17 +2151,18 @@ function History:_run_scratch_replay(run)
                             local pos = vim.api.nvim_buf_get_extmark_by_id(scratch._buf, ns, block.anchor, {})
                             local header_row = pos and pos[1] and (pos[1] + 1) or nil
                             if header_row then
-                                local label = Config.options.labels.thinking
+                                local label = sanitize_line(Config.options.labels.thinking)
+                                local header_text = sanitize_line(label .. " " .. thought.header)
                                 scratch:_with_modifiable(function()
                                     vim.api.nvim_buf_set_lines(
                                         scratch._buf,
                                         header_row,
                                         header_row + 1,
                                         false,
-                                        { label .. " " .. thought.header }
+                                        { header_text }
                                     )
                                     vim.api.nvim_buf_set_extmark(scratch._buf, ns, header_row, 0, {
-                                        end_col = #label + 1 + #thought.header,
+                                        end_col = #header_text,
                                         hl_group = "PiThinking",
                                     })
                                 end)
@@ -2478,7 +2604,16 @@ end
 
 ---@param text string
 function History:_append_text(text)
-    local lines = vim.split(text, "\n", { plain = true })
+    -- A caller writing streamed chunks directly can split an escape sequence
+    -- across calls; hold the trailing fragment until the next chunk completes
+    -- it. Normal streaming already completes escapes in on_text_delta, so this
+    -- state stays empty on the regular path.
+    local safe, tail = split_incomplete_ansi((self._ansi_helper_tail or "") .. text)
+    self._ansi_helper_tail = tail
+    if safe == "" and tail ~= "" then
+        return
+    end
+    local lines = sanitize_lines(vim.split(safe, "\n", { plain = true }))
     self:_with_pending_stripped(function()
         local last_line = vim.api.nvim_buf_line_count(self._buf) - 1
         local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
@@ -2645,7 +2780,12 @@ end
 ---@param row integer 0-indexed insertion row
 ---@param delta string
 function History:_insert_stream_text_at(row, delta)
-    local lines = vim.split(delta, "\n", { plain = true })
+    local safe, tail = split_incomplete_ansi((self._ansi_helper_tail or "") .. delta)
+    self._ansi_helper_tail = tail
+    if safe == "" and tail ~= "" then
+        return
+    end
+    local lines = sanitize_lines(vim.split(safe, "\n", { plain = true }))
     if #lines == 0 then
         return
     end
@@ -2885,7 +3025,7 @@ function History:_flush_stream_thinking()
     local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
     local header_row = pos[1] and (pos[1] + 1) or nil
     if header_row then
-        local flat = Text.thinking_flat(self._thinking_accum.lines)
+        local flat = sanitize_line(Text.thinking_flat(self._thinking_accum.lines))
         local pw = self:_thinking_preview_width(self._thinking_accum.header_text or "")
         local preview = Text.thinking_tail(flat, pw)
         self._thinking_accum.virt_id = self:_set_thinking_preview(header_row, preview, self._thinking_accum.virt_id)
@@ -2985,7 +3125,7 @@ end
 ---@return integer start_row 0-indexed row where the first line was placed
 function History:_append_lines(lines_list)
     local start_row = 0
-    lines_list = flatten_newlines(lines_list)
+    lines_list = sanitize_lines(flatten_newlines(lines_list))
     self:_with_pending_stripped(function()
         local line_count = vim.api.nvim_buf_line_count(self._buf)
         if line_count == 1 then
@@ -3011,7 +3151,7 @@ end
 ---@return integer start_row 0-indexed row where the first line was placed
 ---@return integer next_row row after the last inserted line (for chaining)
 function History:_insert_lines(row, lines_list)
-    lines_list = flatten_newlines(lines_list)
+    lines_list = sanitize_lines(flatten_newlines(lines_list))
     self:_with_modifiable(function()
         vim.api.nvim_buf_set_lines(self._buf, row, row, false, lines_list)
     end)
@@ -3028,7 +3168,7 @@ end
 ---@param row_finish integer 0-indexed row after the last one (exclusive)
 ---@param lines_list string[]
 function History:_replace_lines(row_start, row_finish, lines_list)
-    lines_list = flatten_newlines(lines_list)
+    lines_list = sanitize_lines(flatten_newlines(lines_list))
     self:_with_modifiable(function()
         vim.api.nvim_buf_clear_namespace(self._buf, ns, row_start, row_finish)
         vim.api.nvim_buf_set_lines(self._buf, row_start, row_finish, false, lines_list)
@@ -3068,7 +3208,8 @@ end
 ---@param text string? preview text; nil clears
 ---@return integer? virt_id
 function History:_set_thinking_preview(row, text, virt_id)
-    if not text or text == "" then
+    text = sanitize_line(text)
+    if text == "" then
         if virt_id then
             pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, virt_id)
         end
@@ -3089,11 +3230,11 @@ end
 ---@param content string[]
 ---@return string[]
 function History:_build_thinking_block(header, content)
-    local label = Config.options.labels.thinking
+    local label = sanitize_line(Config.options.labels.thinking)
     local indent = "  "
-    local result = { "", label .. " " .. header }
+    local result = { "", sanitize_line(label .. " " .. header) }
     for _, line in ipairs(content) do
-        result[#result + 1] = indent .. line
+        result[#result + 1] = indent .. sanitize_line(line)
     end
     result[#result + 1] = ""
     return result
@@ -3658,9 +3799,12 @@ function History:add_user_message(msg, timestamp, image_count, queue_type)
         self._current_turn_last_agent_response_extmark_id = nil
         local had_content = self._has_conversation_content
         self:_begin_conversation_content()
-        local icon = Config.options.labels.user_message
+        local icon = sanitize_line(Config.options.labels.user_message)
         local has_message_text = msg ~= ""
         local msg_lines = has_message_text and vim.split(msg, "\n", { plain = true }) or {}
+        for i, line in ipairs(msg_lines) do
+            msg_lines[i] = sanitize_line(line)
+        end
         -- Treesitter highlights fenced code blocks — an unclosed fence bleeds
         -- into everything below. We track fence parity and auto-close if odd.
         --
@@ -3687,10 +3831,10 @@ function History:add_user_message(msg, timestamp, image_count, queue_type)
         local queue_tag = ""
         local queue_tag_hl = nil
         if queue_type == "steer" then
-            queue_tag = "  " .. Config.options.labels.steer_message
+            queue_tag = "  " .. sanitize_line(Config.options.labels.steer_message)
             queue_tag_hl = "PiSteerDelivered"
         elseif queue_type == "follow_up" then
-            queue_tag = "  " .. Config.options.labels.follow_up_message
+            queue_tag = "  " .. sanitize_line(Config.options.labels.follow_up_message)
             queue_tag_hl = "PiFollowUpDelivered"
         end
         local spec = {
@@ -3926,7 +4070,7 @@ function History:on_agent_start(timestamp)
             end
             self._agent_label_rendered = true
         end
-        local icon = Config.options.labels.agent_response
+        local icon = sanitize_line(Config.options.labels.agent_response)
         local time = timestamp or (os.time() * 1000)
         local time_str = format_time(time)
         local time_sep = " "
@@ -3977,6 +4121,15 @@ end
 
 ---@param delta string
 function History:on_text_delta(delta)
+    -- Carry a trailing incomplete ANSI escape across delta boundaries before
+    -- coalescing: a flush may land between the ESC and its final byte, and
+    -- stripping the two halves separately would leak the parameter text.
+    local pending = self._ansi_text_tail or ""
+    local safe, tail = split_incomplete_ansi(pending .. delta)
+    self._ansi_text_tail = tail
+    if safe == "" then
+        return
+    end
     -- Accumulate and coalesce (see the flush machinery above); ordering with
     -- structural events is preserved by seal-at-dispatch / pop-in-callback.
     local batches = self._text_batches
@@ -3985,13 +4138,17 @@ function History:on_text_delta(delta)
         open = { deltas = {} }
         batches[#batches + 1] = open
     end
-    open.deltas[#open.deltas + 1] = delta
+    open.deltas[#open.deltas + 1] = safe
     self:_ensure_stream_timer()
 end
 
 ---@param done_verb? string
 ---@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary, seal_run?: boolean }
 function History:on_agent_end(done_verb, opts)
+    -- An unterminated escape at the end of the turn is dropped, never carried
+    -- into the next message.
+    self._ansi_text_tail = ""
+    self._ansi_helper_tail = ""
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land the final streamed text before turn close
@@ -4131,7 +4288,7 @@ function History:on_error(error_message, opts)
             self:_run_seal()
         end
         local notice = opts ~= nil and opts.notice == true
-        local icon = notice and Config.options.labels.compaction or Config.options.labels.error
+        local icon = sanitize_line(notice and Config.options.labels.compaction or Config.options.labels.error)
         local hl_group = notice and "PiCompactionHint" or "PiError"
         local prefix_w = vim.fn.strdisplaywidth(icon) + 1
         local indent = string.rep(" ", prefix_w)
@@ -4143,7 +4300,7 @@ function History:on_error(error_message, opts)
         local body_w = math.max(16, self:_history_width() - 2 - prefix_w - 1)
         local error_lines = {}
         for i, raw in ipairs(vim.split(error_message, "\n", { plain = true })) do
-            for j, chunk in ipairs(Text.wrap(raw, body_w)) do
+            for j, chunk in ipairs(Text.wrap(sanitize_line(raw), body_w)) do
                 error_lines[#error_lines + 1] = (i == 1 and j == 1) and (icon .. " " .. chunk) or (indent .. chunk)
             end
         end
@@ -4187,7 +4344,7 @@ function History:_append_system_error_block(error_message, timestamp, opts)
     if self:_grouped() then
         self:_run_seal()
     end
-    local icon = Config.options.labels.system_error
+    local icon = sanitize_line(Config.options.labels.system_error)
     local time_str = format_time(timestamp)
     local time_sep = " "
     local label_line = icon .. time_sep .. time_str
@@ -4195,7 +4352,7 @@ function History:_append_system_error_block(error_message, timestamp, opts)
     local body_w = math.max(16, self:_history_width() - 2 - 1)
     local error_lines = {}
     for _, raw in ipairs(vim.split(error_message, "\n", { plain = true })) do
-        for _, chunk in ipairs(Text.wrap(raw, body_w)) do
+        for _, chunk in ipairs(Text.wrap(sanitize_line(raw), body_w)) do
             error_lines[#error_lines + 1] = chunk
         end
     end
@@ -4255,12 +4412,12 @@ function History:_normalize_startup_sections(sections)
             local normalized_items = {} ---@type string[]
             for _, item in ipairs(items) do
                 if type(item) == "string" then
-                    normalized_items[#normalized_items + 1] = item
+                    normalized_items[#normalized_items + 1] = sanitize_line(item)
                 end
             end
             if #normalized_items > 0 then
                 normalized[#normalized + 1] = {
-                    header = header,
+                    header = sanitize_line(header),
                     items = normalized_items,
                     hl = section.hl,
                 }
@@ -4285,7 +4442,7 @@ function History:_build_startup_header()
     local marks = {} ---@type pi.HighlightMark[]
 
     -- Welcome lines (always shown)
-    local label = " " .. Config.options.labels.agent_response .. " "
+    local label = sanitize_line(" " .. Config.options.labels.agent_response .. " ")
     local body = "  Hi! Ask me anything or describe what you'd like to build."
     local hint_prefix = "     Use "
     local mention = "@file"
@@ -4364,11 +4521,11 @@ function History:_build_expanded_startup()
 
     for _, section in ipairs(self._startup_sections) do
         lines[#lines + 1] = ""
-        local header_line = "     " .. section.header
+        local header_line = "     " .. sanitize_line(section.header)
         lines[#lines + 1] = header_line
         marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #header_line, hl = "PiStartupDetail" }
         for _, item in ipairs(section.items) do
-            local item_line = "     " .. item
+            local item_line = "     " .. sanitize_line(item)
             lines[#lines + 1] = item_line
             marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #item_line, hl = "PiStartupDetail" }
         end
@@ -4387,7 +4544,7 @@ function History:_build_startup_error_lines(base_row)
         if base_row + #lines > 0 then
             lines[#lines + 1] = ""
         end
-        local icon = Config.options.labels.system_error
+        local icon = sanitize_line(Config.options.labels.system_error)
         local time_str = format_time(entry.timestamp)
         local time_sep = " "
         local label_line = icon .. time_sep .. time_str
@@ -4407,7 +4564,7 @@ function History:_build_startup_error_lines(base_row)
         -- Hard-wrap (see on_error): keeps long stderr lines inside the panel.
         local body_w = math.max(16, self:_history_width() - 2)
         for _, raw in ipairs(vim.split(entry.message, "\n", { plain = true })) do
-            for _, line in ipairs(Text.wrap(raw, body_w)) do
+            for _, line in ipairs(Text.wrap(sanitize_line(raw), body_w)) do
                 lines[#lines + 1] = line
                 marks[#marks + 1] = {
                     row = base_row + #lines - 1,
@@ -4615,7 +4772,7 @@ end
 ---@param block pi.CompactionBlock
 ---@return string
 local function build_compaction_header(block)
-    local icon = Config.options.labels.compaction
+    local icon = sanitize_line(Config.options.labels.compaction)
     local dashes = "──────"
     local segments = { "compacted" } ---@type string[]
     local meta = block.meta
@@ -4684,7 +4841,7 @@ end
 ---@param block pi.CompactionBlock
 ---@return string[], pi.HighlightMark[]
 function History:_build_compaction_lines(block)
-    local header = build_compaction_header(block)
+    local header = sanitize_line(build_compaction_header(block))
     local lines = { "", header } ---@type string[]
     local marks = {
         { row = 1, col_start = 0, col_end = #header, hl = "PiCompactionText" },
@@ -4692,20 +4849,22 @@ function History:_build_compaction_lines(block)
 
     if block.expanded then
         local summary_lines = vim.split(block.summary or "", "\n", { plain = true })
-        for _, line in ipairs(summary_lines) do
-            lines[#lines + 1] = "  " .. line
-            marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #lines[#lines], hl = "PiCompactionText" }
+        for _, raw in ipairs(summary_lines) do
+            local line = "  " .. sanitize_line(raw)
+            lines[#lines + 1] = line
+            marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #line, hl = "PiCompactionText" }
         end
         if block.meta then
             local rows = build_compaction_meta_rows(block.meta)
             if #rows > 0 then
                 lines[#lines + 1] = ""
                 for _, row in ipairs(rows) do
-                    lines[#lines + 1] = "  " .. row.text
+                    local line = "  " .. sanitize_line(row.text)
+                    lines[#lines + 1] = line
                     marks[#marks + 1] = {
                         row = #lines - 1,
                         col_start = 0,
-                        col_end = #lines[#lines],
+                        col_end = #line,
                         hl = row.hl,
                     }
                 end
@@ -4940,7 +5099,7 @@ function History:append_custom_block(block)
             -- Build the plain text for the buffer line
             local parts = {} ---@type string[]
             for _, chunk in ipairs(line_chunks) do
-                parts[#parts + 1] = chunk[1] or ""
+                parts[#parts + 1] = sanitize_line(chunk[1] or "")
             end
             local text = table.concat(parts)
             local row = self:_append_lines({ text })
@@ -4948,7 +5107,7 @@ function History:append_custom_block(block)
             -- Apply chunk highlights
             local col = 0
             for _, chunk in ipairs(line_chunks) do
-                local chunk_text = chunk[1] or ""
+                local chunk_text = sanitize_line(chunk[1] or "")
                 local hl = chunk[2]
                 if hl and #chunk_text > 0 then
                     vim.api.nvim_buf_set_extmark(self._buf, ns, row, col, {
@@ -4989,13 +5148,13 @@ function History:append_system_note(chunks)
 
         local parts = {} ---@type string[]
         for _, chunk in ipairs(chunks) do
-            parts[#parts + 1] = chunk[1] or ""
+            parts[#parts + 1] = sanitize_line(chunk[1] or "")
         end
         local row = self:_append_lines({ table.concat(parts) })
 
         local col = 0
         for _, chunk in ipairs(chunks) do
-            local chunk_text = chunk[1] or ""
+            local chunk_text = sanitize_line(chunk[1] or "")
             local hl = chunk[2]
             if hl and #chunk_text > 0 then
                 vim.api.nvim_buf_set_extmark(self._buf, ns, row, col, {
@@ -5494,7 +5653,7 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
                 local is_success = status == "completed"
                 -- Keep completed inline tools highlighted; errors stay loud
                 local icon_hl = is_success and "PiToolHeader" or "PiToolError"
-                local status_icon = is_success and labels.tool_success or labels.tool_failure
+                local status_icon = sanitize_line(is_success and labels.tool_success or labels.tool_failure)
                 local status_hl = is_success and "PiToolStatus" or "PiToolError"
 
                 -- Update icon + name color
@@ -5617,7 +5776,8 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
             local is_success = status == "completed"
             -- Silent success: blank line as structural end marker + breathing room.
             -- Error: indented error text, no border.
-            local footer = is_success and "" or (Tools.GLYPHS.INDENT .. labels.tool_failure .. " " .. status)
+            local footer = is_success and ""
+                or (Tools.GLYPHS.INDENT .. sanitize_line(labels.tool_failure) .. " " .. status)
             local footer_hl = is_success and "PiToolStatus" or "PiToolError"
             local start
             if insert_at then
@@ -5994,7 +6154,7 @@ function History:set_blocks_expanded(expanded)
                     changed = true
                 else
                     -- Collapse
-                    local label = Config.options.labels.thinking
+                    local label = sanitize_line(Config.options.labels.thinking)
                     local header_text = label .. " " .. block.header
                     self:_with_modifiable(function()
                         vim.api.nvim_buf_set_lines(
@@ -6006,7 +6166,7 @@ function History:set_blocks_expanded(expanded)
                         )
                     end)
                     self:_apply_thinking_hl(anchor_row + 1, 1)
-                    local flat = Text.thinking_flat(block.lines)
+                    local flat = sanitize_line(Text.thinking_flat(block.lines))
                     local pw = self:_thinking_preview_width(header_text)
                     block.virt_id =
                         self:_set_thinking_preview(anchor_row + 1, Text.thinking_head(flat, pw), block.virt_id)
@@ -6363,11 +6523,26 @@ function History:_bash_insert_output(block, lines, hl_group)
         return
     end
     local row = footer_pos[1]
+    -- Lex the raw lines first: SGR becomes extmark spans while the buffer only
+    -- receives escape-free text. Flatten newlines so a malformed status string
+    -- can never take the whole insert down.
+    local raw_lines = {}
+    for i, line in ipairs(lines) do
+        if type(line) ~= "string" then
+            line = line == nil and "" or tostring(line)
+        end
+        raw_lines[i] = (line:gsub("[\r\n]+", " "))
+    end
+    local items = Ansi.scan(raw_lines)
+    local clean_lines = {}
+    for i, item in ipairs(items) do
+        clean_lines[i] = item.text
+    end
     self:_with_modifiable(function()
-        vim.api.nvim_buf_set_lines(self._buf, row, row, false, lines)
+        vim.api.nvim_buf_set_lines(self._buf, row, row, false, clean_lines)
     end)
     hl_group = hl_group or "PiBashOutput"
-    for i, line in ipairs(lines) do
+    for i, line in ipairs(clean_lines) do
         local r = row + i - 1
         Tools.set_border(self, r, Tools.GLYPHS.INDENT)
         if #line > 0 then
@@ -6378,6 +6553,7 @@ function History:_bash_insert_output(block, lines, hl_group)
             })
         end
     end
+    Ansi.apply(self._buf, ns, row, items)
 end
 
 --- Delete the rendered partial line (if any) from a bash block.
@@ -6540,8 +6716,11 @@ end
 ---@param block pi.BashBlock
 ---@param delta string
 function History:_apply_bash_output(block, delta)
-    local clean = Tools.sanitize_text(delta):gsub("\r\n", "\n"):gsub("\r", "\n")
-    local chunk_lines = vim.split(clean, "\n", { plain = true })
+    -- Keep the raw text until it reaches the buffer: scanning at render time
+    -- preserves SGR colours and lets a sequence split across chunks complete
+    -- in `block.partial` instead of leaking its parameter bytes as text.
+    local raw = delta:gsub("\r\n", "\n"):gsub("\r", "\n")
+    local chunk_lines = vim.split(raw, "\n", { plain = true })
 
     -- Join the first piece onto the pending partial; the last piece is the
     -- new partial. Everything in between is a completed line.
@@ -6608,18 +6787,24 @@ function History:_bash_finalize_output(block, output, status_lines)
         return
     end
 
-    local out_lines = vim.split(Tools.sanitize_text(output), "\n", { plain = true })
+    local raw_output = type(output) == "string" and output or ""
+    local out_lines = vim.split(raw_output, "\n", { plain = true })
     -- Drop a single trailing empty line (commands usually end with \n).
     if #out_lines > 1 and out_lines[#out_lines] == "" then
         out_lines[#out_lines] = nil
     end
+    local out_items = Ansi.scan(out_lines)
+    local clean_out = {} ---@type string[]
+    for i, item in ipairs(out_items) do
+        clean_out[i] = item.text
+    end
 
     local final = {} ---@type string[]
-    for _, line in ipairs(out_lines) do
+    for _, line in ipairs(clean_out) do
         final[#final + 1] = line
     end
     for _, status in ipairs(status_lines) do
-        final[#final + 1] = status.text
+        final[#final + 1] = sanitize_line(status.text)
     end
 
     vim.api.nvim_buf_clear_namespace(self._buf, ns, start_row, footer_row)
@@ -6639,6 +6824,7 @@ function History:_bash_finalize_output(block, output, status_lines)
             })
         end
     end
+    Ansi.apply(self._buf, ns, start_row, out_items)
     block.partial_rendered = false
 end
 
@@ -6676,12 +6862,12 @@ function History:on_bash_end(id, result)
         -- below the output, inside the block).
         local status_lines = {} ---@type { text: string, hl: string }[]
         if rpc_error then
-            status_lines[#status_lines + 1] = { text = rpc_error, hl = "PiToolError" }
+            status_lines[#status_lines + 1] = { text = sanitize_line(rpc_error), hl = "PiToolError" }
         end
         if truncated then
             local warn = "Output truncated."
             if type(result.fullOutputPath) == "string" and result.fullOutputPath ~= "" then
-                warn = warn .. " Full output: " .. result.fullOutputPath
+                warn = warn .. " Full output: " .. sanitize_line(result.fullOutputPath)
             end
             status_lines[#status_lines + 1] = { text = warn, hl = "PiWarning" }
         end
@@ -6822,7 +7008,7 @@ function History:on_thinking_start(opts)
             self:_emit_status()
             local measured = not self._unmeasured_thinking[gen]
             self._unmeasured_thinking[gen] = nil
-            local label = Config.options.labels.thinking
+            local label = sanitize_line(Config.options.labels.thinking)
             local last_line = self:_content_end_row()
             local last_text = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
             -- The thinking block is placed as [blank breathing line, header]. Anchor
@@ -7020,14 +7206,14 @@ function History:on_thinking_end()
             local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
             if visible and pos[1] then
                 local header_row = pos[1] + 1
-                local label = Config.options.labels.thinking
+                local label = sanitize_line(Config.options.labels.thinking)
                 local header_text = label .. " " .. header
                 self:_with_modifiable(function()
                     vim.api.nvim_buf_set_lines(self._buf, header_row, header_row + 1, false, { header_text })
                 end)
                 self:_apply_thinking_hl(header_row, 1)
                 -- Freeze the rolling preview into a static head summary.
-                local flat = Text.thinking_flat(self._thinking_accum.lines)
+                local flat = sanitize_line(Text.thinking_flat(self._thinking_accum.lines))
                 local pw = self:_thinking_preview_width(header_text)
                 virt_id = self:_set_thinking_preview(header_row, Text.thinking_head(flat, pw), virt_id)
                 line_count = 2
@@ -7065,7 +7251,7 @@ function History:toggle_thinking()
         for _, block in ipairs(self._thinking_blocks) do
             if self._show_thinking and not block.visible then
                 -- Show as single-line header + preview (not expanded)
-                local label = Config.options.labels.thinking
+                local label = sanitize_line(Config.options.labels.thinking)
                 local header_text = label .. " " .. block.header
                 local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.anchor, {})
                 local row = pos[1]
@@ -7074,7 +7260,7 @@ function History:toggle_thinking()
                         vim.api.nvim_buf_set_lines(self._buf, row, row, false, { "", header_text })
                     end)
                     self:_apply_thinking_hl(row + 1, 1)
-                    local flat = Text.thinking_flat(block.lines)
+                    local flat = sanitize_line(Text.thinking_flat(block.lines))
                     local pw = self:_thinking_preview_width(header_text)
                     block.virt_id = self:_set_thinking_preview(row + 1, Text.thinking_head(flat, pw), block.virt_id)
                     block.line_count = 2
@@ -7117,7 +7303,7 @@ function History:toggle_thinking_block()
         if cursor_row >= block_start and cursor_row <= block_end then
             if block.expanded then
                 -- Collapse: replace multi-line with single-line + preview
-                local label = Config.options.labels.thinking
+                local label = sanitize_line(Config.options.labels.thinking)
                 local header_text = label .. " " .. block.header
                 self:_with_modifiable(function()
                     vim.api.nvim_buf_set_lines(
@@ -7129,7 +7315,7 @@ function History:toggle_thinking_block()
                     )
                 end)
                 self:_apply_thinking_hl(anchor_row + 1, 1)
-                local flat = Text.thinking_flat(block.lines)
+                local flat = sanitize_line(Text.thinking_flat(block.lines))
                 local pw = self:_thinking_preview_width(header_text)
                 block.virt_id = self:_set_thinking_preview(anchor_row + 1, Text.thinking_head(flat, pw), block.virt_id)
                 block.line_count = 2
@@ -7390,6 +7576,8 @@ function History:clear()
         return
     end
     self._pending_stream_text = nil
+    self._ansi_text_tail = ""
+    self._ansi_helper_tail = ""
     self._pending_thinking = {}
     self._pending_bash = {}
     self._pending_tool_updates = {}

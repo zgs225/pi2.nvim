@@ -53,7 +53,7 @@ local ERROR_EXCERPT_CHARS = 160
 ---@field sections pi.CodemodeSection[]
 ---@field failed boolean
 ---@field truncated_path string? details.fullOutputPath, when pi spilled the output
----@field outputs integer #text sections + 1 when a console section exists
+---@field outputs integer #marked text sections (+1 for an unmarked whole-body text output when unmarked) + 1 when a console section exists
 
 ---@class pi.CodemodeRow
 ---@field text string
@@ -224,11 +224,19 @@ end
 
 --- Split the body into text / console / error sections, dropping the
 --- `==> text N/M <==` and `<console_output>` wire markers.
+---
+--- The wire's `N/M` labels count every text item including empty ones, so they
+--- can have gaps once empty sections are dropped. Marked text sections are
+--- renumbered contiguously over the surviving sections; an unmarked preamble
+--- (e.g. pi's truncation warning) stays unlabeled.
 ---@param lines string[]
----@return pi.CodemodeSection[]
+---@return pi.CodemodeSection[] sections
+---@return integer marked_count surviving text sections from explicit markers
+---@return boolean has_unmarked_text
 local function split_sections(lines)
     local sections = {} ---@type pi.CodemodeSection[]
     local current = nil ---@type pi.CodemodeSection?
+    local from_marker = {} ---@type table<pi.CodemodeSection, boolean>
 
     local function flush()
         if not current then
@@ -243,15 +251,10 @@ local function split_sections(lines)
     end
 
     for _, line in ipairs(lines) do
-        local n, m = line:match("^==> text (%d+)/(%d+) <==$")
-        if n then
+        if line:match("^==> text %d+/%d+ <==$") then
             flush()
             current = { kind = "text", lines = {} }
-            -- A single output item never carries a marker; be defensive about
-            -- a wire record that still sends "1/1".
-            if (tonumber(m) or 1) > 1 then
-                current.label = ("text %s/%s"):format(n, m)
-            end
+            from_marker[current] = true
         elseif line == "<console_output>" then
             flush()
             current = { kind = "console", label = "console", lines = {} }
@@ -270,7 +273,31 @@ local function split_sections(lines)
         end
     end
     flush()
-    return sections
+
+    local marked_count = 0
+    local has_unmarked_text = false
+    for _, section in ipairs(sections) do
+        if section.kind == "text" then
+            if from_marker[section] then
+                marked_count = marked_count + 1
+            else
+                has_unmarked_text = true
+            end
+        end
+    end
+
+    if marked_count > 0 then
+        local index = 0
+        for _, section in ipairs(sections) do
+            if section.kind == "text" and from_marker[section] then
+                index = index + 1
+                if marked_count > 1 then
+                    section.label = ("text %d/%d"):format(index, marked_count)
+                end
+            end
+        end
+    end
+    return sections, marked_count, has_unmarked_text
 end
 
 --- Encode a call's arguments: `details.calls[]` carries a JSON string,
@@ -372,13 +399,15 @@ function M.parse(result)
 
     local lines = vim.split(text, "\n", { plain = true })
     local body, header_failed = strip_header(lines)
-    local sections = split_sections(body)
+    local sections, marked_count, has_unmarked_text = split_sections(body)
 
-    local outputs, has_console = 0, false
+    local outputs = marked_count
+    if marked_count == 0 and has_unmarked_text then
+        outputs = outputs + 1
+    end
+    local has_console = false
     for _, section in ipairs(sections) do
-        if section.kind == "text" then
-            outputs = outputs + 1
-        elseif section.kind == "console" then
+        if section.kind == "console" then
             has_console = true
         end
     end
