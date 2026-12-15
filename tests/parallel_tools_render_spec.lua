@@ -109,6 +109,10 @@ describe("parallel tool calls: render core", function()
         saved_flush_ms = History._stream_flush_ms
         History._stream_flush_ms = 1
         Config.options.render = { engine = "builtin" }
+        -- These fixtures pin the flat per-block geometry (header/body/output/
+        -- footer) of concurrent tool calls; grouped runs wrap blocks in a
+        -- summary row and are covered by their own specs.
+        Config.options.assistant_render = "classic"
         require("pi.ui.render")._reset()
     end)
 
@@ -121,6 +125,7 @@ describe("parallel tool calls: render core", function()
         end
         History._stream_flush_ms = saved_flush_ms
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "grouped"
         require("pi.ui.render")._reset()
     end)
 

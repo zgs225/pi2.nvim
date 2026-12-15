@@ -61,6 +61,9 @@ local function escape_free(buf)
 end
 
 local ok, err = pcall(function()
+    -- This script exercises classic per-tool-block rendering (PiAnsi spans on the
+    -- tool output row), so pin the classic layout instead of the grouped default.
+    require("pi.config").options.assistant_render = "classic"
     require("pi").show({ layout = "side" })
     vim.wait(8000, function()
         return find_buf("pi-chat-history") ~= nil

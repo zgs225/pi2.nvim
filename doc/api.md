@@ -128,7 +128,7 @@ pi.select_thinking_level()    -- dialog: pick a thinking level
 
 -- History blocks
 pi.toggle_startup_details()   -- collapse/expand the startup block
-pi.toggle_history_blocks()    -- collapse/expand all expandable history blocks
+pi.toggle_history_blocks()    -- collapse/expand all expandable history blocks, grouped runs included
 
 -- Attention queue
 pi.attention()                -- open the oldest queued request, switching tab if needed

@@ -19,10 +19,12 @@ describe("history queue status rendering", function()
 
     before_each(function()
         saved_spinner = Config.options.spinner
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Config.options.spinner = saved_spinner
+        Config.options.assistant_render = "grouped"
     end)
 
     local function setup_history(line_count)

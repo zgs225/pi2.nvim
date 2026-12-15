@@ -220,6 +220,98 @@ The text inside the box stays left-aligned; only the box hugs the right edge. Se
 rendered, so a change applies to messages that arrive after it. The agent's text streams in below
 with `labels.agent_response`; system notices use `labels.system_error` / `labels.error`.
 
+In the default grouped layout that agent label is drawn **once per user turn**; a later assistant
+message of the same turn continues under it with no second label (see
+[Assistant runs](#assistant-runs)).
+
+### Assistant runs
+
+`assistant_render` decides how a turn's assistant messages are laid out.
+
+- `"grouped"` (default) — one agent label per turn, and every maximal run of consecutive thinking
+  blocks and tool calls between two prose runs becomes **one summary row**. A run spans
+  assistant-message boundaries within a turn: consecutive assistant messages carrying only thinking
+  and tool calls merge into one run, and a replayed or resumed session groups them exactly like a
+  live one:
+
+  ```
+  ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+    ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+    󰏫 edit  src/auth.ts  +4 -2
+  ```
+
+  The row reads fold glyph, `labels.thinking`, then the parts that have something to say: `N steps`
+  (thinking blocks + tool calls), the tool breakdown in first-appearance order with repeats counted
+  (`2 reads, grep`), the thought count (`1 thought` / `2 thoughts`), the run's own wall time
+  (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
+  the last tool's end while live; on replay it is derived from the session's recorded timestamps
+  (assistant message start to the last finished tool or assistant message end), not the replay
+  clock, and is omitted when a legacy record carries no timing data. An aborted run also omits the
+  duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`).
+  A sub-millisecond span is never rendered as `0ms`, and expanded member tool blocks keep their own
+  `Took …` from recorded `durationMs`. Failed
+  calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
+  actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
+  the summary row (or on a pinned row) expands the run into the original member blocks in emission
+  order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
+  `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
+  toggles) survives collapse → re-expand losslessly, and a late member end event never consumes or
+  deletes prose/user content rendered after the sealed run. While a run is collapsed its member
+  blocks are not rendered into the buffer (events update the run's state and the summary/pinned
+  rows only); the first `<Tab>` materializes them from the recorded member data, and a later
+  collapse captures the expanded view so the next expand restores it directly. `pi.toggle_history_blocks()` covers runs
+  too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
+  Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader`, pinned failures in `PiToolError`,
+  pinned edit rows in `PiToolHeader` / `PiToolCall` — no new groups.
+- `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
+  block on its own rows, nothing combined.
+
+While a run is still **open** — the current turn's assistant has not sealed it — a **live activity
+row** is drawn just below the summary row, as virtual lines on it:
+
+```
+▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
+  ⠋ 󰆍 bash  git status --short --branch · 1.4s
+  ⠋ 󰟶 thinking…
+```
+
+- One row per executing tool call, oldest first: the tool's own icon and display name in
+  `PiToolHeader`, the detail string its block header shows in `PiToolCall`, and past three concurrent
+  calls a ` (+N)` on the last row in `PiToolStatus`.
+- The streaming thought gets its own row, after the calls, with the thinking icon
+  (`labels.thinking`) in `PiThinking` and a rolling tail of the text being generated in
+  `PiThinkingPreview` — or `thinking…` before text arrives. With the run open and nothing executing,
+  the row reads `working…` in `PiToolStatus`.
+- The spinner at the start of every row is `PiToolRunning`, advancing with the same `spinner` option
+  (preset and `refresh_rate`) as the statusline and running tool headers; the indent behind it is
+  `PiToolStatus`. The run's live elapsed time is appended to the first activity row (` · 1.4s`), so it
+  ticks up while a long call runs — while live, the summary row itself omits the duration.
+- Rows are capped to the window width and shortened with `…` — a tool detail from its head, the
+  thinking preview from its tail — so they fit without clipping at the edge. The budget is computed
+  with `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a
+  single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or
+  more cells wider than the window, and because virtual lines do not wrap its tail (the elapsed
+  time / ` (+N)`) may clip.
+
+Sealing the run — the turn end, a following user message, prose/system/error/compaction content,
+abort, or a breaker tool — removes the activity row and restores the static summary
+(`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
+Replayed/historical sessions never show it, and `assistant_render = "classic"` is unaffected.
+`<Tab>` keeps the activity row: it always sits below the summary row, collapsed or expanded. Because
+the row is virtual lines, the buffer holds the static summary — a yank or `:PiCopy` returns the source text
+and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
+`PiToolBorder` / `PiToolHeader`, and the activity rows use the existing `PiToolRunning`, `PiThinking`,
+`PiThinkingPreview`, `PiToolHeader`, `PiToolCall` and `PiToolStatus`.
+
+A run ends at prose, at `ask` / `todo_write`, at a direct `!` bash and at the turn end; those render
+standalone. An assistant-message boundary inside a turn does not end a run, and parallel tool calls
+of one assistant message join one run in emission order. In grouped mode an end event for an unknown
+`toolCallId` (its start was never seen) joins the open run — or opens a new run after prose or a
+sealed run — counts in the summary and expands to its own block with output, instead of becoming a
+standalone ghost row; breaker tools such as `ask` / `todo_write` stay standalone. The option is read at render time, so a switch applies to the content drawn after it —
+the history already on screen keeps its layout until it is re-rendered (a resume, a reload, a layout
+toggle).
+
 ### Thinking blocks
 
 A thinking block is a **single header line** with an inline preview of the content (truncated to the
@@ -227,6 +319,11 @@ window), `labels.thinking` at its left. While the model streams the preview roll
 it freezes to a head summary. `<Tab>` on the header expands the full text and collapses it again.
 Visibility is `show_thinking` (`true`) and `:PiToggleThinking` toggles it for the current session —
 a view setting only, nothing changes on the engine side.
+
+In the grouped layout a thinking block is a member of a [run](#assistant-runs): while the run is
+collapsed it costs one `· 1 thought` and no row of its own, and its header appears only when the run
+is expanded (still one line, still `<Tab>`-expandable). `show_thinking = false` hides the header;
+the run's thought count stays, because the model did think.
 
 ### Tool blocks
 
@@ -239,9 +336,13 @@ engine reports one.
   order the calls were issued. Completion never reorders rows: a faster, later call finishing first
   keeps its row below the earlier one. Each running call has its own spinner, and every block's
   live output, final output and footer stay inside its own header-to-footer range. A tool end whose
-  call was never started still gets its own synthesized block instead of writing under the block
-  above. A batch containing a tool declared `executionMode: "sequential"` runs sequentially (see
-  [Troubleshooting](troubleshooting.md#concurrent-tool-calls)); no setting forces either mode. Side
+  call was never started synthesizes its own block instead of writing under the block above in the
+  classic layout; in the grouped layout it joins the open run (or opens one after prose or a sealed
+  run; breaker tools like `ask` / `todo_write` stay standalone), counts in the summary and expands
+  to its block with output. Parallel calls of one assistant message are members of one run in
+  emission order, while a batch containing a tool declared `executionMode: "sequential"` runs
+  sequentially (see [Troubleshooting](troubleshooting.md#concurrent-tool-calls)); no setting
+  forces either mode. Side
   effects follow the same emission order: there is one Neovim quickfix list with global
   emission-order precedence across sessions and tabs, so a late-completing earlier search call
   (even one emitted in another tab) cannot overwrite a later-emitted call's list, and same-tick
@@ -256,9 +357,17 @@ engine reports one.
   `ls`), background-task tools, `codemode`, and anything without a dedicated renderer.
 - **Collapse thresholds** are per tool: `input_visible` / `output_visible` is how much input and
   output survives collapsing (the rest becomes `+N lines` / `…N lines`). Shipped: `bash` and the
-  search tools 1/1, `edit` and `write` unlimited/0 (the diff *is* the input), background-task tools
-  1–2 / 6–12, `codemode` 1/3. `<Tab>` toggles a block. **Never folding**: `todo_write`
-  (`always_expanded`) and the inline sub-agent tools.
+  search tools 1/1, background-task tools 1–2 / 6–12, `codemode` 1/3. `<Tab>` toggles a block.
+  **Never folding** (`always_expanded`, so no auto-collapse and no width elision either):
+  `todo_write`, `edit` and `write` — the checklist and the diff are the content — and the inline
+  sub-agent tools.
+- **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
+  the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
+  the block described above. While it executes, the run's live activity row names it with the same
+  icon and detail (`󰆍 bash  git status --short --branch`) — see [Assistant runs](#assistant-runs).
+  Concurrent calls are members of the same run in emission order; a
+  late member end updates only that run's rows and never touches content after the sealed run. With
+  `assistant_render = "classic"` every call is its own block.
 - **Colours**: ANSI SGR sequences in tool output become real highlights; the escape bytes never
   reach the buffer.
 
@@ -267,7 +376,10 @@ engine reports one.
 `turn_separator` (`true`) inserts one extra blank line between turns — whitespace only, no rule.
 `turn_stats` (`true`) appends the run's generation speed to the completion marker as inline virtual
 text: `· 12s`, or `· 12s · 58 tok/s` when a rate is measurable. A run under a second gets no
-duration unless it also has a rate, and a run with no meaningful number gets no marker.
+duration unless it also has a rate, and a run with no meaningful number gets no marker. This marker
+is the **turn's** clock; the `4s` inside a [run summary](#assistant-runs) is that run's own wall
+time, from its first member to its last finished tool.
+
 ### Startup block
 
 At the top of every conversation π² renders a startup block: what the session has loaded, grouped

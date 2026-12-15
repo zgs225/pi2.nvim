@@ -82,10 +82,12 @@ end
 describe("tool name containing newlines", function()
     before_each(function()
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "grouped"
         require("pi.ui.render")._reset()
     end)
 

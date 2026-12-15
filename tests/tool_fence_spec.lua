@@ -76,8 +76,13 @@ local function unknown_tool(h, output)
 end
 
 describe("tool output fence wrapping", function()
+    before_each(function()
+        Config.options.assistant_render = "classic"
+    end)
+
     after_each(function()
         Config.options.render = { engine = "builtin" }
+        Config.options.assistant_render = "grouped"
         Render._reset()
     end)
 

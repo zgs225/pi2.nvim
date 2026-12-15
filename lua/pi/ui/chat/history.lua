@@ -50,6 +50,12 @@
 ---@field _replaying boolean
 ---@field _cwd string? workspace cwd: base for shortening displayed tool paths and resolving them (see pi.path)
 ---@field _agent_text_start_row integer?
+---@field _agent_label_rendered boolean grouped mode: the assistant label of this turn is already on screen
+---@field _pending_agent_segment boolean grouped mode: the next content row opens a label-less assistant segment
+---@field _segment_start_row integer? grouped mode: first content row of the current assistant segment
+---@field _run pi.HistoryRun? grouped mode: the open (unsealed) run of thinking/tool events
+---@field _runs pi.HistoryRun[] grouped mode: every run rendered in this buffer (toggles, copy)
+---@field _active_thinking_run pi.HistoryRun? grouped mode: run owning the thinking block that is streaming
 ---@field _current_turn_first_agent_response_extmark_id integer?
 ---@field _current_turn_last_agent_response_extmark_id integer?
 ---@field _turn_anchors integer[] extmark ids of the user label rows, one per turn, in render order
@@ -115,16 +121,19 @@ History._stream_flush_ms = 30
 ---@field expanded_inner_extmarks? table[]
 ---@field collapsed_inner_lines? string[]
 ---@field collapsed_specs? string[]
+---@field run? pi.HistoryRun grouped mode: the run this block is a member of
+---@field run_member? pi.HistoryRunMember grouped mode: this block's member record
 
 ---@class pi.ThinkingAccum
 ---@field lines string[]
 ---@field gen integer generation of the block this accumulator belongs to
 ---@field measured boolean whether the elapsed time is a live measurement (false for replayed blocks)
----@field anchor integer
+---@field anchor? integer
 ---@field start_time number
 ---@field buf_lines integer
 ---@field virt_id? integer extmark id of the streaming thinking preview
 ---@field header_text? string rendered header text of the thinking block
+---@field member? pi.HistoryRunMember deferred member owning this accumulator
 
 ---@class pi.ThinkingBlock
 ---@field header string
@@ -133,6 +142,64 @@ History._stream_flush_ms = 30
 ---@field line_count integer
 ---@field visible boolean
 ---@field expanded? boolean
+---@field run? pi.HistoryRun grouped mode: the run this block is a member of
+
+--- One member of a run: a thinking block or a tool call, in render order.
+---@class pi.HistoryRunMember
+---@field type "thinking"|"tool"
+---@field name? string tool name (tool members)
+---@field input? table tool call arguments (tool members)
+---@field is_error? boolean tool finished as a failure
+---@field result? table tool result payload, used for the pinned failure row
+---@field started_at? number epoch ms when a replayed tool member started (feeds replay run duration)
+---@field ended_at? number epoch ms when a replayed tool member ended
+---@field id? string tool call id (tool members)
+---@field seq? integer emission sequence (tool members)
+---@field duration_ms? number tool execution time ms
+---@field finished? boolean tool end recorded
+---@field run? pi.HistoryRun owning run
+---@field thinking? { header: string, lines: string[], text: string, visible: boolean, expanded: boolean } deferred thinking content
+
+--- A maximal run of consecutive thinking/tool events (grouped render, see
+--- `assistant_render`). The buffer holds `[summary row][inner rows...]`; the
+--- inner rows are the pinned one-line view while `hidden`, and the original
+--- member blocks while expanded. `expanded_inner_lines`/`_marks` are the
+--- saved expanded view that `<Tab>` restores, captured with extmark ids so
+--- every member block keeps a working structure (`icon_extmark`,
+--- `end_extmark`, thinking `anchor`/`virt_id`, ...) across a collapse swap.
+---@class pi.HistoryRun
+---@field summary_extmark integer? zero-width extmark at col 0 of the summary row
+---@field summary_hl integer[] highlight extmark ids on the summary row
+---@field end_extmark integer? zero-width single-line extmark on the last inner row (summary row when empty)
+---@field steps integer thinking blocks + tool calls in the run
+---@field tool_names string[] tool names in call order (feeds `Tools.run_breakdown`)
+---@field thoughts integer number of thinking blocks
+---@field failed integer number of failed tool calls
+---@field t0 number? hrtime seconds of the first member (live runs only; nil for replay)
+---@field replay? boolean true for a replayed run: timing derives from assistant message bounds, never hrtime
+---@field start_ms? number earliest epoch ms assistant-message start observed on a replay run
+---@field end_ms? number latest epoch ms assistant-message end observed on a replay run
+---@field elapsed_ms number run wall time so far, milliseconds
+---@field aborted? boolean true when the run was closed by an abort (duration omitted)
+---@field members pi.HistoryRunMember[]
+---@field expanded boolean the member blocks are the visible state
+---@field hidden boolean the pinned view currently occupies the inner rows
+---@field sealed boolean no further members can join this run
+---@field expanded_inner_lines string[]? saved full inner rows
+---@field expanded_inner_marks table[]? saved inner extmarks, with ids, rows relative to the first inner row
+---@field collapsed_inner_lines string[]? pinned rows currently rendered
+---@field has_snapshot? boolean the saved expanded view is valid (captured or materialized)
+---@field active_thinking? boolean live grouped run: a thinking block is streaming right now
+---@field active_tools? table<string, pi.HistoryRunActiveTool> live grouped run: calls executing right now, keyed by tool_call_id
+---@field live_lines? integer extmark id of the live activity `virt_lines` below the summary row
+---@field live_key? string last activity text drawn, so an identical redraw is skipped
+
+--- One executing tool call of a live run, as the live activity row names it.
+---@class pi.HistoryRunActiveTool
+---@field name string tool name
+---@field display_name? string flattened display name (same string the tool's own block header shows)
+---@field detail? string flattened argument detail (the same string the inline row shows)
+---@field seq integer emission sequence; rows are ordered oldest-first
 
 ---@class pi.CompactionBlock
 ---@field summary string
@@ -167,7 +234,7 @@ History._stream_flush_ms = 30
 
 --- What the cursor (or a `:PiCopy` range) resolves to.
 ---@class pi.CopyTarget
----@field kind "user"|"assistant"|"tool"|"thinking"|"compaction"|"messages"
+---@field kind "user"|"assistant"|"tool"|"thinking"|"compaction"|"run"|"messages"
 ---@field text string source text (markdown for messages, body for a tool block)
 ---@field start_row integer 0-indexed first buffer row of the target
 ---@field end_row integer 0-indexed last buffer row of the target (inclusive)
@@ -191,6 +258,9 @@ local Text = require("pi.ui.chat.text")
 local Mentions = require("pi.ui.chat.mentions")
 
 local ns = vim.api.nvim_create_namespace("pi-chat")
+
+--- Monotonic scratch buffer/tab id for deferred run materialization.
+local scratch_seq = 0
 
 -- Turn anchors get their own namespace on purpose: `ns` is cleared by row range
 -- throughout the render code (tool-block expand/collapse, live updates, footer
@@ -243,6 +313,82 @@ local function format_number(value)
         if count == 0 then
             return formatted
         end
+    end
+end
+
+--- Extmark details copied across a collapse swap. Extmark ids are excluded on
+--- purpose: the caller re-applies them explicitly.
+local CAPTURE_OPTS_KEYS = {
+    "hl_group",
+    "virt_text",
+    "virt_text_pos",
+    "virt_text_win_col",
+    "hl_mode",
+    "priority",
+    "end_col",
+    "line_hl_group",
+    "hl_eol",
+    -- Gravity decides whether an anchor stays put when text is inserted AT its
+    -- position. A restored thinking anchor without it drifts to the end of a
+    -- member block that grows in place, so its next collapse targets the wrong
+    -- rows.
+    "right_gravity",
+    "end_right_gravity",
+    "virt_lines",
+    "virt_lines_above",
+    "sign_text",
+    "sign_hl_group",
+    "conceal",
+    "spell",
+}
+
+--- Capture extmarks in a row range KEEPING their ids (rows relative to
+--- start_row). The run collapse swap restores these with the same ids, so
+--- every member block's saved anchors stay addressable.
+---@param buf integer
+---@param ns_id integer
+---@param start_row integer 0-indexed inclusive
+---@param end_row integer 0-indexed inclusive
+---@return table[]
+local function capture_marks_with_ids(buf, ns_id, start_row, end_row)
+    if end_row < start_row then
+        return {}
+    end
+    local marks = vim.api.nvim_buf_get_extmarks(buf, ns_id, { start_row, 0 }, { end_row, -1 }, { details = true })
+    local result = {}
+    for _, m in ipairs(marks) do
+        local details = m[4] or {}
+        local opts = {}
+        for _, key in ipairs(CAPTURE_OPTS_KEYS) do
+            if details[key] ~= nil then
+                opts[key] = details[key]
+            end
+        end
+        if details.end_row then
+            opts.end_row = details.end_row - start_row -- relative
+        end
+        result[#result + 1] = { id = m[1], row = m[2] - start_row, col = m[3], opts = opts }
+    end
+    return result
+end
+
+--- Restore marks captured by `capture_marks_with_ids`, offset by base_row and
+--- recreated under their original ids (pcall: a dead id must not abort the
+--- whole restore).
+---@param buf integer
+---@param ns_id integer
+---@param base_row integer 0-indexed
+---@param saved table[]
+local function restore_marks_with_ids(buf, ns_id, base_row, saved)
+    for _, em in ipairs(saved or {}) do
+        local opts = vim.deepcopy(em.opts)
+        if opts.end_row then
+            opts.end_row = base_row + opts.end_row
+        end
+        if em.id then
+            opts.id = em.id
+        end
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns_id, base_row + em.row, em.col, opts)
     end
 end
 
@@ -618,6 +764,12 @@ function History.new(tab)
     self._status_virt_line_count = 0
     self._replaying = false
     self._agent_text_start_row = nil
+    self._agent_label_rendered = false
+    self._pending_agent_segment = false
+    self._segment_start_row = nil
+    self._run = nil
+    self._runs = {}
+    self._active_thinking_run = nil
     self._current_turn_first_agent_response_extmark_id = nil
     self._current_turn_last_agent_response_extmark_id = nil
     self._turn_anchors = {}
@@ -989,6 +1141,13 @@ function History:_pick_spinner()
     self._spinner_rate = s.refresh_rate
 end
 
+--- Whether assistant messages render in the grouped (quiet) layout. Read at
+--- call time: the option may change between turns.
+---@return boolean
+function History:_grouped()
+    return Config.options.assistant_render ~= "classic"
+end
+
 -- Display width of a pending-row preview. A hard cap in DISPLAY COLUMNS, not
 -- bytes: cutting at a byte offset splits a multi-byte character and the buffer
 -- then shows mojibake (`<e8><ae>…`) for the rest of the session. `Text.thinking_head`
@@ -1125,6 +1284,1051 @@ function History:_content_end_row()
         end
     end
     return vim.api.nvim_buf_line_count(self._buf) - 1
+end
+
+--- Open the assistant segment of a grouped-mode message that rendered no
+--- label: registers the entry and the turn's response anchor at `row`, which
+--- is the segment's first content row. A no-op unless a segment is pending
+--- (only grouped mode sets that flag), so classic output is untouched.
+---@param row integer 0-indexed candidate content row
+function History:_open_agent_segment(row)
+    if not self._pending_agent_segment then
+        return
+    end
+    self._pending_agent_segment = false
+    row = math.min(math.max(0, row), math.max(0, vim.api.nvim_buf_line_count(self._buf) - 1))
+    self:_register_entry("assistant", row)
+    local response_extmark_id = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
+    if not self._current_turn_first_agent_response_extmark_id then
+        self._current_turn_first_agent_response_extmark_id = response_extmark_id
+    end
+    self._current_turn_last_agent_response_extmark_id = response_extmark_id
+end
+
+-- ---------------------------------------------------------------------------
+-- Grouped render: runs of consecutive thinking/tool events
+--
+-- A run is one summary row plus an inner region. While `hidden`, the inner
+-- region is a pinned one-line view (failed calls, edit/write diffstats);
+-- `<Tab>` on the summary or a pinned row swaps in the original member blocks
+-- (`expanded_inner_lines`/`_marks`), captured with extmark ids so every member
+-- keeps a working structure. All of it is gated on `_grouped()` - the classic
+-- layout never opens a run.
+-- ---------------------------------------------------------------------------
+
+--- Tools that never join a run: they render standalone, exactly as classic.
+--- `edit`/`write` are always_expanded renderers but are run MEMBERS with a
+--- pinned row, so they are deliberately absent here.
+---@param tool_name string
+---@return boolean
+local function is_run_breaker(tool_name)
+    return tool_name == "ask" or tool_name == "todo_write"
+end
+
+--- Format a run's wall time the way tool durations read: `320ms`, `1.2s`.
+---@param ms number
+---@return string? text nil for a zero/unknown/sub-millisecond duration
+local function format_run_duration(ms)
+    if not (type(ms) == "number" and ms >= 1 and math.floor(ms) >= 1) then
+        return nil
+    end
+    if ms < 1000 then
+        return string.format("%dms", math.floor(ms))
+    end
+    local text = string.format("%.1fs", ms / 1000)
+    return (text:gsub("%.0s$", "s"))
+end
+
+--- Live elapsed wall time of an open run, from its own monotonic start.
+---
+--- `run.elapsed_ms` is only refreshed when a member ends, so it freezes while a
+--- long call runs; the animated tail needs the value as of this tick. Replay
+--- runs have no hrtime start and fall back to the recorded span.
+---@param run pi.HistoryRun
+---@return number ms
+local function run_live_elapsed_ms(run)
+    if type(run.t0) ~= "number" then
+        return run.elapsed_ms or 0
+    end
+    -- Floor at 1ms: the live clock names a real duration from the first paint
+    -- (format_run_duration omits 0ms), independent of how fast the first
+    -- event landed.
+    return math.max(1, (vim.uv.hrtime() / 1e9 - run.t0) * 1000)
+end
+
+---@param self pi.ChatHistory
+---@param run pi.HistoryRun
+---@param row integer
+local function set_single_line_extmark(self, run, row)
+    row = math.min(math.max(0, row), math.max(0, vim.api.nvim_buf_line_count(self._buf) - 1))
+    -- Gravity right: a member block that rewrites its rows in place (delete +
+    -- insert at the run's footer row) must carry the footer to the new bottom of
+    -- the region, not leave it stranded at the insertion point.
+    if run.end_extmark then
+        local ok = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, 0, { id = run.end_extmark })
+        if ok then
+            return
+        end
+    end
+    run.end_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
+end
+
+--- Row of the run's summary line, or nil when the run is gone.
+---@param run pi.HistoryRun
+---@return integer?
+function History:_run_summary_row(run)
+    if not run.summary_extmark then
+        return nil
+    end
+    local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, run.summary_extmark, {})
+    return pos and pos[1] or nil
+end
+
+--- Bounded last inner row of a visible (expanded) run.
+---
+--- A sealed run uses its right-gravity end anchor: inserts/deletes inside the
+--- member blocks move the anchor, while trailing content after the run stays
+--- outside. An open run can still append new member rows at the buffer end,
+--- so its region reaches the content end (the run is always the tail content
+--- while open).
+---@param run pi.HistoryRun
+---@return integer? row inclusive last inner row
+function History:_run_visible_end_row(run)
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return nil
+    end
+    if not run.sealed and self._run == run then
+        return math.max(summary_row, self:_content_end_row())
+    end
+    if run.end_extmark then
+        local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, run.end_extmark, {})
+        local row = pos and pos[1] or nil
+        if row then
+            row = math.max(row, summary_row)
+            return math.min(row, math.max(0, vim.api.nvim_buf_line_count(self._buf) - 1))
+        end
+    end
+    local count = #(run.expanded_inner_lines or {})
+    if count > 0 then
+        return summary_row + count
+    end
+    return summary_row
+end
+
+--- Row of the run's last inner row (the summary row when the inner is empty).
+---
+--- While collapsed this is derived from the pinned rows we wrote, so trailing
+--- content never extends the range. While expanded it is the bounded visible
+--- end row tracked by the run's end anchor.
+---@param run pi.HistoryRun
+---@return integer? row
+function History:_run_end_row(run)
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return nil
+    end
+    if run.hidden then
+        local count = #(run.collapsed_inner_lines or {})
+        if count > 0 then
+            return summary_row + count
+        end
+        return summary_row
+    end
+    return self:_run_visible_end_row(run) or summary_row
+end
+
+--- Whether `run` is the open run of a live turn: the only summary row that
+--- animates. Grouped mode only; a replayed (resumed/historical) run must never
+--- animate, and an aborted run is already frozen for deterministic output.
+---@param run pi.HistoryRun
+---@return boolean
+function History:_run_is_live(run)
+    return self:_grouped() and not run.sealed and not run.replay and not run.aborted and self._run == run
+end
+
+--- Text of the run summary row.
+--- @param run pi.HistoryRun
+--- @return string
+function History:_run_summary_text(run)
+    local labels = Config.options.labels
+    local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
+    local parts = { run.steps .. (run.steps == 1 and " step" or " steps") }
+    local breakdown = Tools.run_breakdown(run.tool_names)
+    if breakdown ~= "" then
+        parts[#parts + 1] = breakdown
+    end
+    if run.thoughts > 0 then
+        parts[#parts + 1] = run.thoughts .. (run.thoughts == 1 and " thought" or " thoughts")
+    end
+    -- A live run leaves the duration to the animated tail (`_run_sync_live`),
+    -- which ticks it. The sealed row keeps it here, where it has always been.
+    if not run.aborted and not self:_run_is_live(run) then
+        local duration = format_run_duration(run.elapsed_ms)
+        if duration then
+            parts[#parts + 1] = duration
+        end
+    end
+    if run.failed > 0 then
+        parts[#parts + 1] = run.failed .. " failed"
+    end
+    return fold .. labels.thinking .. " " .. table.concat(parts, " · ")
+end
+
+--- Rewrite the summary row (text + highlights) from the run's current stats.
+---@param run pi.HistoryRun
+function History:_run_render_summary(run)
+    local row = self:_run_summary_row(run)
+    if not row then
+        return
+    end
+    local text = self:_run_summary_text(run)
+    local cur = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
+    if cur == text and #(run.summary_hl or {}) >= 2 then
+        -- Same text and the two highlight spans are still attached: the common
+        -- per-event case (stats unchanged) skips the del+set churn entirely. A
+        -- fold toggle changes the text, so it never lands here.
+        self:_run_sync_live(run)
+        return
+    end
+    if cur ~= text then
+        -- set_text, not set_lines: replacing the row would move the summary
+        -- extmark (gravity right follows the inserted line) and every later
+        -- re-render would then land one row lower.
+        self:_with_modifiable(function()
+            vim.api.nvim_buf_set_text(self._buf, row, 0, row, #cur, { text })
+        end)
+    end
+    local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
+    run.summary_hl = run.summary_hl or {}
+    local ranges = {
+        { 0, #fold, "PiToolBorder" },
+        { #fold, #text, "PiToolHeader" },
+    }
+    for i, range in ipairs(ranges) do
+        local ok, id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, range[1], {
+            id = run.summary_hl[i],
+            end_col = range[2],
+            hl_group = range[3],
+        })
+        if ok then
+            run.summary_hl[i] = id
+        end
+    end
+    self:_run_sync_live(run)
+end
+
+--- Display rows the live activity row may use for executing calls; further
+--- parallel calls collapse into ` (+N)` on the last row.
+local LIVE_ACTIVITY_ROWS = 3
+
+--- Chunks of the live activity row of an open run: one line per executing call
+--- (oldest first, with the tool's own icon and the same display name/detail its
+--- block header shows), then the streaming thought with a rolling tail of its
+--- text, or `working…` while the run waits for the model.
+---
+--- Buffer-free: it runs on an animation tick, so it reads nothing beyond the run
+--- itself and the thinking accumulator (and that only for the rolling tail).
+---@param run pi.HistoryRun
+---@return { [1]: string, [2]: string }[][] virt_lines chunk lists
+function History:_run_live_virt_lines(run)
+    local indent = Tools.GLYPHS.INDENT
+    local width = math.max(12, self:_history_width() - 1)
+    local frames = self._spinner_frames or {}
+    local spin = (frames[self._spinner_index] or "") .. " "
+    local activity = Tools.run_live_activity(run.active_thinking, run.active_tools)
+    if run.active_thinking and self._thinking_accum then
+        -- The newest lines of the streaming thought, flattened: a rolling tail
+        -- of what the model is saying right now beats the first words.
+        local lines = self._thinking_accum.lines or {}
+        local tail = {}
+        for i = math.max(1, #lines - 2), #lines do
+            tail[#tail + 1] = lines[i]
+        end
+        local preview = Text.thinking_flat(tail)
+        for _, act in ipairs(activity) do
+            if act.kind == "thinking" then
+                act.preview = preview
+            end
+        end
+    end
+    local duration = format_run_duration(run_live_elapsed_ms(run))
+    local out = {}
+    local function new_line()
+        local chunks = { { indent, "PiToolStatus" }, { spin, "PiToolRunning" } }
+        return chunks, vim.fn.strdisplaywidth(indent) + vim.fn.strdisplaywidth(spin)
+    end
+    --- Append `text` when it fits the window; the under-cap slice is the HEAD
+    --- for an argument detail and the TAIL for streaming thought (`tail_mode`).
+    local function add(chunks, used, text, hl, tail_mode)
+        if type(text) ~= "string" or text == "" then
+            return used
+        end
+        local room = width - used
+        if room <= 1 then
+            return used
+        end
+        if vim.fn.strdisplaywidth(text) > room then
+            text = tail_mode and Text.thinking_tail(text, room) or Text.thinking_head(text, room)
+        end
+        chunks[#chunks + 1] = { text, hl }
+        return used + vim.fn.strdisplaywidth(text)
+    end
+    if #activity == 0 then
+        local chunks, used = new_line()
+        used = add(chunks, used, "working…", "PiToolStatus")
+        add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
+        return { chunks }
+    end
+    local limit = math.min(#activity, LIVE_ACTIVITY_ROWS)
+    for i = 1, limit do
+        local act = activity[i]
+        local chunks, used = new_line()
+        if act.kind == "thinking" then
+            used = add(chunks, used, (act.icon or "") .. " ", "PiThinking")
+            if act.preview and act.preview ~= "" then
+                used = add(chunks, used, act.preview, "PiThinkingPreview", true)
+            else
+                used = add(chunks, used, "thinking…", "PiThinkingPreview")
+            end
+        else
+            used = add(chunks, used, (act.icon or "") .. " ", "PiToolHeader")
+            used = add(chunks, used, act.name or "", "PiToolHeader")
+            if act.detail and act.detail ~= "" then
+                used = add(chunks, used, "  ", "PiToolStatus")
+                used = add(chunks, used, act.detail, "PiToolCall")
+            end
+        end
+        if i == limit and #activity > limit then
+            used = add(chunks, used, " (+" .. (#activity - limit) .. ")", "PiToolStatus")
+        end
+        if i == 1 then
+            add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
+        end
+        out[#out + 1] = chunks
+    end
+    return out
+end
+
+--- Draw (or remove) the live activity row of an open run.
+---
+--- One extmark carrying `virt_lines` below the summary row, re-set on every
+--- spinner tick: a tick never rewrites or inserts buffer text, so a streaming
+--- turn's pinned/expanded view stays byte-identical (the collapsed view takes no
+--- live update), copy keeps returning source text, the cursor is never
+--- displaced, and 12 frames a second cost no undo entry, no `changedtick` bump
+--- and no `modifiable` toggle. The row's own text is rebuilt by
+--- `_run_render_summary` on structural events only.
+---
+--- Idempotent: it re-anchors the mark (a summary rewrite moves every mark on the
+--- row) and skips the write when the rendered text did not change.
+---@param run pi.HistoryRun
+function History:_run_sync_live(run)
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return
+    end
+    local function drop()
+        if run.live_lines then
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, run.live_lines)
+            run.live_lines = nil
+        end
+        run.live_key = nil
+    end
+    local row = self:_run_summary_row(run)
+    if not row or not self:_run_is_live(run) then
+        drop()
+        return
+    end
+    local virt_lines = self:_run_live_virt_lines(run)
+    local texts = {}
+    for _, chunks in ipairs(virt_lines) do
+        local parts = {}
+        for _, chunk in ipairs(chunks) do
+            parts[#parts + 1] = chunk[1]
+        end
+        texts[#texts + 1] = table.concat(parts)
+    end
+    local key = table.concat(texts, "\n")
+    if run.live_lines and key == run.live_key then
+        return
+    end
+    local ok, id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, row, 0, {
+        id = run.live_lines,
+        virt_lines = virt_lines,
+        virt_lines_above = false,
+        priority = 60,
+    })
+    if ok then
+        run.live_lines = id
+        run.live_key = key
+    end
+end
+
+--- The pinned (collapsed) view of a run: one row per failed call and per
+--- edit/write, then a trailing blank row.
+---@param run pi.HistoryRun
+---@return string[] lines 0-indexed rows relative to the first inner row
+---@return { row: integer, col: integer, end_col: integer, hl_group: string }[] marks
+function History:_run_build_pinned(run)
+    local labels = Config.options.labels
+    local indent = Tools.GLYPHS.INDENT
+    local lines, marks = {}, {}
+    for _, member in ipairs(run.members) do
+        local name = member.name or ""
+        if member.type == "tool" and name ~= "" then
+            local icon = Tools.get_tool_icon(name)
+            if member.is_error then
+                local detail = Tools.tool_row_detail(name, member.input) or ""
+                local err = Tools.tool_error_summary(name, member.result, true, member.input)
+                    or Tools.resolve_status(member.result, true)
+                local line = indent .. labels.tool_failure .. " " .. icon .. " " .. name
+                if detail ~= "" then
+                    line = line .. "  " .. detail
+                end
+                line = line .. " — " .. err
+                lines[#lines + 1] = line
+                marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolError" }
+            elseif name == "edit" or name == "write" then
+                local diffstat = Tools.edit_diffstat(name, member.input)
+                if diffstat then
+                    local display_name = Tools.flatten_line(Tools.tool_display_name(name, member.input))
+                    local detail = Tools.tool_row_detail(name, member.input)
+                    local line = indent .. icon .. " " .. display_name
+                    local name_end = #line
+                    if detail and detail ~= "" then
+                        line = line .. "  " .. detail
+                    end
+                    line = line .. "  " .. diffstat
+                    lines[#lines + 1] = line
+                    marks[#marks + 1] =
+                        { row = #lines - 1, col = #indent, end_col = name_end, hl_group = "PiToolHeader" }
+                    if #line > name_end then
+                        marks[#marks + 1] =
+                            { row = #lines - 1, col = name_end, end_col = #line, hl_group = "PiToolCall" }
+                    end
+                end
+            end
+        end
+    end
+    lines[#lines + 1] = ""
+    return lines, marks
+end
+
+--- Open (or return) the run that is currently collecting members. Appends the
+--- summary row after exactly one blank line.
+---@param opts? { replay?: boolean }
+---@return pi.HistoryRun
+function History:_run_open(opts)
+    local open = self._run
+    if open and not open.sealed then
+        return open
+    end
+    local replay = opts ~= nil and opts.replay == true
+    local t0
+    if not replay then
+        t0 = vim.uv.hrtime() / 1e9
+    end
+    local expanded_startup = self._blocks_expanded
+    ---@type pi.HistoryRun
+    local run = {
+        summary_hl = {},
+        steps = 0,
+        tool_names = {},
+        thoughts = 0,
+        failed = 0,
+        t0 = t0,
+        replay = replay or nil,
+        elapsed_ms = 0,
+        members = {},
+        expanded = expanded_startup,
+        hidden = not expanded_startup,
+        sealed = false,
+        expanded_inner_lines = {},
+        expanded_inner_marks = {},
+        collapsed_inner_lines = {},
+        active_tools = {},
+    }
+    -- Set before the summary text is built: an open live run's row omits the
+    -- duration (the animated tail ticks it), and `_run_is_live` reads identity.
+    self._run = run
+    local last_row = self:_content_end_row()
+    local cur = vim.api.nvim_buf_get_lines(self._buf, last_row, last_row + 1, false)[1] or ""
+    local summary_text = self:_run_summary_text(run)
+    local lines = cur == "" and { summary_text } or { "", summary_text }
+    local start = self:_append_lines(lines)
+    local row = lines[1] == "" and start + 1 or start
+    run.summary_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
+    self._runs[#self._runs + 1] = run
+    self._last_was_inline = false
+    self:_run_render_summary(run)
+    -- Ensure the collapsed view starts with its pinned rows (at least the
+    -- trailing blank), matching the geometry every later refresh builds on.
+    if run.hidden then
+        self:_run_refresh_pinned(run)
+    end
+    -- The summary row opens the label-less assistant segment of this message.
+    self:_open_agent_segment(row)
+    if not self._agent_text_start_row then
+        self._agent_text_start_row = row
+    end
+    if not self._segment_start_row then
+        self._segment_start_row = row
+    end
+    -- An open run animates its summary row even when no tool block and no
+    -- status text hold the timer (pure thinking, or the model round-trip).
+    self:_sync_spinner_timer()
+    return run
+end
+
+--- Record replayed timing bounds (assistant message epoch ms) on a replay
+--- run: keep the earliest start and latest end, derive the duration from them,
+--- and refresh the summary row. Never touches hrtime.
+---@param run pi.HistoryRun
+---@param started_at? number epoch ms when the member's assistant message started
+---@param ended_at? number epoch ms when the member's assistant message ended
+function History:_run_note_replay_timing(run, started_at, ended_at)
+    if type(started_at) == "number" then
+        run.start_ms = math.min(run.start_ms or started_at, started_at)
+    end
+    if type(ended_at) == "number" then
+        run.end_ms = math.max(run.end_ms or ended_at, ended_at)
+    end
+    if run.aborted then
+        run.elapsed_ms = 0
+    elseif run.start_ms and run.end_ms and run.end_ms > run.start_ms then
+        run.elapsed_ms = run.end_ms - run.start_ms
+    else
+        run.elapsed_ms = 0
+    end
+    self:_run_render_summary(run)
+end
+
+--- Capture the run's full inner rows + marks and refresh the summary.
+---
+--- The captured range is bounded to the run's own inner rows: an open run is
+--- still the tail content and reaches the content end, while a sealed run uses
+--- its tracked end anchor so trailing content after the run is never swept
+--- into the expanded snapshot. The run's own end/summary marks are excluded
+--- from the saved marks (they are bookkeeping, not member structure).
+---@param run pi.HistoryRun
+---@param no_append? boolean capture the current rows without appending a trailing blank
+---@return boolean captured
+function History:_run_capture(run, no_append)
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return false
+    end
+    local inner_start = summary_row + 1
+    local end_row
+    if not run.sealed and self._run == run then
+        end_row = self:_content_end_row()
+        local last_line
+        if end_row >= inner_start and end_row < vim.api.nvim_buf_line_count(self._buf) then
+            last_line = vim.api.nvim_buf_get_lines(self._buf, end_row, end_row + 1, false)[1] or ""
+        end
+        if not no_append and (not last_line or last_line ~= "") then
+            -- Both inner views end with a trailing blank row (block footer rhythm).
+            end_row = self:_append_lines({ "" })
+        end
+        if end_row < inner_start then
+            end_row = inner_start
+        end
+    else
+        end_row = self:_run_visible_end_row(run) or summary_row
+    end
+    local lines, marks = {}, {}
+    if end_row >= inner_start then
+        lines = vim.api.nvim_buf_get_lines(self._buf, inner_start, end_row + 1, false)
+        local excluded = {}
+        if run.end_extmark then
+            excluded[run.end_extmark] = true
+        end
+        if run.summary_extmark then
+            excluded[run.summary_extmark] = true
+        end
+        for _, id in ipairs(run.summary_hl or {}) do
+            excluded[id] = true
+        end
+        for _, em in ipairs(capture_marks_with_ids(self._buf, ns, inner_start, end_row)) do
+            if not excluded[em.id] then
+                marks[#marks + 1] = em
+            end
+        end
+    end
+    run.expanded_inner_lines = lines
+    run.expanded_inner_marks = marks
+    run.has_snapshot = true
+    set_single_line_extmark(self, run, end_row)
+    run.hidden = false
+    self:_run_render_summary(run)
+    return true
+end
+
+--- Refresh a run's saved expanded snapshot when its members are visible.
+--- No-op: the expanded view lives in the buffer, and collapse captures it
+--- fresh. Capturing on every live update was O(run rows x marks) per event.
+---@param run pi.HistoryRun?
+function History:_run_refresh_expanded(run)
+    if not run then
+        return
+    end
+end
+
+--- Refresh the saved expanded snapshot of a tool block's run after an in-run
+--- mutation (live update, auto-collapse, or member <Tab> toggle).
+---@param block pi.ToolBlock
+function History:_refresh_tool_run_snapshot(block)
+    if not block or not block.run then
+        return
+    end
+    self:_run_refresh_expanded(block.run)
+end
+
+--- Replace the run's inner rows with the pinned view.
+---@param run pi.HistoryRun
+---@param skip_capture? boolean the caller already refreshed the expanded snapshot
+function History:_run_hide(run, skip_capture)
+    if run.hidden then
+        return
+    end
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return
+    end
+    -- Snapshot the current visible expanded view first: member updates and
+    -- member-block toggles that happened while the run was expanded must
+    -- survive collapse -> re-expand. Callers that just captured the run
+    -- (`_with_run`, `_run_seal`) skip this second, identical read.
+    if not skip_capture then
+        -- Snapshot the exact visible rows, without appending a synthetic
+        -- trailing blank the buffer does not have.
+        self:_run_capture(run, true)
+    end
+    local end_row = self:_run_end_row(run) or summary_row
+    local inner_start = summary_row + 1
+    local pinned, marks = self:_run_build_pinned(run)
+    vim.api.nvim_buf_clear_namespace(self._buf, ns, inner_start, end_row + 1)
+    self:_with_modifiable(function()
+        vim.api.nvim_buf_set_lines(self._buf, inner_start, end_row + 1, false, pinned)
+        for _, m in ipairs(marks) do
+            vim.api.nvim_buf_set_extmark(self._buf, ns, inner_start + m.row, m.col, {
+                end_col = m.end_col,
+                hl_group = m.hl_group,
+            })
+        end
+    end)
+    run.collapsed_inner_lines = pinned
+    set_single_line_extmark(self, run, inner_start + #pinned - 1)
+    run.hidden = true
+    run.expanded = false
+    self:_run_render_summary(run)
+    self._needs_breathing_line = true
+end
+
+--- Whether a run is currently collapsed and should defer member rendering.
+---@param run pi.HistoryRun?
+---@return boolean
+function History:_run_defers_render(run)
+    return self:_grouped() and run ~= nil and run.hidden and not run.expanded
+end
+
+--- Refresh the collapsed pinned rows after a member changed them (failure,
+--- edit/write diffstat). Cheap when unchanged.
+---@param run pi.HistoryRun
+function History:_run_refresh_pinned(run)
+    if not run.hidden or run.expanded then
+        return
+    end
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return
+    end
+    local pinned, marks = self:_run_build_pinned(run)
+    local old = run.collapsed_inner_lines or {}
+    if #old == #pinned then
+        local same = true
+        for i = 1, #pinned do
+            if old[i] ~= pinned[i] then
+                same = false
+                break
+            end
+        end
+        if same then
+            return
+        end
+    end
+    local inner_start = summary_row + 1
+    vim.api.nvim_buf_clear_namespace(self._buf, ns, inner_start, inner_start + #old)
+    self:_with_modifiable(function()
+        vim.api.nvim_buf_set_lines(self._buf, inner_start, inner_start + #old, false, pinned)
+        for _, m in ipairs(marks) do
+            vim.api.nvim_buf_set_extmark(self._buf, ns, inner_start + m.row, m.col, {
+                end_col = m.end_col,
+                hl_group = m.hl_group,
+            })
+        end
+    end)
+    run.collapsed_inner_lines = pinned
+    set_single_line_extmark(self, run, inner_start + #pinned - 1)
+end
+
+--- Re-render a run's members in an isolated classic History buffer (scratch),
+--- returning the rendered rows and marks so a collapsed run is materialized
+--- only when the user expands it.
+---@param run pi.HistoryRun
+---@return { lines: string[], marks: table[], tool_blocks: table, thinking_blocks: table[] }
+function History:_run_scratch_replay(run)
+    local saved_render = Config.options.assistant_render
+    local saved_schedule = vim.schedule
+    local queue = {}
+    local draining = false
+    local function drain()
+        if draining then
+            return
+        end
+        draining = true
+        while #queue > 0 do
+            local callback = table.remove(queue, 1)
+            callback()
+        end
+        draining = false
+    end
+    vim.schedule = function(callback)
+        queue[#queue + 1] = callback
+    end
+    Config.options.assistant_render = "classic"
+    scratch_seq = scratch_seq + 1
+    local created, scratch = pcall(History.new, "grouped-scratch-" .. tostring(scratch_seq))
+    local result = { lines = {}, marks = {}, tool_blocks = {}, thinking_blocks = {} }
+    local ok_run, err = true, nil
+    if created and scratch then
+        scratch._win = self._win
+        scratch._cwd = self._cwd
+        scratch._show_thinking = self._show_thinking
+        scratch._blocks_expanded = self._blocks_expanded
+        scratch._replaying = true
+        ok_run, err = pcall(function()
+            for _, member in ipairs(run.members) do
+                if member.type == "thinking" then
+                    scratch:on_thinking_start({ replay = true, unmeasured = true })
+                    drain()
+                    local thought = member.thinking
+                    local text = thought and (thought.text or table.concat(thought.lines or {}, "\n")) or ""
+                    if text ~= "" then
+                        scratch:on_thinking_delta(text)
+                        drain()
+                    end
+                    scratch:on_thinking_end()
+                    drain()
+                    if thought and thought.header and thought.header ~= "Thought" then
+                        local block = scratch._thinking_blocks[#scratch._thinking_blocks]
+                        if block and block.visible then
+                            local pos = vim.api.nvim_buf_get_extmark_by_id(scratch._buf, ns, block.anchor, {})
+                            local header_row = pos and pos[1] and (pos[1] + 1) or nil
+                            if header_row then
+                                local label = Config.options.labels.thinking
+                                scratch:_with_modifiable(function()
+                                    vim.api.nvim_buf_set_lines(
+                                        scratch._buf,
+                                        header_row,
+                                        header_row + 1,
+                                        false,
+                                        { label .. " " .. thought.header }
+                                    )
+                                    vim.api.nvim_buf_set_extmark(scratch._buf, ns, header_row, 0, {
+                                        end_col = #label + 1 + #thought.header,
+                                        hl_group = "PiThinking",
+                                    })
+                                end)
+                                block.header = thought.header
+                            end
+                        end
+                    end
+                elseif member.type == "tool" then
+                    local id = member.id or ("run-member-" .. tostring(#result.tool_blocks))
+                    scratch:on_tool_start(member.name, id, member.input, {
+                        replay = true,
+                        started_at = member.started_at,
+                    })
+                    drain()
+                    if member.finished then
+                        scratch:on_tool_end(member.name, id, member.result, member.is_error, {
+                            replay = true,
+                            started_at = member.started_at,
+                            ended_at = member.ended_at,
+                        })
+                        drain()
+                    end
+                end
+            end
+        end)
+        if ok_run then
+            local last = vim.api.nvim_buf_line_count(scratch._buf) - 1
+            result.lines = vim.api.nvim_buf_get_lines(scratch._buf, 0, last + 1, false)
+            result.marks = capture_marks_with_ids(scratch._buf, ns, 0, last)
+            for id, block in pairs(scratch._tool_blocks) do
+                result.tool_blocks[id] = block
+            end
+            result.thinking_blocks = scratch._thinking_blocks
+        end
+        if scratch._spinner_timer then
+            pcall(function()
+                scratch._spinner_timer:stop()
+            end)
+        end
+        pcall(vim.api.nvim_buf_delete, scratch._buf, { force = true })
+    end
+    vim.schedule = saved_schedule
+    Config.options.assistant_render = saved_render
+    if not created or not ok_run then
+        error(err or "grouped scratch replay failed")
+    end
+    return result
+end
+
+--- Materialize a collapsed run from its member records: render the member
+--- blocks in a scratch buffer, splice the rows + marks into the run's inner
+--- region, and transfer the block records so toggles/live updates keep working.
+---@param run pi.HistoryRun
+---@return boolean
+function History:_run_materialize(run)
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return false
+    end
+    local inner_start = summary_row + 1
+    local old = run.collapsed_inner_lines or {}
+    local replay = { lines = {}, marks = {}, tool_blocks = {}, thinking_blocks = {} }
+    if #run.members > 0 then
+        replay = self:_run_scratch_replay(run)
+    end
+    local lines = replay.lines or {}
+    -- Both inner views end with a trailing blank row (block footer rhythm).
+    -- Recreate it when the scratch replay ended on real content (e.g. a tool
+    -- that has started but not ended, or an error footer).
+    if #lines > 0 and lines[#lines] ~= "" then
+        local copy = {}
+        for i = 1, #lines do
+            copy[i] = lines[i]
+        end
+        copy[#copy + 1] = ""
+        lines = copy
+    end
+    run.end_extmark = nil
+    vim.api.nvim_buf_clear_namespace(self._buf, ns, inner_start, inner_start + #old)
+    -- Recreate the scratch marks with FRESH ids in this buffer and remap every
+    -- block reference: reusing the scratch ids would overwrite real marks that
+    -- happen to share the same numeric id (ids are per-buffer, so a scratch
+    -- buffer always starts at 1).
+    local id_map = {}
+    local new_marks = {}
+    self:_with_modifiable(function()
+        vim.api.nvim_buf_set_lines(self._buf, inner_start, inner_start + #old, false, lines)
+        for _, em in ipairs(replay.marks) do
+            local opts = vim.deepcopy(em.opts or {})
+            if opts.end_row then
+                opts.end_row = inner_start + opts.end_row
+            end
+            opts.id = nil
+            local ok, new_id = pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, inner_start + em.row, em.col, opts)
+            if ok then
+                if em.id then
+                    id_map[em.id] = new_id
+                end
+                new_marks[#new_marks + 1] = { id = new_id, row = em.row, col = em.col, opts = em.opts }
+            end
+        end
+    end)
+    local function remap(id)
+        if id == nil then
+            return nil
+        end
+        return id_map[id] or id
+    end
+    local by_id = {}
+    for _, member in ipairs(run.members) do
+        if member.id then
+            by_id[member.id] = member
+        end
+    end
+    for id, block in pairs(replay.tool_blocks) do
+        block.icon_extmark = remap(block.icon_extmark)
+        block.name_extmark = remap(block.name_extmark)
+        block.detail_extmark = remap(block.detail_extmark)
+        block.spinner_extmark = remap(block.spinner_extmark)
+        block.tail_extmark = remap(block.tail_extmark)
+        block.live_update_extmark = remap(block.live_update_extmark)
+        block.live_update_end_extmark = remap(block.live_update_end_extmark)
+        block.output_extmark = remap(block.output_extmark)
+        block.end_extmark = remap(block.end_extmark)
+        block.run = run
+        block.run_member = by_id[id]
+        self._tool_blocks[id] = block
+    end
+    for _, block in ipairs(replay.thinking_blocks) do
+        block.anchor = remap(block.anchor)
+        block.virt_id = remap(block.virt_id)
+        block.run = run
+        self._thinking_blocks[#self._thinking_blocks + 1] = block
+    end
+    run.expanded_inner_lines = lines
+    run.expanded_inner_marks = new_marks
+    run.has_snapshot = true
+    local last_row = #lines > 0 and (inner_start + #lines - 1) or summary_row
+    set_single_line_extmark(self, run, math.max(last_row, summary_row))
+    run.hidden = false
+    run.expanded = true
+    self._needs_breathing_line = true
+    self:_run_render_summary(run)
+    return true
+end
+
+--- Restore the run's original member blocks from the saved expanded view.
+---@param run pi.HistoryRun
+function History:_run_show(run)
+    if not run.hidden then
+        return
+    end
+    if not run.has_snapshot then
+        return self:_run_materialize(run)
+    end
+    local summary_row = self:_run_summary_row(run)
+    if not summary_row then
+        return
+    end
+    local end_row = self:_run_end_row(run) or summary_row
+    local inner_start = summary_row + 1
+    local lines = run.expanded_inner_lines or {}
+    vim.api.nvim_buf_clear_namespace(self._buf, ns, inner_start, end_row + 1)
+    self:_with_modifiable(function()
+        vim.api.nvim_buf_set_lines(self._buf, inner_start, end_row + 1, false, lines)
+        restore_marks_with_ids(self._buf, ns, inner_start, run.expanded_inner_marks)
+    end)
+    -- The run's own footer lived inside the cleared range; re-anchor it on the
+    -- last restored inner row (summary row when the run has no members yet).
+    local last_row = #lines > 0 and (inner_start + #lines - 1) or summary_row
+    set_single_line_extmark(self, run, math.max(last_row, summary_row))
+    run.hidden = false
+    run.expanded = true
+    self._needs_breathing_line = true
+    self:_run_render_summary(run)
+end
+
+--- Run a member event's buffer work against the run's expanded view, then
+--- re-capture it and collapse again unless the user expanded the run.
+---@param run pi.HistoryRun?
+---@param fn fun()
+function History:_with_run(run, fn)
+    if not run or not self:_grouped() then
+        return fn()
+    end
+    local keep_expanded = run.expanded
+    if run.hidden then
+        if keep_expanded then
+            -- Global-expanded mode: materialization already renders every
+            -- member record, including the event being applied, so fn must
+            -- not render the same member a second time.
+            self:_run_show(run)
+            run.expanded = true
+            run.hidden = false
+            self:_sync_status_tools()
+            self:_sync_spinner_timer()
+            return
+        else
+            -- Collapsed run: defer member rendering until expansion. State is
+            -- maintained on run.members; only the visible summary/pinned view
+            -- is refreshed here.
+            self:_run_render_summary(run)
+            self:_sync_status_tools()
+            self:_sync_spinner_timer()
+            return
+        end
+    end
+    local ok, err = pcall(fn)
+    if keep_expanded then
+        run.expanded = true
+        run.hidden = false
+        if not run.sealed and self._run == run then
+            local last = self:_content_end_row()
+            set_single_line_extmark(self, run, math.max(last, self:_run_summary_row(run) or 0))
+        end
+        self:_run_render_summary(run)
+    else
+        self:_run_capture(run)
+        self:_run_hide(run, true)
+    end
+    if not ok then
+        error(err)
+    end
+end
+
+--- Close the open run: no further member joins it, and a collapsed run keeps
+--- showing its pinned view.
+function History:_run_seal()
+    local run = self._run
+    if not run or run.sealed then
+        return
+    end
+    if not run.hidden then
+        -- Visible run: only a run that is not expanded needs its snapshot
+        -- refreshed before collapsing; an expanded run stays visible and its
+        -- snapshot is captured when the user collapses it.
+        if not run.expanded then
+            self:_run_capture(run)
+            self:_run_hide(run, true)
+        end
+    end
+    run.sealed = true
+    self._run = nil
+    -- Freeze the row: the live activity row and its spinner go away and the
+    -- duration returns to its usual place inside the summary.
+    self:_run_render_summary(run)
+    self:_sync_spinner_timer()
+    self._needs_breathing_line = true
+end
+
+--- Expand or collapse one run.
+---@param run pi.HistoryRun
+---@param expanded boolean
+---@return boolean changed
+function History:_run_set_expanded(run, expanded)
+    if expanded then
+        if not run.hidden then
+            return false
+        end
+        self:_run_show(run)
+        return true
+    end
+    if run.hidden then
+        return false
+    end
+    self:_run_hide(run)
+    return true
+end
+
+--- Toggle the run under the cursor. Only the summary row toggles an expanded
+--- run, so `<Tab>` on a member block still reaches that block's own toggle.
+---@return boolean toggled
+function History:toggle_run_block()
+    local win = self:win()
+    if not win then
+        return false
+    end
+    local cursor_row = vim.api.nvim_win_get_cursor(win)[1] - 1 -- 0-indexed
+    for _, run in ipairs(self._runs) do
+        local summary_row = self:_run_summary_row(run)
+        if summary_row then
+            if run.hidden then
+                local end_row = self:_run_end_row(run) or summary_row
+                if cursor_row >= summary_row and cursor_row <= end_row then
+                    return self:_run_set_expanded(run, true)
+                end
+            elseif cursor_row == summary_row then
+                return self:_run_set_expanded(run, false)
+            end
+        end
+    end
+    return false
 end
 
 --- Map a 0-indexed buffer row to a 1-based pending-queue index, or nil when
@@ -1362,12 +2566,21 @@ end
 ---@param delta string
 ---@param row integer? insertion row (nil = append at the buffer end)
 function History:_render_stream_text(delta, row)
+    -- Strip the leading newline of the response's first delta before any
+    -- grouped sealing: a whitespace/newline-only first delta renders nothing
+    -- and must not close the run in front of it.
     if self._first_delta then
         self._first_delta = false
         delta = delta:gsub("^\n+", "")
         if delta == "" then
             return
         end
+    end
+    -- Grouped render: prose ends the run in front of it.
+    local sealed_run
+    if self:_grouped() and self._run and not self._run.sealed then
+        sealed_run = self._run
+        self:_run_seal()
     end
     -- After a tool/thinking block the buffer ends on the block's tail row (a
     -- blank footer/margin, or an error footer / inline row). Prepend a newline
@@ -1391,10 +2604,37 @@ function History:_render_stream_text(delta, row)
     if delta == "" then
         return
     end
-    if row == nil or row >= self:_content_end_row() + 1 then
+    local grouped = self:_grouped()
+    local append = row == nil or row >= self:_content_end_row() + 1
+    local anchor
+    if grouped then
+        anchor = append and vim.api.nvim_buf_line_count(self._buf) or row
+    end
+    if append then
         self:_append_text(delta)
-    else
+    elseif row then
         self:_insert_stream_text_at(row, delta)
+    end
+    if grouped and anchor then
+        -- Grouped mode: a label-less segment opens at its first content row.
+        -- A delta that starts with a newline lands on the row below the anchor
+        -- (append: the pre-append line count); otherwise it joins the line above.
+        local landing = delta:sub(1, 1) == "\n" and anchor or math.max(0, anchor - 1)
+        self:_open_agent_segment(landing)
+        if not self._agent_text_start_row then
+            self._agent_text_start_row = landing
+        end
+    end
+    -- Appending prose at the run's trailing blank row can carry the run's
+    -- right-gravity end anchor onto the new prose row. Re-anchor it on the
+    -- run's last inner row so later late member events stay bounded to the run.
+    if sealed_run and sealed_run.summary_extmark then
+        local summary_row = self:_run_summary_row(sealed_run)
+        if summary_row then
+            local count = sealed_run.hidden and #(sealed_run.collapsed_inner_lines or {})
+                or #(sealed_run.expanded_inner_lines or {})
+            set_single_line_extmark(self, sealed_run, count > 0 and (summary_row + count) or summary_row)
+        end
     end
 end
 
@@ -1633,6 +2873,13 @@ function History:_flush_stream_thinking()
     if not self._show_thinking then
         return
     end
+    -- Grouped render: a collapsed run shows pinned rows only, so a thinking
+    -- preview delta must not touch the buffer. The lines above still
+    -- accumulate - they land when the run is expanded or frozen.
+    if self:_grouped() and ((self._run and self._run.hidden) or not self._thinking_accum.anchor) then
+        self:_update_status_extmark()
+        return
+    end
     -- Single-line: keep the header row fixed, roll the latest thinking
     -- through its inline preview (tail window) so the block stays one line.
     local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
@@ -1642,6 +2889,7 @@ function History:_flush_stream_thinking()
         local pw = self:_thinking_preview_width(self._thinking_accum.header_text or "")
         local preview = Text.thinking_tail(flat, pw)
         self._thinking_accum.virt_id = self:_set_thinking_preview(header_row, preview, self._thinking_accum.virt_id)
+        self:_run_refresh_expanded(self._active_thinking_run)
     end
     self:_update_status_extmark()
     self:_maybe_scroll()
@@ -1669,9 +2917,17 @@ function History:_flush_tool_updates()
         return
     end
     for id, msg in pairs(self._pending_tool_updates) do
-        if self._tool_blocks[id] then
-            self._pending_tool_updates[id] = nil
-            self:_apply_tool_update(id, msg)
+        local block = self._tool_blocks[id]
+        if block then
+            local hidden_run = self:_grouped() and block.run and block.run.hidden
+            if hidden_run then
+                -- Collapsed run: live partial output would land in hidden rows.
+                -- The final result arrives through on_tool_end.
+                self._pending_tool_updates[id] = nil
+            else
+                self._pending_tool_updates[id] = nil
+                self:_apply_tool_update(id, msg)
+            end
         elseif not self._tool_start_pending[id] then
             -- Update for a tool that never started (or whose block is gone).
             self._pending_tool_updates[id] = nil
@@ -2001,7 +3257,12 @@ function History:_sync_spinner_timer()
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
-    local wanted = self._status_text ~= nil or self:running_tool_count() > 0
+    -- An open live run animates its summary row, so it holds the timer even when
+    -- no status text and no tool block are busy (pure thinking, model waiting).
+    local open_run = self._run
+    local wanted = self._status_text ~= nil
+        or self:running_tool_count() > 0
+        or (open_run ~= nil and self:_run_is_live(open_run))
     if not wanted then
         if self._spinner_timer then
             self._spinner_timer:stop()
@@ -2047,6 +3308,12 @@ function History:_sync_spinner_timer()
                         })
                     end
                 end
+            end
+            -- The open run's summary row animates from this same tick: one frame,
+            -- one cadence, no second timer.
+            local live_run = self._run
+            if live_run and self:_run_is_live(live_run) then
+                self:_run_sync_live(live_run)
             end
         end)
     )
@@ -2372,11 +3639,20 @@ end
 ---@param image_count? integer
 ---@param queue_type? "steer"|"follow_up"
 function History:add_user_message(msg, timestamp, image_count, queue_type)
+    -- A user message starts a new turn: the next assistant message labels it.
+    -- Reset synchronously so a queued on_agent_start cannot read a stale flag.
+    self._agent_label_rendered = false
+    self._pending_agent_segment = false
+    self._segment_start_row = nil
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
+        end
+        -- Grouped render: a user message ends the previous turn's run.
+        if self:_grouped() then
+            self:_run_seal()
         end
         self._current_turn_first_agent_response_extmark_id = nil
         self._current_turn_last_agent_response_extmark_id = nil
@@ -2638,6 +3914,18 @@ function History:on_agent_start(timestamp)
         self._agent_text_chunks = {}
         self._needs_separator = false
         self:_pick_spinner()
+        -- Grouped mode labels the assistant once per turn. A later assistant
+        -- message of the same turn renders no label row and no extra turn
+        -- blank: it opens a label-less segment at its first content row.
+        if self:_grouped() then
+            if self._agent_label_rendered then
+                self._pending_agent_segment = true
+                self._agent_text_start_row = nil
+                self._agent_start_time = vim.uv.hrtime() / 1e9
+                return
+            end
+            self._agent_label_rendered = true
+        end
         local icon = Config.options.labels.agent_response
         local time = timestamp or (os.time() * 1000)
         local time_str = format_time(time)
@@ -2683,6 +3971,7 @@ function History:on_agent_start(timestamp)
             hl_group = "PiMessageDateTime",
         })
         self._agent_text_start_row = label_row + 2
+        self._segment_start_row = label_row + 2
     end)
 end
 
@@ -2701,13 +3990,19 @@ function History:on_text_delta(delta)
 end
 
 ---@param done_verb? string
----@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary }
+---@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary, seal_run?: boolean }
 function History:on_agent_end(done_verb, opts)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land the final streamed text before turn close
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
+        end
+        -- Grouped render: the turn's run is closed before the completion line.
+        -- `seal_run = false` (mid-turn replay assistant-message boundary) keeps
+        -- the run open so it can merge with the next assistant message.
+        if self:_grouped() and not (opts and opts.seal_run == false) then
+            self:_run_seal()
         end
         -- Agent may stop mid-stream with an open fence. Recompute from the
         -- streamed agent text because chunks can split the ``` marker.
@@ -2721,11 +4016,25 @@ function History:on_agent_end(done_verb, opts)
         end
         self._agent_text_chunks = nil
         -- Render markdown tables in the agent response text.
-        if self._agent_text_start_row then
+        local table_start_row = self._agent_text_start_row
+        if not table_start_row and self:_grouped() and self._segment_start_row then
+            -- A grouped segment that was opened by a non-text block (thinking,
+            -- tool, bash) has no text start row of its own; fall back to the
+            -- segment start when the range still exists.
+            local end_row = self:_content_end_row()
+            if self._segment_start_row <= end_row then
+                table_start_row = self._segment_start_row
+            end
+        end
+        if table_start_row then
             local scan_end = self:_content_end_row()
-            self:_render_tables(self._agent_text_start_row, scan_end)
+            self:_render_tables(table_start_row, scan_end)
             self._agent_text_start_row = nil
         end
+        -- Cleared before every early-out below: the next message of this turn
+        -- opens a fresh segment.
+        self._segment_start_row = nil
+        self._pending_agent_segment = false
         if not self._agent_start_time then
             return
         end
@@ -2817,6 +4126,10 @@ function History:on_error(error_message, opts)
             return
         end
         self:_pop_text_batch()
+        -- Grouped render: an error/system block ends the open run.
+        if self:_grouped() then
+            self:_run_seal()
+        end
         local notice = opts ~= nil and opts.notice == true
         local icon = notice and Config.options.labels.compaction or Config.options.labels.error
         local hl_group = notice and "PiCompactionHint" or "PiError"
@@ -2871,6 +4184,9 @@ end
 ---@param timestamp integer
 ---@param opts? pi.ChatErrorOpts
 function History:_append_system_error_block(error_message, timestamp, opts)
+    if self:_grouped() then
+        self:_run_seal()
+    end
     local icon = Config.options.labels.system_error
     local time_str = format_time(timestamp)
     local time_sep = " "
@@ -3161,6 +4477,9 @@ function History:_render_startup_block(scroll_to_bottom)
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
+    if self:_grouped() then
+        self:_run_seal()
+    end
 
     -- Build and cache both views. Compact/expanded only differ when sections exist.
     if #self._startup_sections > 0 then
@@ -3440,6 +4759,9 @@ function History:_append_compaction_summary(summary, tokens_before, meta)
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
+    if self:_grouped() then
+        self:_run_seal()
+    end
     self:_begin_conversation_content()
     local block = {
         summary = summary,
@@ -3555,6 +4877,9 @@ function History:on_system_error(error_message, opts)
         end
         self:_pop_text_batch()
         local timestamp = now_ms()
+        if self:_grouped() then
+            self:_run_seal()
+        end
         if not self._has_conversation_content then
             self._startup_errors[#self._startup_errors + 1] = {
                 message = error_message,
@@ -3605,6 +4930,9 @@ function History:append_custom_block(block)
             return
         end
         self:_pop_text_batch()
+        if self:_grouped() then
+            self:_run_seal()
+        end
         if not block.content or #block.content == 0 then
             return
         end
@@ -3652,6 +4980,9 @@ function History:append_system_note(chunks)
         if not chunks or #chunks == 0 then
             return
         end
+        if self:_grouped() then
+            self:_run_seal()
+        end
         -- No-op once the history has conversation content; on an empty history
         -- it marks the first content and drops the loading placeholder.
         self:_begin_conversation_content()
@@ -3680,7 +5011,10 @@ end
 ---@param tool_name string
 ---@param tool_call_id string
 ---@param tool_input? table
-function History:on_tool_start(tool_name, tool_call_id, tool_input)
+---@param opts? { replay?: boolean, started_at?: number }
+function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
+    local replay = opts ~= nil and opts.replay == true
+    local started_at = opts and opts.started_at
     if type(tool_call_id) == "string" then
         -- Set synchronously so live updates for this tool accumulate before
         -- this scheduled callback creates the block.
@@ -3699,7 +5033,86 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input)
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
-        self:_render_tool_start(tool_name, tool_call_id, tool_input, seq)
+        -- Grouped render: breaker tools render standalone (sealing whatever run
+        -- was open); every other tool joins the open run.
+        local run ---@type pi.HistoryRun?
+        local member ---@type pi.HistoryRunMember?
+        if self:_grouped() then
+            if is_run_breaker(tool_name) then
+                self:_run_seal()
+            else
+                if replay then
+                    run = self:_run_open({ replay = true })
+                else
+                    run = self:_run_open()
+                end
+                member = {
+                    type = "tool",
+                    name = tool_name,
+                    input = tool_input,
+                    id = type(tool_call_id) == "string" and tool_call_id or nil,
+                    seq = seq,
+                    run = run,
+                }
+                if replay then
+                    member.started_at = started_at
+                end
+                run.members[#run.members + 1] = member
+                run.steps = run.steps + 1
+                run.tool_names[#run.tool_names + 1] = tool_name
+                -- Live state for the activity row: this call is executing
+                -- until its matching end arrives. Name and detail are the same
+                -- strings the tool's own block shows, so the two never
+                -- disagree.
+                if not replay and type(tool_call_id) == "string" then
+                    run.active_tools[tool_call_id] = {
+                        name = tool_name,
+                        display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input)),
+                        detail = Tools.tool_row_detail(tool_name, tool_input),
+                        seq = seq,
+                    }
+                end
+                if replay then
+                    if run.replay then
+                        self:_run_note_replay_timing(run, started_at, nil)
+                    end
+                elseif not run.replay then
+                    run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+                end
+            end
+        end
+        local function render()
+            self:_render_tool_start(tool_name, tool_call_id, tool_input, seq)
+        end
+        if run then
+            self:_with_run(run, render)
+            local block = type(tool_call_id) == "string" and self._tool_blocks[tool_call_id] or nil
+            if not block and type(tool_call_id) == "string" and self:_run_defers_render(run) then
+                -- Deferred member: keep a record-only block so live state queries
+                -- (statusline counts, `block.run`, finish guards) see the call;
+                -- the rendered block + extmarks replace it on materialization.
+                ---@diagnostic disable-next-line: missing-fields
+                block = {
+                    tool_name = tool_name,
+                    seq = seq,
+                    tool_input = tool_input,
+                    inline = Tools.is_inline(Tools.get_renderer(tool_name), tool_input),
+                    finished = false,
+                    expanded = true,
+                    run = run,
+                    run_member = member,
+                }
+                self._tool_blocks[tool_call_id] = block
+                self:_sync_status_tools()
+                self:_sync_spinner_timer()
+            end
+            if block then
+                block.run = run
+                block.run_member = member
+            end
+        else
+            render()
+        end
     end)
 end
 
@@ -3754,6 +5167,12 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
         local lines = (cur == "" or not need_gap) and { line } or { "", line }
         local start = self:_append_lines(lines)
         local row = lines[1] == "" and start + 1 or start
+        if self:_grouped() then
+            self:_open_agent_segment(row)
+            if not self._agent_text_start_row then
+                self._agent_text_start_row = row
+            end
+        end
 
         local icon_start = #indent
         local detail_start = icon_start + #icon + 1 + #display_name
@@ -3816,6 +5235,12 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
     local start = self:_append_lines(lines)
     local header_row = lines[1] == "" and start + 1 or start
     Tools.set_line_bg(self, header_row)
+    if self:_grouped() then
+        self:_open_agent_segment(header_row)
+        if not self._agent_text_start_row then
+            self._agent_text_start_row = header_row
+        end
+    end
 
     local icon_start = #fold
     -- Fold indicator highlight
@@ -3886,7 +5311,11 @@ end
 ---@param tool_call_id string
 ---@param result? table
 ---@param is_error? boolean
-function History:on_tool_end(tool_name, tool_call_id, result, is_error)
+---@param opts? { replay?: boolean, started_at?: number, ended_at?: number }
+function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
+    local replay = opts ~= nil and opts.replay == true
+    local ended_at = opts and opts.ended_at
+    local started_at = opts and opts.started_at
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before closing the block
@@ -3897,9 +5326,43 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
 
         local block = tool_call_id and self._tool_blocks[tool_call_id]
 
+        local deferred_member ---@type pi.HistoryRunMember?
+        local deferred_run ---@type pi.HistoryRun?
+        if not block and type(tool_call_id) == "string" and self:_grouped() then
+            -- Hidden (collapsed) grouped run: the block record is deferred (or a
+            -- record-only stub) and the member may belong to a sealed run whose
+            -- end arrives late. Find the unfinished member by tool call id.
+            local open_run = self._run
+            local candidates = {}
+            if open_run then
+                candidates[#candidates + 1] = open_run
+            end
+            for i = #self._runs, 1, -1 do
+                local r = self._runs[i]
+                if r ~= open_run then
+                    candidates[#candidates + 1] = r
+                end
+            end
+            for _, r in ipairs(candidates) do
+                for _, m in ipairs(r.members) do
+                    if m.type == "tool" and m.id == tool_call_id and not m.finished then
+                        deferred_member = m
+                        deferred_run = r
+                        break
+                    end
+                end
+                if deferred_member then
+                    break
+                end
+            end
+        end
+
         -- Guard: skip if this tool already finished (race between
         -- tool_execution_end and mark_pending_tools_errored, both scheduled).
         if block and block.finished then
+            return
+        end
+        if deferred_member and deferred_member.finished then
             return
         end
         -- Q3: an end for a call whose start we never saw. Appending its output at
@@ -3907,191 +5370,198 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
         -- the "output under someone else's header" bug. Synthesize the minimal
         -- block first (same header/icon shape as on_tool_start) and render into
         -- it, leaving every pre-existing row byte-identical.
-        if not block and type(tool_call_id) == "string" then
-            self:_render_tool_start(tool_name, tool_call_id, nil, self:_next_tool_seq(), true)
-            block = self._tool_blocks[tool_call_id]
-        end
-        -- pi 1.1.0+ reports the tool's monotonic execution time (ms) on the
-        -- `tool_execution_end` event and on replayed ToolResultMessages.
-        -- Absent on pi < 1.1.0 and in legacy session records: nil-safe, no
-        -- duration text is rendered then.
-        local duration_ms
-        if type(result) == "table" and type(result.durationMs) == "number" then
-            duration_ms = result.durationMs
-        end
-        if block then
-            block.duration_ms = duration_ms
-            block.finished = true
-            self:_delete_tool_live_update(block)
-            -- Remove spinner virtual text from header
-            if block.spinner_extmark then
-                pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.spinner_extmark)
-                block.spinner_extmark = nil
-            end
-            -- The last block finishing releases the animation timer when no
-            -- status text is holding it.
-            self:_sync_spinner_timer()
-            self:_sync_status_tools()
-        end
-
-        -- Inline tools: append status indicator to the existing line
-        if block and block.inline then
-            local labels = Config.options.labels
-            local status = Tools.resolve_status(result, is_error)
-            local is_success = status == "completed"
-            -- Keep completed inline tools highlighted; errors stay loud
-            local icon_hl = is_success and "PiToolHeader" or "PiToolError"
-            local status_icon = is_success and labels.tool_success or labels.tool_failure
-            local status_hl = is_success and "PiToolStatus" or "PiToolError"
-
-            -- Update icon + name color
-            local icon = Tools.get_tool_icon(tool_name)
-            local indent = Tools.GLYPHS.INDENT
-            local display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, block.tool_input))
-            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
-            if not pos[1] then
-                return
-            end
-            vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #indent, {
-                id = block.icon_extmark,
-                end_col = #indent + #icon,
-                hl_group = icon_hl,
-            })
-            -- Fade tool name too
-            if block.name_extmark then
-                local name_pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.name_extmark, {})
-                if name_pos[1] then
-                    local name_end = #indent + #icon + 1 + #display_name
-                    vim.api.nvim_buf_set_extmark(self._buf, ns, name_pos[1], #indent + #icon, {
-                        id = block.name_extmark,
-                        end_col = name_end,
-                        hl_group = icon_hl,
-                    })
+        local synthesize = not block and not deferred_member and type(tool_call_id) == "string"
+        local synthesized_run ---@type pi.HistoryRun?
+        local synthesized_member ---@type pi.HistoryRunMember?
+        if synthesize and self:_grouped() then
+            if is_run_breaker(tool_name) then
+                -- Breakers render standalone, sealing whatever run was open.
+                self:_run_seal()
+            else
+                -- In grouped mode a synthesized tool joins the current open run
+                -- (opening a new one after trailing content/sealed runs) so its
+                -- block stays inside the run geometry and summary accounting.
+                if replay then
+                    synthesized_run = self:_run_open({ replay = true })
+                else
+                    synthesized_run = self:_run_open()
                 end
-            end
-
-            -- A renderer may revise the inline detail once the result is known.
-            -- A dispatch row is written before its batch result exists, so it
-            -- can only name the checkout the item *asked* for then; the result
-            -- item carries the one it actually got. Only a renderer that
-            -- declares `inline_result_text` is touched — a nil return from any
-            -- other tool must never read as "drop the detail". Rewrite just the
-            -- detail span after the tool name, leaving the icon/name extmarks
-            -- alone.
-            local renderer = Tools.get_renderer(tool_name)
-            if renderer.inline_result_text then
-                local new_detail = renderer.inline_result_text(block.tool_input, result, is_error)
-                new_detail = new_detail and Tools.flatten_line(new_detail) or nil
-                if new_detail ~= block.inline_detail then
-                    local row = pos[1]
-                    local cur = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
-                    local from = math.min(block.inline_detail_start or #cur, #cur)
-                    local replacement = new_detail and { "  " .. new_detail } or {}
-                    self:_with_modifiable(function()
-                        vim.api.nvim_buf_set_text(self._buf, row, from, row, #cur, replacement)
-                    end)
-                    if new_detail then
-                        local line_now = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
-                        block.detail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, from + 2, {
-                            id = block.detail_extmark,
-                            end_col = #line_now,
-                            hl_group = "PiToolCall",
-                        })
-                    elseif block.detail_extmark then
-                        pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.detail_extmark)
-                        block.detail_extmark = nil
+                synthesized_member = { type = "tool", name = tool_name, input = nil }
+                synthesized_member.id = tool_call_id
+                synthesized_member.run = synthesized_run
+                synthesized_member.seq = self:_next_tool_seq()
+                if replay then
+                    synthesized_member.started_at = started_at
+                end
+                local run = synthesized_run
+                run.members[#run.members + 1] = synthesized_member
+                run.steps = run.steps + 1
+                run.tool_names[#run.tool_names + 1] = tool_name
+                if replay then
+                    if run.replay then
+                        self:_run_note_replay_timing(run, started_at, nil)
                     end
-                    block.inline_detail = new_detail
+                elseif not run.replay then
+                    run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
                 end
             end
-
-            -- Append status as virtual text at end of line (silent on success)
-            local extra = renderer.inline_status and renderer.inline_status(result, is_error) or nil
-            local row = pos[1]
-            local line = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
-            local virt = {}
-            if extra then
-                virt[#virt + 1] = { " " .. extra, "PiToolStatus" }
-            end
-            if duration_ms then
-                virt[#virt + 1] = { "  " .. format_duration_ms(duration_ms), "PiToolStatus" }
-            end
-            if not is_success then
-                virt[#virt + 1] = { "  " .. status_icon, status_hl }
-            end
-            if #virt > 0 then
-                vim.api.nvim_buf_set_extmark(self._buf, ns, row, #line, {
-                    virt_text = virt,
-                    virt_text_pos = "inline",
-                })
-            end
-
-            self._needs_breathing_line = true
-            self:_update_status_extmark()
-            if self:_should_auto_scroll() then
-                self:_scroll_to_bottom()
-            end
-            return
         end
-
-        -- Compute insertion point: after the tool block's on_start content.
-        -- When tools run in parallel, multiple headers are appended before
-        -- any on_tool_end fires, so we must insert output at the correct
-        -- position rather than appending at the buffer end.
-        local insert_at ---@type integer?
-        if block and block.tail_extmark then
-            local tail_pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.tail_extmark, {})
-            if tail_pos[1] then
-                insert_at = tail_pos[1] + 1
+        -- Grouped render: fold the result into the run's member record BEFORE
+        -- the collapse swap - the pinned rows are built from it.
+        local run = block and block.run or synthesized_run or deferred_run
+        local member = block and block.run_member or synthesized_member or deferred_member
+        if run then
+            if member then
+                member.is_error = is_error == true
+                member.result = result
+                member.finished = true
+                member.ended_at = ended_at
+                if type(result) == "table" and type(result.durationMs) == "number" then
+                    member.duration_ms = result.durationMs
+                end
+            end
+            local failed = 0
+            for _, m in ipairs(run.members) do
+                if m.type == "tool" and m.is_error then
+                    failed = failed + 1
+                end
+            end
+            run.failed = failed
+            if replay or run.replay then
+                if member and type(member.started_at) == "number" then
+                    self:_run_note_replay_timing(run, member.started_at, ended_at)
+                elseif type(ended_at) == "number" then
+                    self:_run_note_replay_timing(run, nil, ended_at)
+                end
+            elseif not run.aborted then
+                run.elapsed_ms = math.max(0, (vim.uv.hrtime() / 1e9 - (run.t0 or (vim.uv.hrtime() / 1e9))) * 1000)
+            end
+            -- This call stops being live activity (its row leaves the activity
+            -- row; the summary keeps counting it).
+            if run.active_tools and type(tool_call_id) == "string" then
+                run.active_tools[tool_call_id] = nil
             end
         end
+        local function render()
+            if not block and type(tool_call_id) == "string" then
+                block = self._tool_blocks[tool_call_id]
+            end
+            if block and member then
+                block.run = block.run or run
+                block.run_member = block.run_member or member
+            end
+            if synthesize then
+                self:_render_tool_start(
+                    tool_name,
+                    tool_call_id,
+                    nil,
+                    synthesized_member and synthesized_member.seq or self:_next_tool_seq(),
+                    true
+                )
+                block = self._tool_blocks[tool_call_id]
+                if block and synthesized_run then
+                    block.run = synthesized_run
+                    block.run_member = synthesized_member
+                end
+            end
+            -- pi 1.1.0+ reports the tool's monotonic execution time (ms) on the
+            -- `tool_execution_end` event and on replayed ToolResultMessages.
+            -- Absent on pi < 1.1.0 and in legacy session records: nil-safe, no
+            -- duration text is rendered then.
+            local duration_ms
+            if type(result) == "table" and type(result.durationMs) == "number" then
+                duration_ms = result.durationMs
+            end
+            if block then
+                block.duration_ms = duration_ms
+                block.finished = true
+                self:_delete_tool_live_update(block)
+                -- Remove spinner virtual text from header
+                if block.spinner_extmark then
+                    pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.spinner_extmark)
+                    block.spinner_extmark = nil
+                end
+                -- The last block finishing releases the animation timer when no
+                -- status text is holding it.
+                self:_sync_spinner_timer()
+                self:_sync_status_tools()
+            end
 
-        local output_start = insert_at or (self:_content_end_row() + 1)
+            -- Inline tools: append status indicator to the existing line
+            if block and block.inline then
+                local labels = Config.options.labels
+                local status = Tools.resolve_status(result, is_error)
+                local is_success = status == "completed"
+                -- Keep completed inline tools highlighted; errors stay loud
+                local icon_hl = is_success and "PiToolHeader" or "PiToolError"
+                local status_icon = is_success and labels.tool_success or labels.tool_failure
+                local status_hl = is_success and "PiToolStatus" or "PiToolError"
 
-        local renderer = Tools.get_renderer(tool_name)
-        if renderer.on_end then
-            insert_at = renderer.on_end(self, block and block.tool_input, result, is_error, insert_at)
-        end
-
-        -- Mark the first output line (if renderer.on_end added anything)
-        local output_end = insert_at or (self:_content_end_row() + 1)
-        if block and output_end > output_start then
-            block.output_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, output_start, 0, {})
-        end
-
-        local labels = Config.options.labels
-        local status = Tools.resolve_status(result, is_error)
-        local is_success = status == "completed"
-        -- Silent success: blank line as structural end marker + breathing room.
-        -- Error: indented error text, no border.
-        local footer = is_success and "" or (Tools.GLYPHS.INDENT .. labels.tool_failure .. " " .. status)
-        local footer_hl = is_success and "PiToolStatus" or "PiToolError"
-        local start
-        if insert_at then
-            start, insert_at = self:_insert_lines(insert_at, { footer })
-        else
-            start = self:_append_lines({ footer })
-        end
-        local footer_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, {
-            end_col = #footer,
-            hl_group = footer_hl,
-            line_hl_group = "PiToolBody",
-        })
-
-        if block then
-            local icon_hl = is_success and "PiToolHeader" or "PiToolError"
-            local icon = Tools.get_tool_icon(tool_name)
-            local fold = Tools.GLYPHS.FOLD_OPEN
-            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
-            if pos[1] then
-                vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #fold, {
+                -- Update icon + name color
+                local icon = Tools.get_tool_icon(tool_name)
+                local indent = Tools.GLYPHS.INDENT
+                local display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, block.tool_input))
+                local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
+                if not pos[1] then
+                    return
+                end
+                vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #indent, {
                     id = block.icon_extmark,
-                    end_col = #fold + #icon,
+                    end_col = #indent + #icon,
                     hl_group = icon_hl,
                 })
-                -- Batch/summary status as header virtual text. Block path only:
-                -- inline tools render the same field in their branch above.
+                -- Fade tool name too
+                if block.name_extmark then
+                    local name_pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.name_extmark, {})
+                    if name_pos[1] then
+                        local name_end = #indent + #icon + 1 + #display_name
+                        vim.api.nvim_buf_set_extmark(self._buf, ns, name_pos[1], #indent + #icon, {
+                            id = block.name_extmark,
+                            end_col = name_end,
+                            hl_group = icon_hl,
+                        })
+                    end
+                end
+
+                -- A renderer may revise the inline detail once the result is known.
+                -- A dispatch row is written before its batch result exists, so it
+                -- can only name the checkout the item *asked* for then; the result
+                -- item carries the one it actually got. Only a renderer that
+                -- declares `inline_result_text` is touched — a nil return from any
+                -- other tool must never read as "drop the detail". Rewrite just the
+                -- detail span after the tool name, leaving the icon/name extmarks
+                -- alone.
+                local renderer = Tools.get_renderer(tool_name)
+                if renderer.inline_result_text then
+                    local new_detail = renderer.inline_result_text(block.tool_input, result, is_error)
+                    new_detail = new_detail and Tools.flatten_line(new_detail) or nil
+                    if new_detail ~= block.inline_detail then
+                        local row = pos[1]
+                        local cur = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
+                        local from = math.min(block.inline_detail_start or #cur, #cur)
+                        local replacement = new_detail and { "  " .. new_detail } or {}
+                        self:_with_modifiable(function()
+                            vim.api.nvim_buf_set_text(self._buf, row, from, row, #cur, replacement)
+                        end)
+                        if new_detail then
+                            local line_now = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
+                            block.detail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, from + 2, {
+                                id = block.detail_extmark,
+                                end_col = #line_now,
+                                hl_group = "PiToolCall",
+                            })
+                        elseif block.detail_extmark then
+                            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.detail_extmark)
+                            block.detail_extmark = nil
+                        end
+                        block.inline_detail = new_detail
+                    end
+                end
+
+                -- Append status as virtual text at end of line (silent on success)
                 local extra = renderer.inline_status and renderer.inline_status(result, is_error) or nil
+                local row = pos[1]
+                local line = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
                 local virt = {}
                 if extra then
                     virt[#virt + 1] = { " " .. extra, "PiToolStatus" }
@@ -4099,24 +5569,143 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error)
                 if duration_ms then
                     virt[#virt + 1] = { "  " .. format_duration_ms(duration_ms), "PiToolStatus" }
                 end
+                if not is_success then
+                    virt[#virt + 1] = { "  " .. status_icon, status_hl }
+                end
                 if #virt > 0 then
-                    local header_line = vim.api.nvim_buf_get_lines(self._buf, pos[1], pos[1] + 1, false)[1] or ""
-                    vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #header_line, {
+                    vim.api.nvim_buf_set_extmark(self._buf, ns, row, #line, {
                         virt_text = virt,
                         virt_text_pos = "inline",
                     })
                 end
+
+                self._needs_breathing_line = true
+                self:_update_status_extmark()
+                if self:_should_auto_scroll() then
+                    self:_scroll_to_bottom()
+                end
+                return
             end
-            block.end_extmark = footer_extmark
-            block.end_hl_group = footer_hl
-            block.expanded = true
-            self:_maybe_collapse_tool(tool_call_id)
+
+            -- Compute insertion point: after the tool block's on_start content.
+            -- When tools run in parallel, multiple headers are appended before
+            -- any on_tool_end fires, so we must insert output at the correct
+            -- position rather than appending at the buffer end.
+            local insert_at ---@type integer?
+            if block and block.tail_extmark then
+                local tail_pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.tail_extmark, {})
+                if tail_pos[1] then
+                    insert_at = tail_pos[1] + 1
+                end
+            end
+
+            local output_start = insert_at or (self:_content_end_row() + 1)
+
+            local renderer = Tools.get_renderer(tool_name)
+            if renderer.on_end then
+                insert_at = renderer.on_end(self, block and block.tool_input, result, is_error, insert_at)
+            end
+
+            -- Mark the first output line (if renderer.on_end added anything)
+            local output_end = insert_at or (self:_content_end_row() + 1)
+            if block and output_end > output_start then
+                block.output_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, output_start, 0, {})
+            end
+
+            local labels = Config.options.labels
+            local status = Tools.resolve_status(result, is_error)
+            local is_success = status == "completed"
+            -- Silent success: blank line as structural end marker + breathing room.
+            -- Error: indented error text, no border.
+            local footer = is_success and "" or (Tools.GLYPHS.INDENT .. labels.tool_failure .. " " .. status)
+            local footer_hl = is_success and "PiToolStatus" or "PiToolError"
+            local start
+            if insert_at then
+                start, insert_at = self:_insert_lines(insert_at, { footer })
+            else
+                start = self:_append_lines({ footer })
+            end
+            local footer_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, {
+                end_col = #footer,
+                hl_group = footer_hl,
+                line_hl_group = "PiToolBody",
+            })
+
+            if block then
+                local icon_hl = is_success and "PiToolHeader" or "PiToolError"
+                local icon = Tools.get_tool_icon(tool_name)
+                local fold = Tools.GLYPHS.FOLD_OPEN
+                local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
+                if pos[1] then
+                    vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #fold, {
+                        id = block.icon_extmark,
+                        end_col = #fold + #icon,
+                        hl_group = icon_hl,
+                    })
+                    -- Batch/summary status as header virtual text. Block path only:
+                    -- inline tools render the same field in their branch above.
+                    local extra = renderer.inline_status and renderer.inline_status(result, is_error) or nil
+                    local virt = {}
+                    if extra then
+                        virt[#virt + 1] = { " " .. extra, "PiToolStatus" }
+                    end
+                    if duration_ms then
+                        virt[#virt + 1] = { "  " .. format_duration_ms(duration_ms), "PiToolStatus" }
+                    end
+                    if #virt > 0 then
+                        local header_line = vim.api.nvim_buf_get_lines(self._buf, pos[1], pos[1] + 1, false)[1] or ""
+                        vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #header_line, {
+                            virt_text = virt,
+                            virt_text_pos = "inline",
+                        })
+                    end
+                end
+                block.end_extmark = footer_extmark
+                block.end_hl_group = footer_hl
+                block.expanded = true
+                self:_maybe_collapse_tool(tool_call_id)
+            end
+
+            self._needs_breathing_line = true
+
+            if self:_should_auto_scroll() then
+                self:_scroll_to_bottom()
+            end
         end
-
-        self._needs_breathing_line = true
-
-        if self:_should_auto_scroll() then
-            self:_scroll_to_bottom()
+        if run and self:_run_defers_render(run) then
+            self._needs_breathing_line = true
+            if block then
+                block.finished = true
+                if type(result) == "table" and type(result.durationMs) == "number" then
+                    block.duration_ms = result.durationMs
+                end
+            elseif type(tool_call_id) == "string" then
+                -- Record-only stub so state queries (`block.run`, `finished`,
+                -- statusline counts) see this deferred/synthesized end.
+                ---@diagnostic disable-next-line: missing-fields
+                local stub = {
+                    tool_name = tool_name,
+                    seq = member and member.seq or nil,
+                    tool_input = member and member.input or nil,
+                    inline = Tools.is_inline(Tools.get_renderer(tool_name), member and member.input or nil),
+                    finished = true,
+                    expanded = true,
+                    run = run,
+                    run_member = member,
+                }
+                if type(result) == "table" and type(result.durationMs) == "number" then
+                    stub.duration_ms = result.durationMs
+                end
+                self._tool_blocks[tool_call_id] = stub
+            end
+            if member and (member.is_error or member.name == "edit" or member.name == "write") then
+                self:_run_refresh_pinned(run)
+            end
+        end
+        if run then
+            self:_with_run(run, render)
+        else
+            render()
         end
     end)
 end
@@ -4209,12 +5798,14 @@ function History:_maybe_collapse_tool(tool_call_id)
             )
         end
     end)
+    self:_refresh_tool_run_snapshot(block)
 end
 
 ---@param target_block pi.ToolBlock
 ---@param expanded boolean
+---@param skip_run_refresh? boolean caller batches run snapshot refreshes itself
 ---@return boolean changed true if a tool block was changed
-function History:_set_tool_block_expanded(target_block, expanded)
+function History:_set_tool_block_expanded(target_block, expanded, skip_run_refresh)
     if not target_block.end_extmark or not target_block.collapsed_inner_lines then
         return false
     end
@@ -4268,6 +5859,9 @@ function History:_set_tool_block_expanded(target_block, expanded)
             vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #old_fold, { new_fold })
         end
     end)
+    if not skip_run_refresh then
+        self:_refresh_tool_run_snapshot(target_block)
+    end
     return true
 end
 
@@ -4297,6 +5891,13 @@ end
 ---@return boolean expanded true when all currently toggleable blocks are expanded
 function History:_all_blocks_expanded()
     local saw_block = false
+
+    for _, run in ipairs(self._runs) do
+        saw_block = true
+        if not run.expanded then
+            return false
+        end
+    end
 
     if self._startup_block_compact_lines and self._startup_block_expanded_lines then
         saw_block = true
@@ -4338,14 +5939,31 @@ end
 ---@return boolean changed true if any block state changed
 function History:set_blocks_expanded(expanded)
     self._blocks_expanded = expanded
-    local changed = self:_set_startup_block_expanded(expanded)
+    local changed = false
+    -- Runs first when expanding: their member blocks only exist once the run
+    -- is shown. Collapsing goes the other way round (blocks, then runs).
+    if expanded then
+        for _, run in ipairs(self._runs) do
+            changed = self:_run_set_expanded(run, true) or changed
+        end
+    end
+    changed = self:_set_startup_block_expanded(expanded) or changed
 
     for _, block in ipairs(self._compaction_blocks) do
         changed = self:_set_compaction_block_expanded(block, expanded) or changed
     end
 
+    -- Batch the run snapshot refresh: capturing once per toggled block re-read
+    -- the whole run per member (O(members²)); collect the distinct runs and
+    -- refresh each once after every member toggle has landed.
+    local touched_runs, touched = {}, {}
     for _, block in pairs(self._tool_blocks) do
-        changed = self:_set_tool_block_expanded(block, expanded) or changed
+        local toggled = self:_set_tool_block_expanded(block, expanded, true)
+        changed = toggled or changed
+        if toggled and block.run and not touched_runs[block.run] then
+            touched_runs[block.run] = true
+            touched[#touched + 1] = block.run
+        end
     end
 
     for _, block in ipairs(self._thinking_blocks) do
@@ -4397,6 +6015,18 @@ function History:set_blocks_expanded(expanded)
                     changed = true
                 end
             end
+        end
+    end
+
+    -- After both member loops, so a run's single capture sees tool AND
+    -- thinking toggles. A collapsed run no-ops inside `_run_refresh_expanded`.
+    for _, run in ipairs(touched) do
+        self:_run_refresh_expanded(run)
+    end
+
+    if not expanded then
+        for _, run in ipairs(self._runs) do
+            changed = self:_run_set_expanded(run, false) or changed
         end
     end
 
@@ -4637,6 +6267,7 @@ function History:_apply_tool_update(tool_call_id, msg)
     })
     block.live_update_line_count = #lines
     self:_apply_tool_live_update_extmarks(start_row, lines, items)
+    self:_refresh_tool_run_snapshot(block)
     self:_update_status_extmark()
     if self:_should_auto_scroll() then
         self:_scroll_to_bottom()
@@ -4648,11 +6279,23 @@ end
 --- mirroring TUI behaviour that closes out hanging tool blocks.
 ---@param error_message string
 function History:mark_pending_tools_errored(error_message)
-    ---@type { id: string, name: string, seq: integer }[]
+    ---@type { id: string, name: string, seq: integer, block?: pi.ToolBlock, member?: pi.HistoryRunMember }[]
     local pending = {}
+    local seen = {}
     for id, block in pairs(self._tool_blocks) do
         if not block.finished then
-            pending[#pending + 1] = { id = id, name = block.tool_name, seq = block.seq or 0 }
+            pending[#pending + 1] = { id = id, name = block.tool_name, seq = block.seq or 0, block = block }
+            seen[id] = true
+        end
+    end
+    if self:_grouped() then
+        for _, run in ipairs(self._runs) do
+            for _, m in ipairs(run.members) do
+                if m.type == "tool" and m.id and not m.finished and not seen[m.id] and not self._tool_blocks[m.id] then
+                    seen[m.id] = true
+                    pending[#pending + 1] = { id = m.id, name = m.name, seq = m.seq or 0, member = m }
+                end
+            end
         end
     end
     if #pending == 0 then
@@ -4663,7 +6306,25 @@ function History:mark_pending_tools_errored(error_message)
     table.sort(pending, function(a, b)
         return a.seq < b.seq
     end)
+    -- Grouped render: an abort closes its affected runs deterministically.
+    -- Mark each affected run aborted (once) and drop its wall-time duration;
+    -- the scheduled on_tool_end callbacks below must not re-apply hrtime.
+    if self:_grouped() then
+        for _, p in ipairs(pending) do
+            local p_run = p.block and p.block.run or (p.member and p.member.run)
+            if p_run and not p_run.aborted then
+                p_run.aborted = true
+                p_run.elapsed_ms = 0
+                p_run.active_thinking = nil
+                p_run.active_tools = nil
+                self:_run_render_summary(p_run)
+                self:_sync_spinner_timer()
+            end
+        end
+    end
     local error_result = { content = { { type = "text", text = error_message } } }
+    -- The closures only schedule their own on_tool_end callbacks (each of which
+    -- wraps its member update in the run), so no run wrapper is needed here.
     for _, p in ipairs(pending) do
         self:on_tool_end(p.name, p.id, error_result, true)
     end
@@ -4754,6 +6415,10 @@ function History:on_bash_start(id, command, exclude_from_context)
             self._bash_start_pending[id] = nil
             return
         end
+        -- Grouped render: a direct bash execution is a run breaker.
+        if self:_grouped() then
+            self:_run_seal()
+        end
         self:_begin_conversation_content()
         self._needs_separator = false
         self._needs_breathing_line = false
@@ -4769,6 +6434,12 @@ function History:on_bash_start(id, command, exclude_from_context)
         local start = self:_append_lines(lines)
         local header_row = lines[1] == "" and start + 1 or start
         Tools.set_line_bg(self, header_row)
+        if self:_grouped() then
+            self:_open_agent_segment(header_row)
+            if not self._agent_text_start_row then
+                self._agent_text_start_row = header_row
+            end
+        end
 
         vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, 0, {
             end_col = #fold,
@@ -5065,8 +6736,13 @@ function History:on_bash_replay(msg)
     })
 end
 
----@param opts? { unmeasured?: boolean } mark the block as replayed without timing data
+--- `unmeasured` marks a replayed block without timing data; `replay` carries
+--- assistant-message timing bounds (epoch ms).
+---@param opts? { unmeasured?: boolean, replay?: boolean, started_at?: number, ended_at?: number }
 function History:on_thinking_start(opts)
+    local replay = opts ~= nil and opts.replay == true
+    local started_at = opts and opts.started_at
+    local ended_at = opts and opts.ended_at
     -- Set synchronously so thinking deltas accumulate (and on_thinking_end's
     -- fast path stays correct) before this scheduled callback runs. The
     -- generation tags queued deltas with their block so back-to-back
@@ -5089,69 +6765,142 @@ function History:on_thinking_start(opts)
             self._pending_thinking[gen] = nil
             return
         end
-        self._is_thinking = true
-        self:_emit_status()
-        local measured = not self._unmeasured_thinking[gen]
-        self._unmeasured_thinking[gen] = nil
-        local label = Config.options.labels.thinking
-        local last_line = self:_content_end_row()
-        local last_text = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
-        -- The thinking block is placed as [blank breathing line, header]. Anchor
-        -- it after all existing content so it renders in stream order. Normally
-        -- the buffer ends with a blank breathing line, so anchor there and insert
-        -- before it (that blank then stays after the header). Inline tools (and
-        -- any content that doesn't end in a blank) leave the last line as real
-        -- content; anchoring there would insert the block *before* that content
-        -- and push it down, reordering the turn (thinking rendered before the
-        -- tool). Anchor just past the last line in that case so the block lands
-        -- at the end, where it belongs.
-        local anchor_row = last_text == "" and last_line or (last_line + 1)
-        local anchor = vim.api.nvim_buf_set_extmark(self._buf, ns, anchor_row, 0, {
-            right_gravity = false,
-        })
-        self._thinking_accum = {
-            lines = { "" },
-            gen = gen,
-            measured = measured,
-            anchor = anchor,
-            start_time = vim.uv.hrtime() / 1e9,
-            buf_lines = 0,
-        }
-        if self._show_thinking then
-            -- Single-line presentation: a blank breathing line + one header line.
-            -- The streaming preview is drawn as end-of-line virtual text on the
-            -- header (a rolling tail window), so thinking never grows vertically.
-            local header_text = label .. " Thinking…"
-            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, anchor, {})
-            local row = pos[1]
-            -- Trailing margin: leave exactly one blank line after the header
-            -- and set the breathing-line flag, mirroring how a tool block ends
-            -- (blank footer + _needs_breathing_line). The next text delta then
-            -- prepends a newline (_render_text_deltas) so exactly one blank of
-            -- separation remains, while a following tool/bash block sees the
-            -- blank last line and adds none of its own. Previously the block
-            -- left two blanks and relied on the next text delta reusing one; a
-            -- following tool block reused none, leaving a two-line gap (#48).
-            -- When the buffer already ended in a breathing blank, that blank is
-            -- the one trailing line (insert none); after real content (e.g. an
-            -- inline tool) we insert it.
-            local margin = last_text == "" and 0 or 1
-            local block = { "", header_text }
-            for _ = 1, margin do
-                block[#block + 1] = ""
+        -- Grouped render: the thinking block is a run member.
+        local run ---@type pi.HistoryRun?
+        local member ---@type pi.HistoryRunMember?
+        if self:_grouped() then
+            if replay then
+                run = self:_run_open({ replay = true })
+            else
+                run = self:_run_open()
             end
-            self:_with_modifiable(function()
-                vim.api.nvim_buf_set_lines(self._buf, row, row, false, block)
-            end)
-            self:_apply_thinking_hl(row + 1, 1)
-            self._needs_breathing_line = true
-            self._thinking_accum.buf_lines = 2
-            self._thinking_accum.header_text = header_text
+            run.steps = run.steps + 1
+            run.thoughts = run.thoughts + 1
+            member = { type = "thinking", run = run }
+            run.members[#run.members + 1] = member
+            if replay then
+                if run.replay then
+                    self:_run_note_replay_timing(run, started_at, ended_at)
+                end
+            elseif not run.replay then
+                run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+            end
+            run.active_thinking = true
+            self._active_thinking_run = run
         end
-        -- Deltas that arrived before the accumulator existed land now.
-        self:_flush_stream_thinking()
-        self:_update_status_extmark()
-        self:_maybe_scroll()
+        if run and self:_run_defers_render(run) then
+            -- Collapsed run: keep the streaming accumulator out of the buffer;
+            -- the block is rendered when the user expands the run.
+            self._is_thinking = true
+            self:_emit_status()
+            local measured = not self._unmeasured_thinking[gen]
+            self._unmeasured_thinking[gen] = nil
+            self._thinking_accum = {
+                lines = { "" },
+                gen = gen,
+                measured = measured,
+                anchor = nil,
+                start_time = vim.uv.hrtime() / 1e9,
+                buf_lines = 0,
+                member = member,
+            }
+            local anchor_row = self:_content_end_row()
+            self:_open_agent_segment(anchor_row)
+            if not self._agent_text_start_row then
+                self._agent_text_start_row = anchor_row
+            end
+            if not self._segment_start_row then
+                self._segment_start_row = anchor_row
+            end
+            self:_flush_stream_thinking()
+            self:_run_render_summary(run)
+            self:_update_status_extmark()
+            return
+        end
+        local function render()
+            self._is_thinking = true
+            self:_emit_status()
+            local measured = not self._unmeasured_thinking[gen]
+            self._unmeasured_thinking[gen] = nil
+            local label = Config.options.labels.thinking
+            local last_line = self:_content_end_row()
+            local last_text = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
+            -- The thinking block is placed as [blank breathing line, header]. Anchor
+            -- it after all existing content so it renders in stream order. Normally
+            -- the buffer ends with a blank breathing line, so anchor there and insert
+            -- before it (that blank then stays after the header). Inline tools (and
+            -- any content that doesn't end in a blank) leave the last line as real
+            -- content; anchoring there would insert the block *before* that content
+            -- and push it down, reordering the turn (thinking rendered before the
+            -- tool). Anchor just past the last line in that case so the block lands
+            -- at the end, where it belongs.
+            local anchor_row = last_text == "" and last_line or (last_line + 1)
+            local anchor = vim.api.nvim_buf_set_extmark(self._buf, ns, anchor_row, 0, {
+                right_gravity = false,
+            })
+            self._thinking_accum = {
+                lines = { "" },
+                gen = gen,
+                measured = measured,
+                anchor = anchor,
+                start_time = vim.uv.hrtime() / 1e9,
+                buf_lines = 0,
+            }
+            if self._show_thinking then
+                -- Single-line presentation: a blank breathing line + one header line.
+                -- The streaming preview is drawn as end-of-line virtual text on the
+                -- header (a rolling tail window), so thinking never grows vertically.
+                local header_text = label .. " Thinking…"
+                local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, anchor, {})
+                local row = pos[1]
+                -- Trailing margin: leave exactly one blank line after the header
+                -- and set the breathing-line flag, mirroring how a tool block ends
+                -- (blank footer + _needs_breathing_line). The next text delta then
+                -- prepends a newline (_render_text_deltas) so exactly one blank of
+                -- separation remains, while a following tool/bash block sees the
+                -- blank last line and adds none of its own. Previously the block
+                -- left two blanks and relied on the next text delta reusing one; a
+                -- following tool block reused none, leaving a two-line gap (#48).
+                -- When the buffer already ended in a breathing blank, that blank is
+                -- the one trailing line (insert none); after real content (e.g. an
+                -- inline tool) we insert it.
+                local margin = last_text == "" and 0 or 1
+                local block = { "", header_text }
+                for _ = 1, margin do
+                    block[#block + 1] = ""
+                end
+                self:_with_modifiable(function()
+                    vim.api.nvim_buf_set_lines(self._buf, row, row, false, block)
+                end)
+                self:_apply_thinking_hl(row + 1, 1)
+                self._needs_breathing_line = true
+                self._thinking_accum.buf_lines = 2
+                self._thinking_accum.header_text = header_text
+                if self:_grouped() then
+                    self:_open_agent_segment(row + 1)
+                    if not self._agent_text_start_row then
+                        self._agent_text_start_row = row + 1
+                    end
+                end
+            elseif self:_grouped() then
+                -- Thinking is hidden: no header row is inserted, so the segment
+                -- opens at the accumulator's anchor row.
+                local anchor_pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, anchor, {})
+                self:_open_agent_segment(anchor_pos[1])
+                if not self._agent_text_start_row then
+                    self._agent_text_start_row = anchor_pos[1]
+                end
+            end
+            -- Deltas that arrived before the accumulator existed land now.
+            self:_flush_stream_thinking()
+            self:_update_status_extmark()
+            self:_maybe_scroll()
+        end
+        if run then
+            self:_with_run(run, render)
+        else
+            render()
+        end
     end)
 end
 
@@ -5187,70 +6936,123 @@ function History:on_thinking_end()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
-        -- Land queued thinking deltas before freezing the block.
-        self:_flush_stream_thinking()
-        if not self._thinking_accum then
+        -- Grouped render: the block being frozen belongs to this run.
+        local run = self._active_thinking_run
+        self._active_thinking_run = nil
+        if not self:_grouped() then
+            run = nil
+        end
+        if run then
+            run.active_thinking = false
+        end
+        if run and self:_run_defers_render(run) then
+            -- Collapsed run: freeze the thinking member data without rendering;
+            -- the block is materialized on expand.
+            self:_flush_stream_thinking()
+            local accum = self._thinking_accum
+            if accum then
+                self._is_thinking = false
+                self:_emit_status()
+                local header
+                if accum.measured then
+                    local elapsed = math.floor(vim.uv.hrtime() / 1e9 - accum.start_time)
+                    if elapsed >= 60 then
+                        header = "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
+                    else
+                        header = "Thought for " .. elapsed .. "s"
+                    end
+                else
+                    header = "Thought"
+                end
+                local member = accum.member
+                if member then
+                    member.thinking = {
+                        header = header,
+                        lines = accum.lines,
+                        text = table.concat(accum.lines, "\n"),
+                        visible = self._show_thinking,
+                        expanded = false,
+                    }
+                    member.finished = true
+                end
+                self._thinking_accum = nil
+                self:_update_status_extmark()
+            end
+            self:_run_render_summary(run)
             return
         end
-        self._is_thinking = false
-        self:_emit_status()
-        -- Replayed blocks carry no timing data (the session file stores
-        -- none), so a live-measured duration would always read 0s; show a
-        -- bare label instead of a fabricated one.
-        local header
-        if self._thinking_accum.measured then
-            local elapsed = math.floor(vim.uv.hrtime() / 1e9 - self._thinking_accum.start_time)
-            if elapsed >= 60 then
-                header = "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
-            else
-                header = "Thought for " .. elapsed .. "s"
+        local function render()
+            -- Land queued thinking deltas before freezing the block.
+            self:_flush_stream_thinking()
+            if not self._thinking_accum then
+                return
             end
+            self._is_thinking = false
+            self:_emit_status()
+            -- Replayed blocks carry no timing data (the session file stores
+            -- none), so a live-measured duration would always read 0s; show a
+            -- bare label instead of a fabricated one.
+            local header
+            if self._thinking_accum.measured then
+                local elapsed = math.floor(vim.uv.hrtime() / 1e9 - self._thinking_accum.start_time)
+                if elapsed >= 60 then
+                    header = "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
+                else
+                    header = "Thought for " .. elapsed .. "s"
+                end
+            else
+                header = "Thought"
+            end
+
+            local visible = self._show_thinking
+            local line_count
+
+            local virt_id = self._thinking_accum.virt_id
+            -- Delete streaming preview extmark before replacing the header line;
+            -- otherwise gravity causes it to drift to the wrong row.
+            if virt_id then
+                pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, virt_id)
+                virt_id = nil
+            end
+            -- The anchor can be gone (e.g. the buffer was cleared/rebuilt while
+            -- this block was streaming); pos[1] is then nil and the block must be
+            -- recorded as an empty one instead of indexing a missing row.
+            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
+            if visible and pos[1] then
+                local header_row = pos[1] + 1
+                local label = Config.options.labels.thinking
+                local header_text = label .. " " .. header
+                self:_with_modifiable(function()
+                    vim.api.nvim_buf_set_lines(self._buf, header_row, header_row + 1, false, { header_text })
+                end)
+                self:_apply_thinking_hl(header_row, 1)
+                -- Freeze the rolling preview into a static head summary.
+                local flat = Text.thinking_flat(self._thinking_accum.lines)
+                local pw = self:_thinking_preview_width(header_text)
+                virt_id = self:_set_thinking_preview(header_row, Text.thinking_head(flat, pw), virt_id)
+                line_count = 2
+            else
+                line_count = 0
+            end
+
+            self._thinking_blocks[#self._thinking_blocks + 1] = {
+                header = header,
+                lines = self._thinking_accum.lines,
+                anchor = self._thinking_accum.anchor,
+                line_count = line_count,
+                visible = visible,
+                expanded = false,
+                virt_id = virt_id,
+                run = run,
+            }
+            self._thinking_accum = nil
+            self:_update_status_extmark()
+        end
+        if run then
+            self:_with_run(run, render)
         else
-            header = "Thought"
+            render()
         end
-
-        local visible = self._show_thinking
-        local line_count
-
-        local virt_id = self._thinking_accum.virt_id
-        -- Delete streaming preview extmark before replacing the header line;
-        -- otherwise gravity causes it to drift to the wrong row.
-        if virt_id then
-            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, virt_id)
-            virt_id = nil
-        end
-        -- The anchor can be gone (e.g. the buffer was cleared/rebuilt while
-        -- this block was streaming); pos[1] is then nil and the block must be
-        -- recorded as an empty one instead of indexing a missing row.
-        local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
-        if visible and pos[1] then
-            local header_row = pos[1] + 1
-            local label = Config.options.labels.thinking
-            local header_text = label .. " " .. header
-            self:_with_modifiable(function()
-                vim.api.nvim_buf_set_lines(self._buf, header_row, header_row + 1, false, { header_text })
-            end)
-            self:_apply_thinking_hl(header_row, 1)
-            -- Freeze the rolling preview into a static head summary.
-            local flat = Text.thinking_flat(self._thinking_accum.lines)
-            local pw = self:_thinking_preview_width(header_text)
-            virt_id = self:_set_thinking_preview(header_row, Text.thinking_head(flat, pw), virt_id)
-            line_count = 2
-        else
-            line_count = 0
-        end
-
-        self._thinking_blocks[#self._thinking_blocks + 1] = {
-            header = header,
-            lines = self._thinking_accum.lines,
-            anchor = self._thinking_accum.anchor,
-            line_count = line_count,
-            visible = visible,
-            expanded = false,
-            virt_id = virt_id,
-        }
-        self._thinking_accum = nil
-        self:_update_status_extmark()
     end)
 end
 
@@ -5346,6 +7148,7 @@ function History:toggle_thinking_block()
                 block.line_count = #block_lines
                 block.expanded = true
             end
+            self:_run_refresh_expanded(block.run)
             return true
         end
         ::continue::
@@ -5623,6 +7426,12 @@ function History:clear()
     self:clear_placeholder()
     self._placeholder_mode = nil
     self._agent_text_start_row = nil
+    self._agent_label_rendered = false
+    self._pending_agent_segment = false
+    self._segment_start_row = nil
+    self._run = nil
+    self._runs = {}
+    self._active_thinking_run = nil
     self._agent_text_chunks = nil
     self._current_turn_first_agent_response_extmark_id = nil
     self._current_turn_last_agent_response_extmark_id = nil
@@ -6015,6 +7824,41 @@ function History:_compaction_target_at(row)
     return nil
 end
 
+--- Source text of the run under the row: the member blocks that a `<Tab>`
+--- would show, never the pinned rows or the summary line itself.
+---@param row integer 0-indexed
+---@return pi.CopyTarget?
+function History:_run_target_at(row)
+    for _, run in ipairs(self._runs) do
+        local summary_row = self:_run_summary_row(run)
+        if summary_row then
+            local end_row = self:_run_end_row(run) or summary_row
+            if row >= summary_row and row <= end_row then
+                local lines
+                if run.hidden and not run.has_snapshot then
+                    if #run.members > 0 then
+                        lines = self:_run_scratch_replay(run).lines
+                    else
+                        lines = {}
+                    end
+                elseif not run.hidden then
+                    local visible_end = self:_run_visible_end_row(run) or summary_row
+                    if visible_end >= summary_row + 1 then
+                        lines = vim.api.nvim_buf_get_lines(self._buf, summary_row + 1, visible_end + 1, false)
+                    else
+                        lines = {}
+                    end
+                else
+                    lines = run.expanded_inner_lines or {}
+                end
+                local text = (table.concat(lines or {}, "\n"):gsub("%s+$", ""))
+                return { kind = "run", text = text, start_row = summary_row, end_row = end_row }
+            end
+        end
+    end
+    return nil
+end
+
 --- What the row resolves to, most specific first: a compaction block, a direct
 --- bash block, a tool block, a thinking block, then the message containing it.
 ---@param row integer 0-indexed
@@ -6024,6 +7868,7 @@ function History:copy_target_at(row)
         or self:_bash_target_at(row)
         or self:_tool_target_at(row)
         or self:_thinking_target_at(row)
+        or self:_run_target_at(row)
     if target then
         return target
     end

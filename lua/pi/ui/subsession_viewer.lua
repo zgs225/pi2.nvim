@@ -555,18 +555,33 @@ local function replay(history, messages, session_id)
             end
 
             local thinking_text = table.concat(thinking_parts, "\n")
+            -- Replay carries the persisted message timing so grouped rendering can
+            -- place blocks on the original timeline; `replay = true` marks these
+            -- events as reconstructed rather than live (no spinner/duration ticking).
+            local started_at = tonumber(msg.timestamp)
+            local ended_at = (started_at and type(msg.durationMs) == "number") and (started_at + msg.durationMs) or nil
             if text ~= "" or #tool_calls > 0 or thinking_text ~= "" then
                 local tool_only = text == "" and #tool_calls > 0 and thinking_text == ""
                 if not (tool_only and pending_agent_end) then
                     if pending_agent_end then
-                        history:on_agent_end()
+                        -- Mid-turn replay boundary: live fires agent_end only once
+                        -- per prompt, so suppress the seal here (the real end comes
+                        -- at the true turn boundary or the final flush).
+                        history:on_agent_end(nil, { seal_run = false })
                         pending_agent_end = false
                     end
                     history:on_agent_start(msg.timestamp)
                 end
 
                 if thinking_text ~= "" then
-                    history:on_thinking_start({ unmeasured = true })
+                    -- Replayed blocks keep their replay timing flags so the history
+                    -- renders them unmeasured but anchored at the message's start/end.
+                    history:on_thinking_start({
+                        unmeasured = true,
+                        replay = true,
+                        started_at = started_at,
+                        ended_at = ended_at,
+                    })
                     history:on_thinking_delta(thinking_text)
                     history:on_thinking_end()
                 end
@@ -576,7 +591,9 @@ local function replay(history, messages, session_id)
                 end
 
                 for _, tc in ipairs(tool_calls) do
-                    history:on_tool_start(tc.name, tc.id, tc.args)
+                    -- Replay passes the assistant message's start so the tool block
+                    -- can be ordered against the replayed timeline like live.
+                    history:on_tool_start(tc.name, tc.id, tc.args, { replay = true, started_at = started_at })
                     if tc.id ~= "" then
                         tool_names[tc.id] = tc.name
                     end
@@ -595,7 +612,11 @@ local function replay(history, messages, session_id)
             local tool_call_id = msg.toolCallId or msg.toolUseId or ""
             local tool_name = msg.toolName or tool_names[tool_call_id] or "tool"
             local is_error = msg.isError == true
-            history:on_tool_end(tool_name, tool_call_id, msg, is_error)
+            -- Replay passes the toolResult timestamp as the completion time.
+            history:on_tool_end(tool_name, tool_call_id, msg, is_error, {
+                replay = true,
+                ended_at = tonumber(msg.timestamp),
+            })
         elseif role == "compactionSummary" or role == "compaction_summary" then
             if pending_agent_end then
                 history:on_agent_end()
@@ -1796,6 +1817,8 @@ function M.open(child_id, opts)
         if history:toggle_startup_block() then
             return
         elseif history:toggle_compaction_block() then
+            return
+        elseif history:toggle_run_block() then
             return
         elseif history:toggle_thinking_block() then
             return

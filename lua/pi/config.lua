@@ -506,6 +506,7 @@
 ---@field keymaps pi.KeymapsConfig Global entry points registered by setup() (default: registered under `<leader>a`)
 ---@field spinner pi.SpinnerPreset|string[]|{ refresh_rate?: integer, frames: string[] } preset name or custom
 ---@field show_thinking boolean
+---@field assistant_render? "grouped"|"classic" How assistant messages render in the history: "grouped" (default) folds each run of consecutive thinking/tool calls into one expandable summary row and labels the assistant once per turn; "classic" keeps the flat per-message block waterfall (default: "grouped")
 ---@field turn_separator? boolean Extra blank line between conversation turns (default: true)
 ---@field turn_stats? boolean Append the run's generation speed (output tokens per second) to the turn's completion marker in the history (default: true)
 ---@field user_message_align "left"|"right" Horizontal alignment of user message blocks in the history: "left" keeps the label and body flush left, "right" (default) pushes both to the window's right edge (default: "right")
@@ -594,6 +595,9 @@ local defaults = {
     },
     spinner = "robot",
     show_thinking = true,
+    -- "grouped" folds runs of thinking/tool calls into one summary row;
+    -- "classic" renders every block in the flat waterfall.
+    assistant_render = "grouped",
     turn_separator = true,
     -- Append the generation speed (`58 tok/s`) to the turn's completion marker.
     turn_stats = true,

@@ -387,7 +387,9 @@ describe("parallel tool calls: assistant header boundary", function()
     end
 
     before_each(function()
-        Config.setup({})
+        -- This spec pins the per-message assistant header latch; that layout is
+        -- the classic one (grouped labels the assistant once per turn).
+        Config.setup({ assistant_render = "classic" })
         chat = Chat.new(TAB, "side", {
             send = function()
                 return true

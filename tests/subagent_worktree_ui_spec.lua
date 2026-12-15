@@ -727,7 +727,7 @@ describe("inline dispatch row with a requested checkout", function()
         Manifest.path = function()
             return manifest_tmp
         end
-        Config.setup({ title = { lang = "en" }, render = { engine = "builtin" } })
+        Config.setup({ title = { lang = "en" }, render = { engine = "builtin" }, assistant_render = "classic" })
     end)
 
     after_each(function()

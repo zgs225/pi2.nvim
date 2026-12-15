@@ -174,8 +174,9 @@ Rows are a status dot, then the name:
   turns (`turn_separator = true`). No rule, no dots, no heading glyph.
 - A block never ends with two blank lines: the next block detects the trailing
   gap and adds none of its own.
-- Streaming never grows a thinking block vertically. Only tool output and prose
-  append rows while a turn runs.
+- Streaming never grows a thinking block vertically, and a collapsed run (§4.3)
+  never grows at all — its summary row is rewritten in place. Only prose appends
+  rows while a turn runs.
 
 ### 4.2 User message
 
@@ -225,6 +226,73 @@ first.  · 12s · 58 tok/s
   are drawn by `render.engine` (`render-markdown` by default, `builtin` as the
   treesitter fallback). π² draws tables, labels and tool blocks itself either
   way.
+- **One label per turn.** `assistant_render = "grouped"` (the default) draws the
+  label once per turn — at the turn's first assistant block — and opens every
+  later assistant message of the same turn as a label-less segment: the voice has
+  not changed, so the eye is not asked to re-read a role it already knows.
+  `assistant_render = "classic"` restores one label per assistant message and one
+  block per event (the flat waterfall) — the escape hatch for reading a turn's
+  machinery block by block.
+- **A run is one row.** A maximal run of consecutive thinking/tool events between
+  prose renders as a single summary row. A run spans assistant-message boundaries
+  within a turn — consecutive assistant messages carrying only thinking and tool
+  calls merge into one run — and replay/resume keeps that same maximal-run grouping
+  instead of splitting at a message boundary. Multiple tool calls of one assistant
+  message that run concurrently are members of the same run, in emission order,
+  rather than separate runs:
+
+  ```
+  ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+    ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+    󰏫 edit  src/auth.ts  +4 -2
+  ```
+
+  Fold glyph in `PiToolBorder`, then the thinking label and the run's parts in
+  `PiToolHeader`: `N steps` (thinking blocks + tool calls), the tool breakdown in
+  first-appearance order with repeats counted (`2 reads, grep`), the thought count
+  (`1 thought` / `2 thoughts`), the run's own wall time (`320ms` / `1.2s`) and
+  `N failed`. A live run measures monotonic wall time from its first member's start
+  to its last tool's end; a replayed run derives the same span from the session's
+  recorded timestamps (assistant message start → last finished tool or assistant
+  message end) rather than the replay clock. A run with no recorded timing — a
+  legacy session record — omits the duration, just like a thinking/tool block
+  without `durationMs`, and a sub-millisecond span is never rendered as `0ms`.
+  An aborted turn's run also omits its wall time, keeping aborted rendering
+  deterministic: `N failed`, the pinned failure rows and emission order, with no
+  `…ms` duration. Expanded member tool blocks still show their own `Took …` from
+  recorded `durationMs`. A part that would say nothing is omitted; no part is padded to make
+  rows uniform. No new colours: the run row is a tool header that happens to count,
+  not a fifth voice.
+- **What can be acted on is pinned.** Under the summary, one row per failed call
+  (`PiToolError`: the call, then the result's first actionable line) and per
+  `edit` / `write` (`PiToolHeader` name, `PiToolCall` path and `+N -M` diffstat) —
+  those are the rows a reader comes back for. A successful `read`, a passing
+  `bash` and a thought are worth no row at all.
+- **`<Tab>` on the summary row or a pinned row swaps in the original member
+  blocks** — thinking one-liners, tool blocks with their own thresholds — and
+  swaps back to the pinned view byte for byte. On an expanded run, `<Tab>` on a
+  member row reaches that member's own toggle, so a bash block inside a run still
+  folds on its own. Expanding restores each member block in emission order, and the
+  expanded snapshot is coherent: live member updates and per-member `<Tab>` toggles
+  survive collapse → re-expand losslessly. `pi.toggle_history_blocks()` does the same
+  for every run at once; the copy key (`gy`) on a run copies the members' source,
+  never the summary line.
+- **A run's geometry is bounded to the run.** A late tool end or thinking end on a
+  sealed run updates only that run's member rows — never consuming or deleting prose
+  or user content rendered after the run, collapsed or expanded. This matches the
+  rule that prose/user events seal a run; the fix guarantees trailing content is
+  untouched.
+- **Prose, `ask`, `todo_write`, direct bash and the turn end seal a run.** They
+  are the events that end a stretch of machinery, so they render standalone. In
+  grouped mode, an end event for an unknown `toolCallId` (its start was never seen)
+  joins the open run — or opens a new run after prose or a sealed run — counts in the
+  summary and expands to its own block with output, instead of becoming a standalone
+  ghost row; breaker tools such as `ask` / `todo_write` stay standalone.
+- **A collapsed run takes no live traffic.** Streaming thinking previews and
+  partial tool output — including concurrent updates from parallel calls — are
+  suppressed while the run is hidden, with each member's updates staying inside its
+  own member block; the summary row is rewritten in place (steps, duration, failures)
+  and the finished content is there the moment the run is expanded.
 
 ### 4.4 Thinking
 
@@ -239,8 +307,13 @@ A thinking block is **one line**, not a paragraph:
   `Thought for 4s` (or plain `Thought` on replay without timing).
 - Header: `PiThinking` (Special.fg, italic). Preview: `PiThinkingPreview`
   (Comment.fg, italic). `<Tab>` expands the full text and collapses it again.
+- Inside a run (§4.3) a thinking block is a **member**, not a neighbour: while the
+  run is collapsed it costs one `· 1 thought` in the summary and no row of its
+  own, and its one-line header appears only when the run is expanded. It stays one
+  line there too — an expanded run restores the same skippable header.
 - The distinct hue plus italic says "internal, skippable" without any structural
-  marker. Hiding it entirely is `show_thinking = false` / `:PiToggleThinking`.
+  marker. Hiding it entirely is `show_thinking = false` / `:PiToggleThinking`; the
+  run's thought count still reports that the model thought, because it did.
 
 ### 4.5 Startup block
 
@@ -294,7 +367,12 @@ carried images shows a muted `PiMessageAttachments` line under its body.
   possible differentiation: regular means command, italic means echo.
 - Collapsed payload becomes `+N lines` / `…N lines` in `PiToolCollapsed`
   (Comment.fg, italic). Thresholds are per renderer (`input_visible` /
-  `output_visible`); `todo_write` sets `always_expanded` and never folds.
+  `output_visible`); `todo_write`, `edit` and `write` set `always_expanded` and
+  never fold (§5.4).
+- Inside a collapsed run (§4.3) a block has no rows of its own: a failed call or an
+  `edit` / `write` contributes one pinned line, everything else contributes only to
+  the summary's counts. Expanding the run restores each block with the thresholds
+  above.
 - ANSI SGR in tool output is converted to real highlights (`PiAnsi*`) at priority
   300, above `PiToolOutput`/`PiBashOutput` (200) and treesitter. Escape bytes
   never reach the buffer.
@@ -314,12 +392,16 @@ nothing to recede. A failed inline call repaints its icon and name with
 
 ### 5.4 Diffs and code
 
-`edit` and `write` render the change itself — the diff is the input, so those
-renderers keep it expanded (`input_visible` unlimited, `output_visible = 0`).
-Added and removed lines use `PiDiffAdd` / `PiDiffDelete` (linked to the
-colorscheme's diff groups), line numbers are `PiDiffLineNr` (Comment.fg), and the
-`+` / `-` signs take a semantic colour resolved from `diffAdded` / `GitSignsAdd`
-and their removal counterparts, so a theme change flows through.
+`edit` and `write` render the change itself — the diff *is* the content the reader
+came for — so those renderers set `always_expanded`: the diff is never collapsed,
+never width-elided, and `<Tab>` has nothing to hide. (It used to be the opposite:
+a collapsed block replaced the diff with a `…N lines` marker — the one part worth
+reading. Inside a collapsed run the call is represented by its pinned `+N -M` row,
+§4.3, and the full diff is one `<Tab>` away.) Added and removed
+lines use `PiDiffAdd` / `PiDiffDelete` (linked to the colorscheme's diff groups),
+line numbers are `PiDiffLineNr` (Comment.fg), and the `+` / `-` signs take a
+semantic colour resolved from `diffAdded` / `GitSignsAdd` and their removal
+counterparts, so a theme change flows through.
 
 ### 5.5 Exceptions that earn extra structure
 
@@ -502,6 +584,7 @@ element needs one, it is probably a role that should reuse an existing hue.
 | User box right-flush, text left-aligned | A chat application reads as two sides; the offset does the work of a "you" label without drawing one. The box cap keeps prose at a readable measure on a wide monitor. |
 | Agent prose in `Normal.fg` | The default foreground is the identity. Colouring it would make the primary voice compete with the user's. |
 | Thinking on one line | Reasoning is skippable by default. Growing it vertically would push the answer off screen for text you usually do not read. |
+| A run collapses to one row | A turn's machinery is a process, not a result: `4 steps · 2 bash, edit · 1 thought` says what happened in one line, and the pinned failure and `edit` rows keep the only parts a reader can act on. |
 | Tool output italic, not coloured | Italic shifts texture without adding a hue. The palette stays at three roles plus semantics. |
 | No success footers | A tool that worked needs no announcement. Silence is the signal; the next block is the confirmation. |
 | One error rail | Errors are the only event that must interrupt scanning. One rail, always the same, is the smallest structure that achieves it. |

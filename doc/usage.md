@@ -951,11 +951,70 @@ require("pi").setup({
 })
 ```
 
+## Grouped assistant rendering
+
+By default π² draws a turn **quietly**: the assistant is labelled once, and a stretch of thinking and tool calls between two answers is folded into one row you can open. The option is `assistant_render` (`"grouped"` by default); `"classic"` brings back the flat waterfall, one label per assistant message and every thinking block and tool call on its own rows.
+
+```
+ 󰚩 Jul 24, 21:41
+
+▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+  ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+  󰏫 edit  src/auth.ts  +4 -2
+
+Both tests pass now. The middleware rejects expired refresh tokens with a 401.
+```
+
+### The summary row
+
+A **run** is a maximal stretch of consecutive thinking blocks and tool calls — prose ends one, and so do `ask`, `todo_write`, a direct `!` command and the turn itself. A run spans assistant-message boundaries within a turn: consecutive assistant messages carrying only thinking and tool calls merge into one run, and a resumed or replayed session groups them exactly like a live one. In grouped mode parallel tool calls of one assistant message join that one run in emission order (one summary row, each call its own member block), and an end event for an unknown `toolCallId` (its start was never seen) joins the open run — or opens a new run after prose or a sealed run — counts in the summary and expands to its block with output instead of leaving a standalone ghost row (`ask` / `todo_write` stay standalone). Its summary row is built from the parts that have something to say, in this order:
+
+- `N steps` — thinking blocks plus tool calls in the run.
+- The tool breakdown, in first-appearance order with repeats counted: `2 reads, grep`, `2 bash, edit`. Plural forms are `reads`, `writes`, `edits`, `greps`, `finds`, `ls` and `bash`; a tool without one keeps its own name (`2 codemode`).
+- The thought count: `1 thought`, `2 thoughts`. It counts what the model did even with `show_thinking = false`, which only hides the headers.
+- The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker. Live, it measures monotonic wall time; on a resumed or replayed session it is derived from the session's recorded timestamps (first assistant message start to the last finished tool or assistant message end) instead of the replay clock. A legacy record with no timing data omits the duration entirely, an aborted run omits it too (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`), and a sub-millisecond span is never printed as `0ms`. Expanded member tool blocks still show their own `Took …` from recorded `durationMs`.
+- `N failed` — only when something in the run failed.
+
+While the run is **open** — the current turn's assistant has not sealed it — a **live activity row** is drawn just below the summary row (virtual lines on it, display only):
+
+```
+▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
+  ⠋ 󰆍 bash  git status --short --branch · 1.4s
+  ⠋ 󰟶 thinking…
+```
+
+- One row per executing tool call, oldest first, each with the tool's own icon, its display name and the same detail string its block header shows. Past three concurrent calls the rest collapse into ` (+N)` on the last row.
+- The streaming thought gets its own row, after the calls, with the thinking icon (`labels.thinking`) and a rolling tail of the text being generated — or `thinking…` before any text arrives.
+- With the run open but nothing executing — waiting for the model — the row reads `  ⠋ working…`.
+- The spinner in each row advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
+- Rows are capped to the window width and shortened with `…` — a tool's detail from its head, the thinking preview from its tail — so a narrow window truncates where it still reads instead of clipping at the edge. The width budget uses `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or more cells wider than the window, and since virtual lines do not wrap its tail (elapsed time / ` (+N)`) may clip.
+
+Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and restores the static summary (`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row. It is drawn as virtual lines, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
+
+### Pinned rows
+
+What a reader can act on is never folded away. Each failed call and each `edit` / `write` keeps one row under the summary while the run is collapsed:
+
+- A failed call reads `✗ <icon> <tool>  <input summary> — <why>`, where the reason is the result's first line that looks like a failure (`✗`, `fail`, `error`, `expected`, `received`, `not found`, `no such file`, `denied`) or, if none does, its first line — cut at 120 columns. A missing `edit` match or a failing test suite says what went wrong without opening anything.
+- An `edit` reads `<icon> edit  <path>  +4 -2`, the diffstat summed over every replacement; a `write` reads `<icon> write  <path>  +12 lines`.
+
+A successful `read`, a passing `bash` and a thought get no row at all: the summary already counts them.
+
+### Expanding a run
+
+`<Tab>` on the summary row — or on any pinned row — expands the run into the original member blocks in emission order: thinking one-liners and tool blocks with their own thresholds (a `bash` block inside an expanded run is still collapsed to its first line by its own threshold, and `<Tab>` on its header toggles that block). `<Tab>` on the summary row collapses it again, restoring the pinned view exactly. Expanded state is snapshotted coherently: live member updates and member `<Tab>` toggles survive collapse → re-expand losslessly, and a late tool/thinking end on a sealed run updates only that run's member rows — never consuming or deleting prose or user content rendered after the run. Runs are also included in [`pi.toggle_history_blocks()`](api.md) (expand/collapse everything at once), and the copy key (`gy`) on a run copies the members' source text, never the summary line.
+
+While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the activity row below the summary, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — steps and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
+
+### Classic layout
+
+`assistant_render = "classic"` restores the flat waterfall: one label per assistant message, no runs, no pinned rows, every block rendered as described below (there is no summary row and no activity row; each running block keeps its own header spinner). It is the escape hatch for reading a turn's machinery block by block (or for a frontend that diffs the buffer). The option is read at render time, so a switch applies to the content drawn after it; what is already on screen keeps its layout until the history is re-rendered (a resume, a reload, a layout toggle).
+
 ## Tool blocks
 
-When the agent invokes a tool, pi2.nvim renders the call inline in the chat history as a **tool block**. Each block shows the tool name, its input summary, and its output. Blocks use a fold indicator (`▾`/`▸`) and indentation instead of box-drawing borders — chrome stays out of the way.
+When the agent invokes a tool, pi2.nvim renders the call inline in the chat history as a **tool block**. Each block shows the tool name, its input summary, and its output. Blocks use a fold indicator (`▾`/`▸`) and indentation instead of box-drawing borders — chrome stays out of the way. In the default [grouped layout](#grouped-assistant-rendering) a call is usually a member of a run until you expand it; everything below describes the block itself, which is what you see expanded, and what you always see with `assistant_render = "classic"`.
 
-Tool calls of one assistant message run concurrently by default and render as separate blocks in **emission order** — completion never reorders rows, each running call has its own spinner, and output, duration and footer stay inside the call's own block. The real-backend proof is `make e2e-parallel-tools`, covering plain two-call overlap and interleaved streaming from both calls. See [Interface → Tool blocks](ui.md#tool-blocks) and [Troubleshooting → Concurrent tool calls](troubleshooting.md#concurrent-tool-calls).
+Tool calls of one assistant message run concurrently by default and render as their own blocks in **emission order** — in the grouped layout they are members of one run (see [Grouped assistant rendering](#grouped-assistant-rendering)) — completion never reorders rows, each running call has its own spinner, and output, duration and footer stay inside the call's own block. The real-backend proof is `make e2e-parallel-tools`, covering plain two-call overlap and interleaved streaming from both calls. See [Interface → Tool blocks](ui.md#tool-blocks) and [Troubleshooting → Concurrent tool calls](troubleshooting.md#concurrent-tool-calls).
 
 ```
 ▾ 󰻂 bash
@@ -1008,17 +1067,17 @@ Only those two words are treated this way, trimmed and case-insensitively: `none
 Every full-block tool has two collapse thresholds:
 
 - `input_visible` — how many lines of the input/arguments to show when collapsed. Extra lines become `+N lines`.
-- `output_visible` — how many lines of the tool output to show when collapsed. `output_visible = 0` hides the output section entirely when collapsed (used for `edit`/`write` where the diff is the input).
+- `output_visible` — how many lines of the tool output to show when collapsed. The remaining output becomes `…N lines`.
 
-When a tool's input or output exceeds its threshold, the block is auto-collapsed on first render (the fold indicator changes from `▾` to `▸`). You can toggle between the collapsed and fully-expanded view with `<Tab>` while the cursor is on the block in the history buffer. The same `<Tab>` also toggles the [startup block](#startup-block) and [thinking blocks](#thinking) when the cursor is on one of those instead — pi2.nvim dispatches based on what you're hovering over.
+When a tool's input or output exceeds its threshold, the block is auto-collapsed on first render (the fold indicator changes from `▾` to `▸`). You can toggle between the collapsed and fully-expanded view with `<Tab>` while the cursor is on the block in the history buffer. The same `<Tab>` also toggles a [grouped run](#grouped-assistant-rendering), the [startup block](#startup-block) and [thinking blocks](#thinking) when the cursor is on one of those instead — pi2.nvim dispatches based on what you're hovering over.
 
-A few renderers opt out. `always_expanded` (used by `todo_write`) bypasses the auto-collapse path entirely — window-width elision included — so the block keeps the `▾` fold indicator and `<Tab>` has nothing to toggle on it. `dispatch_subagents` simply declares no thresholds, so it never folds by line count but is still elided when a line is too wide for the window, and `<Tab>` expands it back.
+A few renderers opt out with `always_expanded`. It bypasses the auto-collapse path entirely — window-width elision included — so the block keeps the `▾` fold indicator and `<Tab>` has nothing to toggle on it. `edit` and `write` use it because the rendered diff is the content you came to read (a collapsed block used to replace exactly that diff with a `…N lines` marker), and `todo_write` uses it so the checklist is always whole. `dispatch_subagents` simply declares no thresholds, so it never folds by line count but is still elided when a line is too wide for the window, and `<Tab>` expands it back.
 
 A collapsed line that is still wider than the window is elided in the **middle** (`apps/web-antd/src/views…/ReportMetricsFormDrawer.vue`) rather than cut off at the right edge, so the file name of a path — or the end of a command — stays readable. Expanding the block (`<Tab>`) always shows the full line.
 
 A collapsed block puts the `+N lines` input marker **below** the visible input line(s) rather than above them, so the first line of the block is the first line of the call — the script, the command, the pattern — and only the elision marker follows. A collapsed block also auto-closes an unbalanced markdown fence: when the visible output contains ```` ``` ````, a closing fence is appended for the collapsed render, so tool output can never bleed code styling into the rest of the conversation. When the visible tail carries [terminal colours](#terminal-colours-ansi), the collapsed line keeps them.
 
-Bind `pi.toggle_history_blocks()` to expand/collapse all expandable history blocks at once; the [Keymaps](keymaps.md) example uses `<C-o>`.
+Bind `pi.toggle_history_blocks()` to expand/collapse all expandable history blocks at once — grouped runs included; the [Keymaps](keymaps.md) example uses `<C-o>`.
 
 Built-in thresholds:
 
@@ -1030,8 +1089,8 @@ Built-in thresholds:
 | `list_tasks` | 1 | 12 | Background-task list — the `include_finished` flag as input; one body row per task, named the way `wait_task` names one (`command · id · state · elapsed`), not the extension's id-first text |
 | `task_input` | 2 | 6 | Background-task stdin — the task it targets (command · id) and the line written to it are the input; the task's answer is the body |
 | `read` | — | — | Always inline |
-| `edit` | unlimited | 0 | Renders the proposed diff as input; no separate output section |
-| `write` | unlimited | 0 | Same shape as `edit` for a whole-file write |
+| `edit` | — | — | Always expanded (`always_expanded`) — the rendered diff is the content, so it is never collapsed or width-elided |
+| `write` | — | — | Same shape as `edit` for a whole-file write |
 | `grep` | 1 | 1 | Built-in search — `/{pattern}/ in {path}`, with optional `({glob})` and `limit {limit}` |
 | `find` | 1 | 1 | Built-in search — `{pattern} in {path}`, with optional `(limit {limit})` (`glob` is accepted as an alias) |
 | `ls` | 1 | 1 | Built-in listing — `{path}` (defaults to `.`), with optional `(limit {limit})` |
@@ -1047,7 +1106,7 @@ Built-in thresholds:
 | `poll_subagents` | — | — | Always inline — the batch is named by its item labels (`auth-review, schema-fix, docs-sweep, +2`, from the persisted batch record) rather than its id, and the header status adds the failed/cancelled items (`5/5 partial · ✗ schema-fix, ✗ docs-sweep`) |
 | `wait_subagents` | — | — | Always inline — same row as `poll_subagents`, plus the wait window when one was passed (`… (timeout 300s)`) |
 | `stop_subagents` | — | — | Always inline |
-| `todo_write` | — | unlimited | Session todo checklist — no input line; the full ✓/◐/○ checklist (progress header plus one row per item) is always rendered and the block never auto-collapses (no fold to toggle, no window-width elision either). See [Todo list](#todo-list) |
+| `todo_write` | — | unlimited | Session todo checklist — no input line; the full ✓/◐/○ checklist (progress header plus one row per item) is always rendered (`always_expanded`, no fold to toggle, no window-width elision either). See [Todo list](#todo-list) |
 | (unknown) | 1 | 1 | Default renderer picks the first string argument as summary |
 
 ### Status resolution
@@ -1225,7 +1284,7 @@ Hiding thinking doesn't change anything on the backend or affect how the agent w
 
 ### Presentation
 
-When visible, each thinking block renders as a **single header line** with an inline preview of the content (truncated to fit the window width). During streaming the preview rolls with the latest text; once finished it freezes to a head summary. Press `<Tab>` on the header to expand the full multi-line thinking text, and `<Tab>` again to collapse it back. `pi.toggle_history_blocks()` (`<C-o>` in the example keymaps) expands/collapses every expandable block — tool and thinking — at once; blocks that never fold (like `todo_write`) are skipped.
+When visible, each thinking block renders as a **single header line** with an inline preview of the content (truncated to fit the window width). During streaming the preview rolls with the latest text; once finished it freezes to a head summary. Press `<Tab>` on the header to expand the full multi-line thinking text, and `<Tab>` again to collapse it back. In the default [grouped layout](#grouped-assistant-rendering) a thinking block is a run member: while its run is collapsed it costs one `· 1 thought` in the summary row and shows no header, and it appears (still one line) when you expand the run. `pi.toggle_history_blocks()` (`<C-o>` in the example keymaps) expands/collapses every expandable block — grouped runs, tool, thinking and startup blocks — at once; blocks that never fold (like `todo_write`, or the always-expanded `edit`/`write`) are skipped.
 
 ### Thinking levels
 

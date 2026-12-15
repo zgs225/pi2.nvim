@@ -8,6 +8,7 @@
 -- owns: the RPC `get_messages` transcript (role="custom") and a dormant
 -- session's JSONL file.
 
+local Config = require("pi.config")
 local Viewer = require("pi.ui.subsession_viewer")
 local History = require("pi.ui.chat.history")
 local Tasks = require("pi.tasks")
@@ -93,10 +94,12 @@ describe("sub-session viewer background tasks", function()
         tmp_dir = vim.fn.tempname()
         vim.fn.mkdir(tmp_dir, "p")
         Viewer.close()
+        Config.options.assistant_render = "classic"
     end)
 
     after_each(function()
         Viewer.close()
+        Config.options.assistant_render = "grouped"
         if tmp_dir and vim.fn.isdirectory(tmp_dir) == 1 then
             vim.fn.delete(tmp_dir, "rf")
         end

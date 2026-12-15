@@ -9,6 +9,7 @@
 
 local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
+local Tools = require("pi.ui.chat.tools")
 
 local TAB = 901
 
@@ -31,6 +32,9 @@ end
 --- Drive: thinking -> tool -> thinking, return the history buffer.
 local function render_thinking_tool_thinking(tool_name, tool_args, tool_result)
     local h = History.new(TAB)
+    -- Keep runs/blocks expanded so the member order is observable in both
+    -- layouts (grouped folds hidden members into the summary row).
+    h._blocks_expanded = true
     h:on_agent_start(nil)
     pump(50)
 
@@ -78,7 +82,7 @@ describe("thinking/tool render order", function()
     it("keeps a multi-line tool between two thinking blocks", function()
         local buf = render_thinking_tool_thinking("bash", { command = "ls -la" }, "file1\nfile2")
         local thinkings = rows_with(buf, "Thought for")
-        local tool = rows_with(buf, "bash")
+        local tool = rows_with(buf, Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon("bash"))
         assert.are.equal(2, #thinkings, "expected two thinking headers")
         assert.is_true(#tool >= 1, "expected a bash tool header")
         assert.is_true(thinkings[1] < tool[1], "first thinking must precede the tool")
