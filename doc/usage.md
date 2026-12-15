@@ -958,7 +958,7 @@ By default π² draws a turn **quietly**: the assistant is labelled once, and a 
 ```
  󰚩 Jul 24, 21:41
 
-▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
   ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
   󰏫 edit  src/auth.ts  +4 -2
 
@@ -975,21 +975,21 @@ A **run** is a maximal stretch of consecutive thinking blocks and tool calls —
 - The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker. Live, it measures monotonic wall time; on a resumed or replayed session it is derived from the session's recorded timestamps (first assistant message start to the last finished tool or assistant message end) instead of the replay clock. A legacy record with no timing data omits the duration entirely, an aborted run omits it too (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`), and a sub-millisecond span is never printed as `0ms`. Expanded member tool blocks still show their own `Took …` from recorded `durationMs`.
 - `N failed` — only when something in the run failed.
 
-While the run is **open** — the current turn's assistant has not sealed it — a **live activity row** is drawn just below the summary row (virtual lines on it, display only):
+The summary row itself is the fold glyph plus those parts (`▸ 4 steps · 2 bash, edit · 1 thought · 4s`); it carries no thinking icon. While the run is **open** — the current turn's assistant has not sealed it — an animated spinner is drawn inline right after the fold glyph, and a **live activity row** is drawn just below it (virtual lines on it, display only):
 
 ```
-▸ 󰟶 4 steps · 2 bash, find, dispatch_subagents
-  ⠋ 󰆍 bash  git status --short --branch · 1.4s
-  ⠋ 󰟶 thinking…
+▸ ⠋ 4 steps · 2 bash, find, dispatch_subagents
+  󰆍 bash  git status --short --branch · 1.4s
+  󰟶 thinking…
 ```
 
-- One row per executing tool call, oldest first, each with the tool's own icon, its display name and the same detail string its block header shows. Past three concurrent calls the rest collapse into ` (+N)` on the last row.
+- One row per executing tool call, oldest first, each after a two-space indent with the tool's own icon, its display name and the same detail string its block header shows. The activity rows carry no spinner, so each icon lines up with a pinned row's icon. Past three concurrent calls the rest collapse into ` (+N)` on the last row.
 - The streaming thought gets its own row, after the calls, with the thinking icon (`labels.thinking`) and a rolling tail of the text being generated — or `thinking…` before any text arrives.
-- With the run open but nothing executing — waiting for the model — the row reads `  ⠋ working…`.
-- The spinner in each row advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
+- With the run open but nothing executing — waiting for the model — the row reads `  working…`.
+- The spinner sits inline on the summary row after its fold glyph (`▸ ⠋ 4 steps…`) and advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers; the activity rows themselves carry no spinner. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
 - Rows are capped to the window width and shortened with `…` — a tool's detail from its head, the thinking preview from its tail — so a narrow window truncates where it still reads instead of clipping at the edge. The width budget uses `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or more cells wider than the window, and since virtual lines do not wrap its tail (elapsed time / ` (+N)`) may clip.
 
-Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and restores the static summary (`▸ 󰟶 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row. It is drawn as virtual lines, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
+Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and the summary spinner and restores the static summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row or a thinking icon on the summary row. The activity row is drawn as virtual lines and the spinner as inline virtual text, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
 
 ### Pinned rows
 
@@ -1004,7 +1004,7 @@ A successful `read`, a passing `bash` and a thought get no row at all: the summa
 
 `<Tab>` on the summary row — or on any pinned row — expands the run into the original member blocks in emission order: thinking one-liners and tool blocks with their own thresholds (a `bash` block inside an expanded run is still collapsed to its first line by its own threshold, and `<Tab>` on its header toggles that block). `<Tab>` on the summary row collapses it again, restoring the pinned view exactly. Expanded state is snapshotted coherently: live member updates and member `<Tab>` toggles survive collapse → re-expand losslessly, and a late tool/thinking end on a sealed run updates only that run's member rows — never consuming or deleting prose or user content rendered after the run. Runs are also included in [`pi.toggle_history_blocks()`](api.md) (expand/collapse everything at once), and the copy key (`gy`) on a run copies the members' source text, never the summary line.
 
-While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the activity row below the summary, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — steps and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
+While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the spinner on the summary row and the activity row below it, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — steps and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
 
 ### Classic layout
 

@@ -65,7 +65,7 @@ right-aligned `labelDetails.description`, Vim's `menu` column — and keeps that
 | --- | --- |
 | `PiToolBorder` | Tool block indent / fold glyphs |
 | `PiToolBody` | Shared background painting a tool / bash block as one continuous container (header → footer) |
-| `PiToolRunning` | Spinner on a running tool's header row |
+| `PiToolRunning` | Spinner on a running tool's header row and on a live grouped run's summary row |
 | `PiToolHeader` | Tool block header row (tool name) |
 | `PiToolCall` | Tool input / call summary (main body level, normal text color) |
 | `PiToolOutput` | Tool output body (receded, italic) |
@@ -81,7 +81,7 @@ right-aligned `labelDetails.description`, Vim's `menu` column — and keeps that
 | `PiDiffAddSign` | The `+` sign on added diff lines (semantic color from `DiffAdd`) |
 | `PiDiffDeleteSign` | The `-` sign on removed diff lines (semantic color from `DiffDelete`) |
 
-A grouped [run](ui.md#assistant-runs) adds no groups of its own: its summary row reuses `PiToolBorder` for the fold glyph and `PiToolHeader` for the text, and its pinned rows reuse `PiToolError` (failed call) and `PiToolHeader` / `PiToolCall` (the `edit`/`write` name, path and diffstat).
+A grouped [run](ui.md#assistant-runs) adds no groups of its own: its summary row reuses `PiToolBorder` for the fold glyph, `PiToolHeader` for the text and `PiToolRunning` for the live spinner after the fold, and its pinned rows reuse `PiToolError` (failed call) and `PiToolHeader` / `PiToolCall` (the `edit`/`write` name, path and diffstat).
 
 ## Terminal colours in tool output (`PiAnsi*`)
 

@@ -1,22 +1,26 @@
--- Grouped (quiet) render: the LIVE activity row of an open run.
+-- Grouped (quiet) render: the LIVE animation of an open run.
 --
 -- A grouped run that is still open is the only summary row that animates. It
--- keeps its own buffer text (`_run_summary_text`, no duration while live) and
--- carries ONE `pi-chat` extmark with `virt_lines` BELOW the summary row
--- (`virt_lines_above = false`), re-set on every spinner tick:
+-- keeps its own buffer text (`_run_summary_text`, no duration while live):
+-- fold glyph, then the parts (`▸ 4 steps · ...`), with the spinner frame
+-- drawn inline after the fold through a `pi-chat` extmark, re-set on every
+-- spinner tick. Below it, ONE extmark carries the live activity `virt_lines`
+-- (`virt_lines_above = false`), re-set on the same tick:
 --
---   `  <frame> <icon> <name>  <detail> · <elapsed>`   (an executing call)
---   `  <frame> <thinking icon> <preview>`              (a streaming thought)
---   `  <frame> working… · <elapsed>`                  (nothing executing)
+--   `▸ <frame> 4 steps · ...`                         (the summary row)
+--   `  <icon> <name>  <detail> · <elapsed>`           (an executing call)
+--   `  <thinking icon> <preview>`                     (a streaming thought)
+--   `  working… · <elapsed>`                          (nothing executing)
 --
 -- Rows are ordered oldest-first by emission `seq`, the streaming thought comes
 -- last, at most 3 rows render and the rest collapse into ` (+N)` on the third,
 -- and the elapsed time is appended to the FIRST row only.
 --
--- Because a tick only touches `virt_lines`, the buffer text never changes: no
+-- Because a tick only touches extmarks, the buffer text never changes: no
 -- undo entry, no `changedtick` bump, no cursor displacement. Sealing (agent
--- end, abort) and replaying freeze the row: the mark is dropped and the
--- duration returns to the summary text. Classic mode never opens a run at all.
+-- end, abort) and replaying freeze the row: the marks are dropped and the
+-- duration returns to the summary text; neither a sealed nor a replayed summary
+-- row carries a thinking icon. Classic mode never opens a run at all.
 --
 -- Fixture: direct History calls (no backend, no RPC) driving one live turn.
 
@@ -103,6 +107,22 @@ local function live_mark(h, run)
     return { row = pos[1], col = pos[2], details = pos[3] or {} }
 end
 
+--- The run's inline spinner extmark on its summary row: resolved row/col and
+--- details, or nil when the run carries no summary spinner.
+---@param h pi.ChatHistory
+---@param run pi.HistoryRun
+---@return { row: integer, col: integer, details: table }?
+local function summary_spin_mark(h, run)
+    if not run.summary_spin then
+        return nil
+    end
+    local pos = vim.api.nvim_buf_get_extmark_by_id(h:buf(), h:ns(), run.summary_spin, { details = true })
+    if not pos[1] then
+        return nil
+    end
+    return { row = pos[1], col = pos[2], details = pos[3] or {} }
+end
+
 --- The rendered activity rows (`virt_lines` chunk lists) of a live run.
 ---@param h pi.ChatHistory
 ---@param run pi.HistoryRun
@@ -138,8 +158,8 @@ local function activity_text(h, run)
     return table.concat(out, "\n")
 end
 
---- The activity text of a live run minus the leading spinner token and the
---- elapsed time: the part that says WHAT is executing.
+--- The activity text of a live run minus the leading indent and the elapsed
+--- time: the part that says WHAT is executing.
 ---@param h pi.ChatHistory
 ---@param run pi.HistoryRun
 ---@return string
@@ -147,7 +167,7 @@ local function activity_body(h, run)
     local out = {}
     for i, chunks in ipairs(activity_lines(h, run)) do
         local parts = {}
-        for j = 3, #chunks do
+        for j = 2, #chunks do
             parts[#parts + 1] = chunks[j][1]
         end
         local text = table.concat(parts):gsub(" · %d+ms$", ""):gsub(" · %d+%.%ds$", ""):gsub(" · %d+s$", "")
@@ -169,15 +189,20 @@ local function hl_of(chunks, text)
     return nil
 end
 
---- The spinner glyph of the run's first activity row (its leading token).
+--- The spinner glyph drawn inline after the summary row's fold glyph.
 ---@param h pi.ChatHistory
 ---@param run pi.HistoryRun
 ---@return string frame
 local function frame_of(h, run)
-    local chunks = activity_lines(h, run)[1]
-    assert.are.equal(INDENT, chunks[1][1], "an activity row is indented")
-    assert.are.equal("PiToolRunning", chunks[2][2], "the spinner token is painted as running")
-    return (chunks[2][1]:gsub("%s+$", ""))
+    local m = summary_spin_mark(h, run)
+    assert.is_truthy(m, "the live run has no summary spinner extmark")
+    assert.are.equal(h:_run_summary_row(run), m.row, "the spinner stays on the summary row")
+    assert.are.equal(#FOLD, m.col, "the spinner follows the fold glyph")
+    assert.are.equal("inline", m.details.virt_text_pos, "the spinner is inline virtual text")
+    local virt = m.details.virt_text
+    assert.is_truthy(virt and #virt > 0, "the summary spinner extmark carries no virt_text")
+    assert.are.equal("PiToolRunning", virt[1][2], "the spinner token is painted as running")
+    return (virt[1][1]:gsub("%s+$", ""))
 end
 
 --- Whether any extmark in the whole buffer carries `virt_lines`: the live
@@ -289,19 +314,19 @@ describe("grouped render: live run activity row", function()
         local frame = frame_of(h, run)
         assert.are.equal(3, #frame, "the classic spinner frame is one 3-byte glyph, got " .. vim.inspect(frame))
         assert.are.equal(1, vim.fn.strdisplaywidth(frame), "the spinner frame is one display cell")
+        assert.are.equal(row, summary_spin_mark(h, run).row, "the spinner is painted on the summary row")
         local icon = Tools.get_tool_icon("bash")
+        assert.are.equal(6, #chunks, "indent, icon, name, separator, detail and duration")
         assert.are.equal(INDENT, chunks[1][1], "the row is indented")
         assert.are.equal("PiToolStatus", chunks[1][2], "the indent is plain status chrome")
-        assert.are.equal(frame .. " ", chunks[2][1], "the spinner token follows the indent")
-        assert.are.equal("PiToolRunning", chunks[2][2], "the spinner token is painted as running")
-        assert.are.equal(icon .. " ", chunks[3][1], "the tool's own icon names the row")
-        assert.are.equal("PiToolHeader", chunks[3][2], "the tool icon uses the tool header hl")
-        assert.are.equal("bash", chunks[4][1], "the display name follows the icon")
-        assert.are.equal("PiToolHeader", chunks[4][2], "the display name uses the tool header hl")
-        assert.are.equal("  ", chunks[5][1], "the detail is separated by two spaces")
-        assert.are.equal("PiToolStatus", chunks[5][2], "the separator is plain status chrome")
-        assert.are.equal("git status", chunks[6][1], "the argument detail is the inline text")
-        assert.are.equal("PiToolCall", chunks[6][2], "the detail uses the tool call hl")
+        assert.are.equal(icon .. " ", chunks[2][1], "the tool's own icon names the row")
+        assert.are.equal("PiToolHeader", chunks[2][2], "the tool icon uses the tool header hl")
+        assert.are.equal("bash", chunks[3][1], "the display name follows the icon")
+        assert.are.equal("PiToolHeader", chunks[3][2], "the display name uses the tool header hl")
+        assert.are.equal("  ", chunks[4][1], "the detail is separated by two spaces")
+        assert.are.equal("PiToolStatus", chunks[4][2], "the separator is plain status chrome")
+        assert.are.equal("git status", chunks[5][1], "the argument detail is the inline text")
+        assert.are.equal("PiToolCall", chunks[5][2], "the detail uses the tool call hl")
         local dur_chunk = chunks[#chunks]
         assert.are.equal("PiToolStatus", dur_chunk[2], "the elapsed time is plain status chrome")
         assert.is_truthy(
@@ -311,9 +336,12 @@ describe("grouped render: live run activity row", function()
         assert.is_truthy(has_duration(dur_chunk[1]), "the appended suffix is a real duration")
 
         -- The summary row's own text stays the canonical static summary,
-        -- WITHOUT a duration: the live row carries the clock.
+        -- WITHOUT a duration and WITHOUT a thinking icon: the inline spinner
+        -- and the activity row carry the live state.
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the row text is the run's summary text")
+        assert.are.equal(FOLD .. "1 step · bash", text, "the canonical summary is fold + parts only")
+        assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "no thinking icon on the summary row")
         assert.is_false(has_duration(text), "an open run leaves the duration to the activity row, got: " .. text)
         assert.are.equal(FOLD, text:sub(1, #FOLD), "the row starts with the collapsed fold glyph")
         assert.are.equal(1, #rows_with(h, "1 step · bash"), "exactly one summary row")
@@ -330,6 +358,7 @@ describe("grouped render: live run activity row", function()
 
         local row = h:_run_summary_row(run)
         local first_id = run.live_lines
+        local first_spin_id = run.summary_spin
         local first_frame = frame_of(h, run)
         local first_row = line_at(h, row)
         local first_lines = lines_of(h)
@@ -344,7 +373,9 @@ describe("grouped render: live run activity row", function()
         assert.are.same(first_lines, lines_of(h), "a tick never inserts, removes or rewrites buffer text")
         assert.are.equal(first_row, line_at(h, row), "a tick never rewrites the summary row")
         assert.are.equal(first_id, run.live_lines, "the activity row is redrawn in place under one id")
+        assert.are.equal(first_spin_id, run.summary_spin, "the summary spinner updates in place under one id")
         assert.are.equal(row, live_mark(h, run).row, "the activity row stays anchored on the summary row")
+        assert.are.equal(row, summary_spin_mark(h, run).row, "the summary spinner stays on the summary row")
 
         h:clear()
     end)
@@ -362,13 +393,14 @@ describe("grouped render: live run activity row", function()
             return activity_text(h, run):find("expiry", 1, true) ~= nil
         end, "the thinking preview in the activity row")
         local think_row = activity_lines(h, run)[1]
+        assert.are.equal(INDENT, think_row[1][1], "the thinking row is indented")
         assert.are.equal(
             Config.options.labels.thinking .. " ",
-            think_row[3][1],
+            think_row[2][1],
             "the thinking row names itself with the configured thinking label"
         )
-        assert.are.equal("PiThinking", think_row[3][2], "the thinking label uses the thinking hl")
-        local preview = think_row[4]
+        assert.are.equal("PiThinking", think_row[2][2], "the thinking label uses the thinking hl")
+        local preview = think_row[3]
         assert.are.equal("PiThinkingPreview", preview[2], "the streaming preview uses the preview hl")
         assert.is_truthy(preview[1]:find("expiry", 1, true), "the preview shows the streaming thought")
         assert.is_truthy(has_duration(think_row[#think_row][1]), "the first row carries the elapsed time")
@@ -434,10 +466,13 @@ describe("grouped render: live run activity row", function()
 
         assert.is_nil(run.live_lines, "a sealed run keeps no activity row")
         assert.is_nil(live_mark(h, run), "the activity extmark is gone")
+        assert.is_nil(run.summary_spin, "the seal drops the summary spinner extmark")
+        assert.is_nil(summary_spin_mark(h, run), "the summary spinner mark is gone")
         assert.is_false(any_virt_lines(h), "no virt_lines survive the seal")
 
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the sealed row is the canonical static summary")
+        assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "the sealed summary has no thinking icon")
         assert.is_true(has_duration(text), "the sealed summary carries its duration again, got: " .. text)
         assert.are.equal(FOLD, text:sub(1, #FOLD), "the sealed row keeps its fold glyph")
 
@@ -458,11 +493,19 @@ describe("grouped render: live run activity row", function()
         assert.is_true(run.replay, "the run is a replay run")
         assert.is_nil(run.live_lines, "a replayed run never gets an activity row")
         assert.is_nil(live_mark(h, run), "no activity extmark for a replayed run")
+        assert.is_nil(run.summary_spin, "a replayed run never gets a summary spinner")
+        assert.is_nil(summary_spin_mark(h, run), "no summary spinner mark for a replayed run")
         assert.is_false(any_virt_lines(h), "no activity row is painted for a replayed run")
         local row = h:_run_summary_row(run)
+        assert.are.equal(FOLD, line_at(h, row):sub(1, #FOLD), "the replayed summary starts with the fold glyph")
+        assert.is_nil(
+            line_at(h, row):find(Config.options.labels.thinking, 1, true),
+            "the replayed summary row carries no thinking icon"
+        )
 
         pump(400)
         assert.is_nil(run.live_lines, "still no activity row after ticks")
+        assert.is_nil(run.summary_spin, "still no summary spinner after ticks")
         assert.is_false(any_virt_lines(h), "still no activity row in the buffer after ticks")
 
         h:on_tool_end("bash", "replay-1", txt("ok one"), false, { replay = true, ended_at = base + 4000 })
@@ -481,9 +524,11 @@ describe("grouped render: live run activity row", function()
         pump(200)
         assert.is_true(run.sealed, "the replay run seals at the true turn end")
         assert.is_nil(run.live_lines, "a sealed replayed run has no activity row")
+        assert.is_nil(run.summary_spin, "a sealed replayed run has no summary spinner")
         assert.is_false(any_virt_lines(h), "no activity row after the sealed replay")
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the replayed row is the static summary")
+        assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "no thinking icon on the replayed row")
         assert.is_true(text:find("2 bash", 1, true) ~= nil, "both replayed calls are counted, got: " .. text)
 
         h:clear()
@@ -544,6 +589,8 @@ describe("grouped render: live run activity row", function()
         )
         assert.is_nil(h._run, "the seal closes the open run")
         assert.is_nil(run.live_lines, "the seal drops the run's activity-row extmark")
+        assert.is_nil(run.summary_spin, "the seal drops the summary spinner extmark")
+        assert.is_nil(summary_spin_mark(h, run), "the summary spinner mark is gone")
         assert.is_false(any_virt_lines(h), "the seal drops the activity row")
 
         h:clear()
@@ -568,10 +615,14 @@ describe("grouped render: live run activity row", function()
         assert.is_true(run.aborted, "the run records the abort")
         assert.is_nil(run.live_lines, "an aborted run keeps no activity row")
         assert.is_nil(live_mark(h, run), "the activity extmark is gone after the abort")
+        assert.is_nil(run.summary_spin, "an aborted run keeps no summary spinner")
+        assert.is_nil(summary_spin_mark(h, run), "the summary spinner mark is gone after the abort")
         assert.is_false(any_virt_lines(h), "no activity row survives the abort")
 
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the aborted row is the static summary")
+        assert.are.equal(FOLD .. "1 step · bash · 1 failed", text, "aborted summary is fold + parts")
+        assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "the aborted summary has no thinking icon")
         assert.is_false(has_duration(text), "an aborted summary renders no duration, got: " .. text)
         assert.is_truthy(text:find("boom", 1, true) ~= nil or #rows_with(h, "boom") >= 1, "the abort message renders")
 
@@ -588,6 +639,7 @@ describe("grouped render: live run activity row", function()
 
         local row = h:_run_summary_row(run)
         assert.are.equal(row, live_mark(h, run).row, "the activity row starts on the summary row")
+        assert.are.equal(row, summary_spin_mark(h, run).row, "the summary spinner starts on the summary row")
         local before = activity_body(h, run)
 
         vim.api.nvim_win_set_cursor(win, { row + 1, 0 })
@@ -597,6 +649,7 @@ describe("grouped render: live run activity row", function()
         assert.is_true(run.expanded, "the live run is expanded")
         assert.are.equal(row, h:_run_summary_row(run), "expanding keeps the summary on its row")
         assert.are.equal(row, live_mark(h, run).row, "the activity row follows the summary row")
+        assert.are.equal(row, summary_spin_mark(h, run).row, "the summary spinner follows the summary row")
         assert.are.equal(
             Tools.GLYPHS.FOLD_OPEN,
             line_at(h, row):sub(1, #Tools.GLYPHS.FOLD_OPEN),
@@ -615,6 +668,7 @@ describe("grouped render: live run activity row", function()
         assert.is_false(run.expanded, "the live run is collapsed again")
         assert.are.equal(row, h:_run_summary_row(run), "collapsing keeps the summary on its row")
         assert.are.equal(row, live_mark(h, run).row, "the activity row is still on the summary row")
+        assert.are.equal(row, summary_spin_mark(h, run).row, "the summary spinner is still on the summary row")
         assert.are.equal(before, activity_body(h, run), "the activity row is still there after collapsing")
 
         h:clear()

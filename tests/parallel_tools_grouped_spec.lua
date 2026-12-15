@@ -577,9 +577,7 @@ describe("grouped render: parallel tool calls", function()
             assert.is_true(run.aborted, "affected run marked aborted")
             assert.are.equal(0, run.elapsed_ms, "aborted run keeps zero elapsed time")
             local summary = lines_of(h1)[h1:_run_summary_row(run) + 1]
-            local expected = Tools.GLYPHS.FOLD_CLOSE
-                .. Config.options.labels.thinking
-                .. " 2 steps · 2 bash · 2 failed"
+            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · 2 failed"
             assert.are.equal(expected, summary, "aborted summary omits duration")
             assert.is_nil(summary:find("%d+ms"), "no ms duration token in the aborted summary")
             assert.is_nil(summary:find("%d+s"), "no seconds duration token in the aborted summary")
@@ -755,9 +753,7 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(BASE + 35400, run.end_ms, "max toolResult timestamp wins")
             assert.are.equal(35400, run.elapsed_ms, "duration is max end minus first start")
             local summary = lines_of(h)[h:_run_summary_row(run) + 1]
-            local expected = Tools.GLYPHS.FOLD_CLOSE
-                .. Config.options.labels.thinking
-                .. " 2 steps · 2 bash · 35.4s · 1 failed"
+            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · 35.4s · 1 failed"
             assert.are.equal(expected, summary, "replayed run summary carries derived duration and failure")
 
             local failures = rows_with(h, Config.options.labels.tool_failure)

@@ -456,11 +456,16 @@ describe("grouped render: runs", function()
         build_turn(h)
 
         assert.are.equal(0, #h._runs, "classic mode opens no runs")
-        assert.are.equal(
-            0,
-            count_prefix(h, Tools.GLYPHS.FOLD_CLOSE .. Config.options.labels.thinking),
-            "no summary rows"
-        )
+        local summaries = 0
+        for _, line in ipairs(lines_of(h)) do
+            if
+                vim.startswith(line, Tools.GLYPHS.FOLD_CLOSE)
+                and line:sub(#Tools.GLYPHS.FOLD_CLOSE + 1):match("^%d+ step")
+            then
+                summaries = summaries + 1
+            end
+        end
+        assert.are.equal(0, summaries, "no summary rows")
         assert.are.equal(4, #rows_with(h, Config.options.labels.agent_response), "one label per assistant message")
         assert.is_truthy(text_of(h):find(bash_cmd, 1, true), "bash block renders normally")
 
