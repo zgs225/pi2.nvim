@@ -458,27 +458,29 @@ local function group_by_worktree(flat)
     return out
 end
 
---- Format a worktree group header: `▾ 󰙅 name (n) · ~/path`, the member count
---- shown while collapsed (same convention as a collapsed parent row). The count
---- sits in front of the path: the list window does not wrap, so the long path
---- is the part cut at the right edge (with an ellipsis, see `fit_row`), never
---- the fold count.
+--- Format a worktree group header: `󰙅 ▾ name (n) · ~/path`, the member count
+--- shown while collapsed (same convention as a collapsed parent row). The fold
+--- arrow follows the worktree glyph, so a leading `▾`/`▸` in the list always
+--- belongs to a session's sub-session fold — the two folds stay distinguishable
+--- at the same indentation instead of costing the narrow sidebar a column.
+--- The count sits in front of the path: the list window does not wrap, so the
+--- long path is the part cut at the right edge (with an ellipsis, see
+--- `fit_row`), never the fold count. The glyph and arrow share the worktree
+--- highlight, so the whole header reads as one unit.
 ---@param row pi.SessionsListRow
 ---@return string line
 ---@return integer[][] chunks
 function M.format_group_line(row)
-    local prefix = row.collapsed and "▸ " or "▾ "
+    local fold = row.collapsed and "▸ " or "▾ "
     local count = (row.collapsed and row.child_count and row.child_count > 0) and (" (" .. row.child_count .. ")") or ""
     local name = sanitize_text(row.worktree or WORKTREE_GLYPH)
     local path = sanitize_text(row.worktree_path or "")
     local label = name .. count
     local separator = path ~= "" and (" · " .. path) or ""
-    local line = prefix .. WORKTREE_GLYPH .. " " .. label .. separator
-    local glyph_start = #prefix
-    local label_start = glyph_start + #WORKTREE_GLYPH + 1
+    local line = WORKTREE_GLYPH .. " " .. fold .. label .. separator
+    local label_start = #WORKTREE_GLYPH + 1 + #fold
     local chunks = {
-        { 0, #prefix, "PiSessionsListDotDim" },
-        { glyph_start, glyph_start + #WORKTREE_GLYPH, "PiSessionsListWorktree" },
+        { 0, label_start, "PiSessionsListWorktree" },
         { label_start, label_start + #label, "PiSessionsListWorktree" },
     }
     if separator ~= "" then

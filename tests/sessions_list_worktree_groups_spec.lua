@@ -1,5 +1,5 @@
 -- :PiSessions worktree grouping: rows are grouped under a
--- `▾ 󰙅 name · path` header only when the listed sessions span at least two
+-- `󰙅 ▾ name · path` header only when the listed sessions span at least two
 -- distinct git worktrees — a single-worktree (or non-git) list keeps exactly
 -- the flat shape it always had. Covers the threshold, the group header
 -- format, fold reuse (`▸`/`▾ (n)` over `parent_folds`), group-header key
@@ -309,18 +309,18 @@ describe(":PiSessions worktree grouping", function()
 
             local line, chunks = SessionList.format_line(rows[1], 0)
             local path = vim.fn.fnamemodify("/repo/main", ":~")
-            assert.are.equal("▾ " .. GLYPH .. " main · " .. path, line)
+            assert.are.equal(GLYPH .. " ▾ main · " .. path, line)
 
-            -- Prefix is dim, glyph + name carry the worktree group, and the
-            -- (long) path is the dim trailing part that clipping may cut.
+            -- The glyph and its fold arrow share the worktree color so the
+            -- whole header reads as one unit, and the (long) path is the dim
+            -- trailing part that clipping may cut.
             assert.are.equal(0, chunks[1][1])
-            assert.are.equal("PiSessionsListDotDim", chunks[1][3])
+            assert.are.equal("PiSessionsListWorktree", chunks[1][3])
+            assert.are.equal(GLYPH .. " ▾ ", line:sub(chunks[1][1] + 1, chunks[1][2]))
             assert.are.equal("PiSessionsListWorktree", chunks[2][3])
-            assert.are.equal(GLYPH, line:sub(chunks[2][1] + 1, chunks[2][2]))
-            assert.are.equal("PiSessionsListWorktree", chunks[3][3])
-            assert.are.equal("main", line:sub(chunks[3][1] + 1, chunks[3][2]))
-            assert.are.equal("PiSessionsListDotDim", chunks[4][3])
-            assert.are.equal(" · " .. path, line:sub(chunks[4][1] + 1, chunks[4][2]))
+            assert.are.equal("main", line:sub(chunks[2][1] + 1, chunks[2][2]))
+            assert.are.equal("PiSessionsListDotDim", chunks[3][3])
+            assert.are.equal(" · " .. path, line:sub(chunks[3][1] + 1, chunks[3][2]))
         end)
 
         it("renders a collapsed group with ▸ and its member count before the path", function()
@@ -331,13 +331,13 @@ describe(":PiSessions worktree grouping", function()
                 worktree = "wt",
                 worktree_path = "~/wt",
             })
-            assert.are.equal("▸ " .. GLYPH .. " wt (3) · ~/wt", line)
+            assert.are.equal(GLYPH .. " ▸ wt (3) · ~/wt", line)
 
             -- The count sits in the worktree-colored label, ahead of the path:
             -- a clipped header loses the path, never the fold count.
-            local label = line:sub(chunks[3][1] + 1, chunks[3][2])
+            local label = line:sub(chunks[2][1] + 1, chunks[2][2])
             assert.are.equal("wt (3)", label)
-            assert.are.equal(" · ~/wt", line:sub(chunks[4][1] + 1, chunks[4][2]))
+            assert.are.equal(" · ~/wt", line:sub(chunks[3][1] + 1, chunks[3][2]))
         end)
 
         it("keeps the member count when a parent inside the group folds", function()
@@ -393,7 +393,7 @@ describe(":PiSessions worktree grouping", function()
                     worktree_path = "~/wt",
                 })
             )
-            assert.are.equal("▾ " .. GLYPH .. " wt · ~/wt", line)
+            assert.are.equal(GLYPH .. " ▾ wt · ~/wt", line)
         end)
     end)
 
@@ -457,13 +457,13 @@ describe(":PiSessions worktree grouping", function()
 
                 local lines = buffer_lines()
                 assert.are.equal(4, #lines)
-                assert.is_truthy(lines[1]:find("▾ " .. GLYPH, 1, true))
+                assert.is_truthy(lines[1]:find(GLYPH .. " ▾", 1, true))
 
                 -- Collapse the first group on its header row.
                 press_key("<Tab>")
                 lines = buffer_lines()
                 assert.are.equal(3, #lines)
-                assert.is_truthy(lines[1]:find("▸ " .. GLYPH, 1, true))
+                assert.is_truthy(lines[1]:find(GLYPH .. " ▸", 1, true))
                 assert.is_truthy(lines[1]:find("(1)", 1, true))
                 -- Cursor stays on the header it folded.
                 assert.are.equal(1, vim.api.nvim_win_get_cursor(0)[1])
@@ -472,19 +472,19 @@ describe(":PiSessions worktree grouping", function()
                 press_key("za")
                 lines = buffer_lines()
                 assert.are.equal(4, #lines)
-                assert.is_truthy(lines[1]:find("▾ " .. GLYPH, 1, true))
+                assert.is_truthy(lines[1]:find(GLYPH .. " ▾", 1, true))
 
                 -- zM folds every group, zR expands them.
                 press_key("zM")
                 lines = buffer_lines()
                 assert.are.equal(2, #lines)
-                assert.is_truthy(lines[1]:find("▸ " .. GLYPH, 1, true))
-                assert.is_truthy(lines[2]:find("▸ " .. GLYPH, 1, true))
+                assert.is_truthy(lines[1]:find(GLYPH .. " ▸", 1, true))
+                assert.is_truthy(lines[2]:find(GLYPH .. " ▸", 1, true))
 
                 press_key("zR")
                 lines = buffer_lines()
                 assert.are.equal(4, #lines)
-                assert.is_truthy(lines[1]:find("▾ " .. GLYPH, 1, true))
+                assert.is_truthy(lines[1]:find(GLYPH .. " ▾", 1, true))
             end)
         end)
 
@@ -551,7 +551,7 @@ describe(":PiSessions worktree grouping", function()
                 press_key("<Tab>")
                 lines = buffer_lines()
                 assert.are.equal(3, #lines)
-                assert.is_truthy(lines[3]:find("▸ " .. GLYPH .. " wt", 1, true))
+                assert.is_truthy(lines[3]:find(GLYPH .. " ▸ wt", 1, true))
                 assert.is_truthy(lines[3]:find("(2)", 1, true))
             end)
         end)
@@ -599,8 +599,8 @@ describe(":PiSessions worktree grouping", function()
                     -- fetched asynchronously, so pin the headers instead).
                     local lines = buffer_lines()
                     assert.are.equal(4, #lines)
-                    assert.is_truthy(lines[1]:find(GLYPH .. " main", 1, true))
-                    assert.is_truthy(lines[3]:find(GLYPH .. " wt", 1, true))
+                    assert.is_truthy(lines[1]:find(GLYPH .. " ▾ main", 1, true))
+                    assert.is_truthy(lines[3]:find(GLYPH .. " ▾ wt", 1, true))
                     vim.api.nvim_win_set_cursor(0, { 4, 0 })
                     press_key("p")
                 end)
