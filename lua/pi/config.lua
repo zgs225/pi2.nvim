@@ -172,6 +172,7 @@
 ---@class pi.StatusLineModelConfig
 ---@field icon? string|false Prefix icon rendered before the component text. Use false to disable.
 ---@field provider? "never"|"ambiguous"|"always" Show the provider alongside the model id: "never" hides it, "ambiguous" (default) shows it only when the same model id exists under several providers/endpoints, "always" shows it unconditionally
+---@field provider_aliases? table<string, string> Short provider labels used in the `@alias` suffix (e.g. `{ cliproxyapi = "cpa" }`). Unmapped providers fall back to their full id
 
 ---@class pi.StatusLineThinkingLevelConfig
 ---@field icon? string Icon displayed for this level.
@@ -179,9 +180,9 @@
 ---@field hl? string Highlight group for this level (overrides the default level color).
 
 ---@class pi.StatusLineThinkingConfig
----@field icon? string|false Default/fallback prefix icon. Use false to disable.
----@field colored? boolean Colorize thinking indicator per level (default false).
----@field levels? table<string, pi.StatusLineThinkingLevelConfig> Level-specific icon/text/hl mappings.
+---@field icon? string|false Default/fallback prefix icon. Use false to disable (default false).
+---@field colored? boolean Colorize thinking indicator per level (default true).
+---@field levels? table<string, pi.StatusLineThinkingLevelConfig> Level-specific icon/text/hl mappings (defaults are the lowercase level words).
 
 ---@class pi.StatusLineComponents
 ---@field tokens? pi.StatusLineComponentConfig
@@ -659,7 +660,7 @@ local defaults = {
         layout = {
             left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
             center = { "spinner" },
-            right = { "model", "   ", "thinking" },
+            right = { "model", " · ", "thinking" },
         },
         components = {
             tokens = { icon = "" },
@@ -668,18 +669,18 @@ local defaults = {
             compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
             attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
-            model = { icon = "󰚩", provider = "ambiguous" },
+            model = { icon = false, provider = "ambiguous", provider_aliases = { cliproxyapi = "cpa" } },
             thinking = {
-                icon = "󰌵",
-                colored = false,
+                icon = false,
+                colored = true,
                 levels = {
-                    off = { icon = "󰹏", text = "" },
-                    minimal = { text = "MIN" },
-                    low = { text = "L" },
-                    medium = { text = "M" },
-                    high = { text = "H" },
-                    xhigh = { text = "X" },
-                    max = { text = "MAX" },
+                    off = { text = "off" },
+                    minimal = { text = "minimal" },
+                    low = { text = "low" },
+                    medium = { text = "medium" },
+                    high = { text = "high" },
+                    xhigh = { text = "xhigh" },
+                    max = { text = "max" },
                 },
             },
             queue = { icon = "⏵" },

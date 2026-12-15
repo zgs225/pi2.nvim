@@ -422,7 +422,7 @@ padding virtual lines, so it sits directly under what you type and above the
 editor's own statusline. It is composed in three groups:
 
 ```
-63.9%/200k  󰵚  󰏗 37k        ⠋ Working… 12s        claude-opus-4-6 󰌵 H
+63.9%/200k  󰵚  󰏗 37k        ⠋ Working… 12s        deepseek-flash@cpa · max
 └──────────── left ────────┴──── center ────┴──────── right ────────┘
 ```
 
@@ -430,7 +430,11 @@ editor's own statusline. It is composed in three groups:
 - **Centre** carries the live turn: `spinner` — frame, status verb, elapsed time
   and a thinking suffix. It has priority; on a narrow window the left and right
   groups are truncated into what remains.
-- **Right** carries identity: `model`, then `thinking` level.
+- **Right** carries identity: `model`, then `thinking` level, joined by a
+  compact ` · ` separator as in `deepseek-flash@cpa · max`. Model and thinking
+  icons are off by default; levels are full lowercase words coloured per level,
+  and provider ambiguity is attached as `@<alias>` (or `@<alias>:<host>` for
+  endpoint ambiguity).
 - A component with nothing to say is skipped **together with its separator**, so
   the line never shows dangling gaps. Separators are ordinary strings in the
   layout list, which makes the spacing configurable with the same list.

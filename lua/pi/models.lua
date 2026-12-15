@@ -5,6 +5,7 @@ local M = {}
 local Config = require("pi.config")
 local Notify = require("pi.notify")
 local ScopedModels = require("pi.scoped_models")
+local StatusDisplay = require("pi.status_display")
 
 --- Resolve configured model entries against available backend models.
 --- Returns the matched subset in config order.
@@ -113,12 +114,16 @@ end
 --- providers, or under one provider through >= 2 distinct base URLs (custom
 --- gateways/proxies). Same provider + same baseUrl = the same endpoint, so
 --- duplicate listings never count.
+--- The suffix is `@alias` (or `@alias:host` for endpoint ambiguity), using the
+--- `model.provider_aliases` map. If two ambiguous providers resolve to the same
+--- alias, both fall back to their full provider id so the suffix stays
+--- unambiguous.
 --- Returns nil when the id is unambiguous, when the current model is not in
 --- the list at all, or when the list is unusable — the caller then shows the
 --- bare id.
 ---@param current table backend Model object (.provider, .id, .baseUrl?)
 ---@param all_models table[] models from get_available_models
----@return string? suffix e.g. "[anthropic]" or "[openai@api.example.com]"
+---@return string? suffix e.g. "@anthropic" or "@openai:api.example.com"
 function M.ambiguity_suffix(current, all_models)
     local id = type(current) == "table" and current.id or nil
     if type(id) ~= "string" or type(all_models) ~= "table" then
@@ -149,7 +154,32 @@ function M.ambiguity_suffix(current, all_models)
         return nil
     end
     if provider_count > 1 then
-        return "[" .. current.provider .. "]"
+        -- Labels must stay unique across the whole ambiguity set, and a
+        -- fallback label can itself collide with a third provider's alias
+        -- (p -> x, q -> x, r -> p): resolve every provider symmetrically
+        -- until the fallbacks stop changing.
+        ---@type table<string, string>
+        local labels = {}
+        for provider in pairs(providers) do
+            labels[provider] = StatusDisplay.provider_alias(provider) or provider
+        end
+        local changed = true
+        while changed do
+            changed = false
+            local counts = {} ---@type table<string, integer>
+            for _, label in pairs(labels) do
+                counts[label] = (counts[label] or 0) + 1
+            end
+            for provider, label in pairs(labels) do
+                if counts[label] > 1 and label ~= provider then
+                    -- A shared short label cannot tell the providers apart;
+                    -- the (unique) full provider id can.
+                    labels[provider] = provider
+                    changed = true
+                end
+            end
+        end
+        return StatusDisplay.provider_tag(labels[current.provider])
     end
     local provider = next(providers)
     local url_count = 0
@@ -160,12 +190,9 @@ function M.ambiguity_suffix(current, all_models)
         return nil
     end
     -- Same provider, several endpoints: label by endpoint host. Without a
-    -- parseable host the bare provider still marks the ambiguity.
-    local host = host_of(current.baseUrl)
-    if host then
-        return "[" .. provider .. "@" .. host .. "]"
-    end
-    return "[" .. provider .. "]"
+    -- parseable host the bare alias still marks the ambiguity.
+    local alias = StatusDisplay.provider_alias(provider) or provider
+    return StatusDisplay.provider_tag(alias, host_of(current.baseUrl))
 end
 
 --- Send `set_model` and keep the session's model pin in sync with it.

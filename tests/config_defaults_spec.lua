@@ -54,9 +54,22 @@ describe("config defaults", function()
             assert.are.equal(0.85, float.height)
         end)
 
-        it("keeps the statusline quiet by default", function()
-            local components = Config.options.statusline.components
-            assert.is_false(components.thinking.colored)
+        it("ships the text-first statusline defaults", function()
+            local statusline = Config.options.statusline
+            local components = statusline.components
+            assert.are.same({ "model", " · ", "thinking" }, statusline.layout.right)
+            assert.is_true(components.thinking.colored)
+            assert.is_false(components.thinking.icon)
+            assert.are.equal("off", components.thinking.levels.off.text)
+            assert.are.equal("minimal", components.thinking.levels.minimal.text)
+            assert.are.equal("low", components.thinking.levels.low.text)
+            assert.are.equal("medium", components.thinking.levels.medium.text)
+            assert.are.equal("high", components.thinking.levels.high.text)
+            assert.are.equal("xhigh", components.thinking.levels.xhigh.text)
+            assert.are.equal("max", components.thinking.levels.max.text)
+            assert.is_false(components.model.icon)
+            assert.are.equal("ambiguous", components.model.provider)
+            assert.are.equal("cpa", components.model.provider_aliases.cliproxyapi)
             assert.are.equal("near", components.compaction.countdown)
             -- `near` still starts at 80% of the auto-compaction threshold.
             assert.are.equal(80, components.compaction.near)

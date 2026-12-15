@@ -143,15 +143,64 @@ describe("models.ambiguity_suffix", function()
         assert.is_nil(Models.ambiguity_suffix({ provider = "kimi-coding", id = "k3" }, all_models))
     end)
 
-    it("returns [provider] when the id exists under several providers", function()
+    it("returns @provider when the id exists under several providers", function()
         assert.are.equal(
-            "[deepseek]",
+            "@deepseek",
             Models.ambiguity_suffix({ provider = "deepseek", id = "deepseek-v4-flash" }, all_models)
         )
         assert.are.equal(
-            "[opencode-go]",
+            "@opencode-go",
             Models.ambiguity_suffix({ provider = "opencode-go", id = "deepseek-v4-flash" }, all_models)
         )
+    end)
+
+    it("uses the provider_aliases map for the provider label", function()
+        local list = {
+            { provider = "cliproxyapi", id = "deepseek-flash" },
+            { provider = "deepseek", id = "deepseek-flash" },
+        }
+        assert.are.equal("@cpa", Models.ambiguity_suffix({ provider = "cliproxyapi", id = "deepseek-flash" }, list))
+    end)
+
+    it("falls back to the full provider id when two providers share an alias", function()
+        local list = {
+            { provider = "cliproxyapi", id = "deepseek-flash" },
+            { provider = "cpa", id = "deepseek-flash" },
+        }
+        assert.are.equal(
+            "@cliproxyapi",
+            Models.ambiguity_suffix({ provider = "cliproxyapi", id = "deepseek-flash" }, list)
+        )
+        assert.are.equal("@cpa", Models.ambiguity_suffix({ provider = "cpa", id = "deepseek-flash" }, list))
+    end)
+
+    describe("three-provider collisions", function()
+        before_each(function()
+            Config.setup({
+                statusline = {
+                    components = { model = { provider_aliases = { p = "x", q = "x", r = "p" } } },
+                },
+            })
+        end)
+
+        after_each(function()
+            Config.setup({})
+        end)
+
+        it("resolves fallback labels symmetrically so p and r stay distinct", function()
+            local list = {
+                { provider = "p", id = "shared" },
+                { provider = "q", id = "shared" },
+                { provider = "r", id = "shared" },
+            }
+            local p = Models.ambiguity_suffix({ provider = "p", id = "shared" }, list)
+            local q = Models.ambiguity_suffix({ provider = "q", id = "shared" }, list)
+            local r = Models.ambiguity_suffix({ provider = "r", id = "shared" }, list)
+            assert.are.equal("@p", p)
+            assert.are.equal("@q", q)
+            assert.are.equal("@r", r)
+            assert.are_not.equal(p, r)
+        end)
     end)
 
     it("returns nil when duplicates share provider and baseUrl (same endpoint)", function()
@@ -164,7 +213,7 @@ describe("models.ambiguity_suffix", function()
         assert.is_nil(suffix)
     end)
 
-    it("labels endpoint-level ambiguity with provider@host", function()
+    it("labels endpoint-level ambiguity with @provider:host", function()
         local list = {
             { provider = "openai", id = "gpt-x", baseUrl = "https://api.openai.com" },
             { provider = "openai", id = "gpt-x", baseUrl = "https://gateway.internal:8080/v1" },
@@ -173,7 +222,19 @@ describe("models.ambiguity_suffix", function()
             { provider = "openai", id = "gpt-x", baseUrl = "https://gateway.internal:8080/v1" },
             list
         )
-        assert.are.equal("[openai@gateway.internal:8080]", suffix)
+        assert.are.equal("@openai:gateway.internal:8080", suffix)
+    end)
+
+    it("uses the alias in an endpoint-level suffix", function()
+        local list = {
+            { provider = "cliproxyapi", id = "deepseek-flash", baseUrl = "https://api.example.com/v1" },
+            { provider = "cliproxyapi", id = "deepseek-flash", baseUrl = "https://gateway.internal:8080/v1" },
+        }
+        local suffix = Models.ambiguity_suffix(
+            { provider = "cliproxyapi", id = "deepseek-flash", baseUrl = "https://gateway.internal:8080/v1" },
+            list
+        )
+        assert.are.equal("@cpa:gateway.internal:8080", suffix)
     end)
 
     it("strips scheme, path and default ports from the host label", function()
@@ -183,7 +244,7 @@ describe("models.ambiguity_suffix", function()
         }
         local suffix =
             Models.ambiguity_suffix({ provider = "openai", id = "gpt-x", baseUrl = "https://api.openai.com/v1" }, list)
-        assert.are.equal("[openai@api.openai.com]", suffix)
+        assert.are.equal("@openai:api.openai.com", suffix)
     end)
 
     it("falls back to the bare provider when the current baseUrl is missing", function()
@@ -191,7 +252,7 @@ describe("models.ambiguity_suffix", function()
             { provider = "openai", id = "gpt-x", baseUrl = "https://api.openai.com" },
             { provider = "openai", id = "gpt-x", baseUrl = "https://gateway.internal" },
         }
-        assert.are.equal("[openai]", Models.ambiguity_suffix({ provider = "openai", id = "gpt-x" }, list))
+        assert.are.equal("@openai", Models.ambiguity_suffix({ provider = "openai", id = "gpt-x" }, list))
     end)
 
     it("returns nil when the current model is absent from the list", function()
