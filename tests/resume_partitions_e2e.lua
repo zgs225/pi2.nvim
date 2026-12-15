@@ -310,9 +310,27 @@ local ok, err = pcall(function()
     picker:set_prompt("polish")
     local by_name = vim.wait(15000, function()
         local current = row_texts(picker)
-        return find_row(current, "󰙅 polish") ~= nil and find_row(current, "2026-01-03  deploy notes") ~= nil
+        return find_row(current, "󰙅 polish") ~= nil
+            and find_row(current, "2026-01-03  deploy notes") ~= nil
+            and find_row(current, "󰙅 fix-auth") == nil
+            and find_row(current, "2026-01-02  auth session") == nil
     end, 20)
     check("worktree name matches its partition and sessions", by_name)
+    local by_name_rows = row_texts(picker)
+    local by_name_title = find_row(by_name_rows, "󰙅 polish")
+    local by_name_session = find_row(by_name_rows, "2026-01-03  deploy notes")
+    check(
+        "worktree name search shows only that partition, title above sessions",
+        by_name
+            and by_name_title ~= nil
+            and by_name_session ~= nil
+            and by_name_title < by_name_session
+            and find_row(by_name_rows, "󰙅 fix-auth") == nil
+            and find_row(by_name_rows, "2026-01-02  auth session") == nil
+            and find_row(by_name_rows, "2026-01-01  main session") == nil
+            and find_row(by_name_rows, "2026-01-04  external session") == nil,
+        table.concat(by_name_rows, " | ")
+    )
 
     -- Open in the matching checkout --------------------------------------------
 
