@@ -216,7 +216,7 @@ describe(":PiSessions n (new session in this checkout)", function()
                 SessionList.open()
                 local lines = buffer_lines()
                 assert.are.equal(4, #lines)
-                assert.is_truthy(lines[3]:find(GLYPH .. " wt", 1, true))
+                assert.is_truthy(lines[3]:find(GLYPH .. " ▾ wt", 1, true))
 
                 open_under_cursor(3)
 
@@ -234,7 +234,7 @@ describe(":PiSessions n (new session in this checkout)", function()
                 -- Line 4 is the member row: no group glyph, indented beneath
                 -- the `wt` header on line 3.
                 assert.is_nil(lines[4]:find(GLYPH, 1, true))
-                assert.is_truthy(lines[3]:find(GLYPH .. " wt", 1, true))
+                assert.is_truthy(lines[3]:find(GLYPH .. " ▾ wt", 1, true))
 
                 open_under_cursor(4)
 
@@ -303,7 +303,7 @@ describe(":PiSessions n (new session in this checkout)", function()
                 SessionList.open()
                 local lines = buffer_lines()
                 assert.are.equal(4, #lines)
-                assert.is_truthy(lines[3]:find(GLYPH .. " gone", 1, true))
+                assert.is_truthy(lines[3]:find(GLYPH .. " ▾ gone", 1, true))
                 -- Let the initial name fetch settle so the comparison below
                 -- cannot race the placeholder redraw.
                 vim.wait(1000, function()
@@ -394,7 +394,10 @@ describe(":PiSessions n (new session in this checkout)", function()
                     ---@return integer
                     local function header_line(name)
                         for index, line in ipairs(buffer_lines()) do
-                            if line:find(GLYPH .. " " .. name, 1, true) then
+                            if
+                                line:find(GLYPH .. " ▾ " .. name, 1, true)
+                                or line:find(GLYPH .. " ▸ " .. name, 1, true)
+                            then
                                 return index
                             end
                         end

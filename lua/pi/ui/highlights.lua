@@ -279,8 +279,8 @@ local function set_defaults()
     vim.api.nvim_set_hl(0, "PiSessionsListPending", { default = true, fg = comment.fg, italic = true })
     vim.api.nvim_set_hl(0, "PiSessionsListSpinner", { default = true, fg = special.fg })
     vim.api.nvim_set_hl(0, "PiSessionsListFloatTitle", { default = true, fg = title.fg, bold = true })
-    -- Worktree group header (`󰙅 name · ~/path`) in :PiSessions; rows under a
-    -- group name their worktree in the row body.
+    -- Worktree group header (`󰙅 ▾ name · ~/path`, fold arrow included) in
+    -- :PiSessions; rows under a group name their worktree in the row body.
     vim.api.nvim_set_hl(0, "PiSessionsListWorktree", { default = true, fg = title.fg, bold = true, italic = true })
 
     -- Background tasks panel (:PiTasks): running spins in the info hue,

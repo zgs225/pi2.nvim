@@ -205,7 +205,7 @@ The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`
 | `PiSessionsListDotDim` | Dim phase of blinking dots |
 | `PiSessionsListCurrent` | Marks the current tab's own session dot in the agent color |
 | `PiSessionsListFloatTitle` | Float title for the sessions list window |
-| `PiSessionsListWorktree` | Worktree group header in `:PiSessions` (`󰙅 name · ~/path`), the partition title in the `:PiResume` picker (`󰙅 name` for a linked worktree, the project name for the main checkout), and the `󰙅 name` badge in the sub-session viewer footer. The viewer's *title* badge is plain text like every float title, so it carries no highlight. |
+| `PiSessionsListWorktree` | Worktree group header in `:PiSessions` (`󰙅 ▾ name · ~/path`, fold arrow included), the partition title in the `:PiResume` picker (`󰙅 name` for a linked worktree, the project name for the main checkout), and the `󰙅 name` badge in the sub-session viewer footer. The viewer's *title* badge is plain text like every float title, so it carries no highlight. |
 
 ## Background tasks panel
 
