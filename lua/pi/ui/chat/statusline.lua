@@ -24,7 +24,7 @@
 ---@class pi.StatusLineState
 ---@field model_id string?
 ---@field model_provider string? Provider of the current model
----@field model_ambiguity_suffix string? Provider disambiguation suffix (e.g. "[anthropic]") for the statusline model component; non-nil only when the same model id is served by several providers/endpoints. Set asynchronously after update_state by the session manager
+---@field model_ambiguity_suffix string? Provider disambiguation suffix (e.g. "@anthropic" or "@anthropic:host") for the statusline model component; non-nil only when the same model id is served by several providers/endpoints. Set asynchronously after update_state by the session manager
 ---@field model_context_window integer?
 ---@field model_reasoning boolean
 ---@field thinking_level string?
@@ -55,6 +55,7 @@ StatusLine.__index = StatusLine
 
 local Config = require("pi.config")
 local Attention = require("pi.attention")
+local StatusDisplay = require("pi.status_display")
 
 local ns = vim.api.nvim_create_namespace("pi-statusline")
 
@@ -318,11 +319,11 @@ local function attention_component(tab)
     end
 end
 
---- claude-opus-4-6  — or "claude-opus-4-6  [anthropic]" when the provider
+--- claude-opus-4-6 — or "claude-opus-4-6@anthropic" when the provider
 --- component config is "always", or when the model id is ambiguous across
---- providers/endpoints (default "ambiguous" mode). The provider suffix is a
---- soft chunk: on narrow windows it is dropped before the model id or any
---- other component is truncated.
+--- providers/endpoints (default "ambiguous" mode). The suffix is attached to
+--- the id without a space and is a soft chunk: on narrow windows it is dropped
+--- before the model id or any other component is truncated.
 function builtin.model(state)
     if not state.model_id then
         return nil
@@ -330,15 +331,18 @@ function builtin.model(state)
     local cfg = component_config("model")
     local mode = cfg.provider
     if mode == "always" and state.model_provider then
-        return {
-            { state.model_id, nil },
-            { "  [" .. state.model_provider .. "]", nil, true },
-        }
+        local suffix = StatusDisplay.provider_suffix(state.model_provider)
+        if suffix then
+            return {
+                { state.model_id, nil },
+                { suffix, nil, true },
+            }
+        end
     end
     if (mode == "ambiguous" or mode == nil) and state.model_ambiguity_suffix then
         return {
             { state.model_id, nil },
-            { "  " .. state.model_ambiguity_suffix, nil, true },
+            { state.model_ambiguity_suffix, nil, true },
         }
     end
     return state.model_id
@@ -383,74 +387,12 @@ function builtin.queue(state)
     return tostring(state.queue_count), "PiPendingQueueLabel"
 end
 
-local DEFAULT_THINKING_LEVELS = {
-    off = { icon = "󰹏", text = "" },
-    minimal = { text = "MIN" },
-    low = { text = "L" },
-    medium = { text = "M" },
-    high = { text = "H" },
-    xhigh = { text = "X" },
-    max = { text = "MAX" },
-}
-
-local DEFAULT_THINKING_HLS = {
-    off = "PiThinkingOff",
-    minimal = "PiThinkingMinimal",
-    low = "PiThinkingLow",
-    medium = "PiThinkingMedium",
-    high = "PiThinkingHigh",
-    xhigh = "PiThinkingXhigh",
-    max = "PiThinkingMax",
-}
-
---- 󰹏 (off) / 󰌵 MIN / 󰌵 L / 󰌵 M / 󰌵 H / 󰌵 X / 󰌵 MAX
+--- off / minimal / low / medium / high / xhigh / max
 function builtin.thinking(state)
-    if not state.model_reasoning or not state.thinking_level then
+    if not state.model_reasoning or not state.thinking_level or state.thinking_level == "" then
         return nil
     end
-    local level = state.thinking_level
-    local cfg = component_config("thinking")
-    local user_levels = type(cfg.levels) == "table" and cfg.levels or {}
-    local def_level = DEFAULT_THINKING_LEVELS[level] or { text = level }
-    local level_cfg = user_levels[level] or {}
-
-    local icon = level_cfg.icon
-    if icon == nil then
-        if level == "off" then
-            icon = (DEFAULT_THINKING_LEVELS.off or {}).icon or "󰹏"
-        elseif cfg.icon == false then
-            icon = ""
-        elseif type(cfg.icon) == "string" and cfg.icon ~= "" then
-            icon = cfg.icon
-        else
-            icon = "󰌵"
-        end
-    end
-
-    local text = level_cfg.text
-    if text == nil then
-        text = def_level.text
-    end
-
-    local hl = level_cfg.hl
-    if not hl then
-        if cfg.colored ~= false then
-            hl = DEFAULT_THINKING_HLS[level] or "PiThinking"
-        else
-            hl = "PiStatusLine"
-        end
-    end
-
-    local display
-    if icon ~= "" and text ~= "" then
-        display = icon .. " " .. text
-    elseif icon ~= "" then
-        display = icon
-    else
-        display = text
-    end
-
-    return display, hl
+    return StatusDisplay.thinking(state.thinking_level)
 end
 
 -- StatusLine

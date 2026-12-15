@@ -613,7 +613,7 @@ require("pi").setup({
         layout = {
             left   = { "context", "  ", "cost", "  ", "attention", "  ", "queue" },
             center = { "spinner" },
-            right  = { "model", "   ", "thinking" },
+            right  = { "model", " · ", "thinking" },
         },
     },
 })
@@ -631,8 +631,8 @@ The **center** group is centered in the window and has placement priority: when 
 | `context` | `63.9%/200k` / `?/200k` | Current context window usage — percentage + total. Deliberately text-free: the compaction distance lives on the `compaction` marker. It reads `?/200k` while the context is unknown — before the first response, and after a compaction until a response lands, because the retained tail's usage describes the pre-compaction prompt (the same reading pi's own footer and `:PiSessionStats` show) |
 | `compaction` | `󰏗` / `󰏗 37k` | Auto-compaction is enabled — the same icon as the compaction summary label. With `countdown` on it also carries the distance to pi's automatic compaction threshold — see [Compaction countdown](#compaction-countdown) |
 | `attention` | `󰵚` / `󰵚 2` / `󰆆` | There's at least one pending attention request. `󰆆` (the `hidden_icon`) means every one of them was minimized — an [`ask`](ask.md) closed with `q` keeps the model blocked, but nothing reopens it on its own except `:PiAttention` |
-| `model` | `claude-opus-4-6` / `claude-opus-4-6  [anthropic]` | A model is active. The `[provider]` suffix appears when the same model id is served by several providers (or by one provider through several base URLs) — see the `provider` option below |
-| `thinking` | `󰌵 H` / `󰹏` | The current model supports reasoning |
+| `model` | `deepseek-flash` / `deepseek-flash@cpa` | A model is active. Under the default `provider = "ambiguous"`, ambiguity detection attaches a `@<alias>` suffix when the same model id is served by several providers (or `@<alias>:<host>` when one provider serves it through several base URLs); `provider = "always"` attaches `@<alias>` unconditionally without a host suffix, and `"never"` keeps the bare id. Aliases come from `provider_aliases` — see the `provider` option below. The suffix is soft-dropped first on narrow windows |
+| `thinking` | `max` / `off` | The current model supports reasoning. Shows the active level as its full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default; no icon unless enabled |
 | `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While two or more concurrent tool calls are running it appends `· N tools` (`⠋ Working… 12s · 2 tools`) and pushes the change promptly rather than waiting for the next spinner tick; a lone running tool is left unannotated. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
 | `queue` | `⏵ 2` | There are pending steer/follow-up messages |
 
@@ -654,12 +654,19 @@ statusline = {
         compaction = { icon = false, countdown = false, near = 80 },
 
         -- `model` can disambiguate providers: with the default
-        -- `provider = "ambiguous"`, a "[provider]" suffix (e.g. "[openrouter]"
-        -- — or "[provider@host]" when one provider serves the id from
-        -- several endpoints) is appended whenever the same model id exists
-        -- under several providers. "always" appends it unconditionally,
-        -- "never" keeps the bare id.
-        model = { icon = "󰚩", provider = "ambiguous" },
+        -- `provider = "ambiguous"`, ambiguity detection attaches an `@<alias>`
+        -- suffix (e.g. `deepseek-flash@cpa`) whenever the same model id exists
+        -- under several providers, or `@<alias>:<host>` when one provider
+        -- serves the id from several endpoints. "always" attaches `@<alias>`
+        -- unconditionally (no host suffix), "never" keeps the bare id. The
+        -- suffix is soft-dropped first on narrow windows, and `provider_aliases`
+        -- shortens provider ids (unmapped providers use the full id; a
+        -- colliding alias falls back to the full id).
+        model = {
+            icon = false,
+            provider = "ambiguous",
+            provider_aliases = { cliproxyapi = "cpa" },
+        },
 
         -- `context` supports warning / error thresholds as percentages
         -- of the model's context window. When crossed, the value is
@@ -674,19 +681,21 @@ statusline = {
         -- tab was minimized (an ask closed with `q`).
         attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
 
-        -- `thinking` shows a compact letter indicator with level-specific
-        -- colors (`colored = true` by default) and customizable `levels`:
+        -- `thinking` shows the active level as a full lowercase word, coloured
+        -- per level by default (`colored = true`), with customizable
+        -- `levels` (`icon`, `text`, `hl` overrides still work; icons are off
+        -- unless set here or on `thinking.icon`):
         thinking = {
-            icon = "󰌵",
+            icon = false,
             colored = true,
             levels = {
-                off = { icon = "󰹏", text = "" },
-                minimal = { text = "MIN" },
-                low = { text = "L" },
-                medium = { text = "M" },
-                high = { text = "H" },
-                xhigh = { text = "X" },
-                max = { text = "MAX" },
+                off = { text = "off" },
+                minimal = { text = "minimal" },
+                low = { text = "low" },
+                medium = { text = "medium" },
+                high = { text = "high" },
+                xhigh = { text = "xhigh" },
+                max = { text = "max" },
             },
         },
     },
@@ -706,16 +715,16 @@ local function my_component(state)
 end
 ```
 
-Chunks are `{text, hl}` pairs. A third chunk field can mark a chunk as **soft** — decorative content that is dropped first when the window grows too narrow. The built-in `model` component marks its provider suffix this way, so on a small window the `[provider]` suffix disappears before the model id, the `thinking` value, or anything else is touched. Separators between components are skipped rather than cut mid-text, and the last hard truncation ends with an ellipsis `…`. Custom components can use the soft flag the same way:
+Chunks are `{text, hl}` pairs. A third chunk field can mark a chunk as **soft** — decorative content that is dropped first when the window grows too narrow. The built-in `model` component marks its provider suffix this way, so on a small window the attached `@<alias>` suffix disappears before the model id, the `thinking` value, or anything else is touched. Separators between components are skipped rather than cut mid-text, and the last hard truncation ends with an ellipsis `…`. Custom components can use the soft flag the same way:
 
 ```lua
 return {
     { "claude-x", nil },
-    { "  [anthropic]", "PiStatusLineDim", true }, -- soft: dropped first
+    { "@anthropic", "PiStatusLineDim", true }, -- soft: dropped first
 }
 ```
 
-The `state` table exposes everything the built-ins see — model info (`state.model_id`, `state.model_provider`, and `state.model_ambiguity_suffix` — the `[provider]` suffix the `model` component appends, non-nil only when the same id is served by several providers or endpoints), thinking level, token totals, cost, context usage, a `state.extensions` map of per-extension status values (populated via the RPC `setStatus` call from extensions), plus the busy/queue status: `state.busy` (spinner display model: `frame`, `text`, `elapsed`, `thinking`, and `tools` — the number of running tool calls from 2 up, `nil` for 0 or 1), `state.queue_count`, `state.abort_hint`, and `state.aborted_notice`.
+The `state` table exposes everything the built-ins see — model info (`state.model_id`, `state.model_provider`, and `state.model_ambiguity_suffix` — the `@<alias>` or `@<alias>:<host>` suffix computed from provider/endpoint ambiguity independently of the `provider` display mode, and `nil` when the model is unambiguous; the `model` component displays it under the default `provider = "ambiguous"`, computes its own `@<alias>` unconditionally under `"always"`, and hides suffixes under `"never"`), thinking level, token totals, cost, context usage, a `state.extensions` map of per-extension status values (populated via the RPC `setStatus` call from extensions), plus the busy/queue status: `state.busy` (spinner display model: `frame`, `text`, `elapsed`, `thinking`, and `tools` — the number of running tool calls from 2 up, `nil` for 0 or 1), `state.queue_count`, `state.abort_hint`, and `state.aborted_notice`.
 
 Drop a custom component anywhere in the layout array. For example, surfacing a status from an extension:
 
@@ -733,7 +742,7 @@ statusline = {
             "  ",
             "attention",
         },
-        right = { "model", "   ", "thinking" },
+        right = { "model", " · ", "thinking" },
     },
 }
 ```
@@ -1294,13 +1303,13 @@ When visible, each thinking block renders as a **single header line** with an in
 
 ### Thinking levels
 
-Beyond visibility, reasoning-capable models let you pick _how much_ the model thinks. pi2.nvim exposes the backend's thinking levels (commonly these six):
+Beyond visibility, reasoning-capable models let you pick _how much_ the model thinks. pi2.nvim exposes the backend's thinking levels:
 
 ```
-off | minimal | low | medium | high | xhigh
+off | minimal | low | medium | high | xhigh | max
 ```
 
-`off` disables reasoning entirely (where the model supports that), and each successive level gives the model more budget to think. `xhigh` is OpenAI codex-max-only; the other five are broadly supported across reasoning models. The currently-active level appears in the `thinking` statusline component (`󰌵 H`, `󰌵 MIN`, `󰹏` when off; see [Statusline](#statusline)).
+`off` disables reasoning entirely (where the model supports that), and each successive level gives the model more budget to think. `xhigh` and `max` appear only when the model's `thinkingLevelMap` exposes them; the other five are broadly supported across reasoning models. The currently-active level appears in the `thinking` statusline component as its full lowercase word (`max`, `high`, `minimal`, `off`, …; see [Statusline](#statusline)).
 
 Two ways to change it mid-session:
 

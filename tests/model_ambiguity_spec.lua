@@ -1,7 +1,7 @@
 -- Provider-ambiguity suffix for the statusline model component: the session
 -- manager reconciles the current model (from get_state) against the backend
--- model list (get_available_models) and pushes a "[provider]" (or
--- "[provider@host]") suffix to the statusline when the same model id is
+-- model list (get_available_models) and pushes an "@provider" (or
+-- "@provider:host") suffix to the statusline when the same model id is
 -- served by several providers/endpoints. These specs drive the manager
 -- against a stubbed Rpc with canned responses.
 
@@ -123,11 +123,11 @@ describe("model provider ambiguity in the statusline", function()
         restore_stub()
     end)
 
-    it("pushes a [provider] suffix when the model id is served by several providers", function()
+    it("pushes an @provider suffix when the model id is served by several providers", function()
         local session = Sessions.get_or_create()
         assert.is_not_nil(session)
         wait_or_fail(function()
-            return displayed_suffix(session) == "[qwen]"
+            return displayed_suffix(session) == "@qwen"
         end, "ambiguity suffix was not pushed")
         assert.are.equal(1, models_fetch_count())
     end)
@@ -136,7 +136,7 @@ describe("model provider ambiguity in the statusline", function()
         local session = Sessions.get_or_create()
         assert.is_not_nil(session)
         wait_or_fail(function()
-            return displayed_suffix(session) == "[qwen]"
+            return displayed_suffix(session) == "@qwen"
         end, "ambiguity suffix was not pushed")
 
         Sessions.refresh_state(session)
@@ -149,7 +149,7 @@ describe("model provider ambiguity in the statusline", function()
         Sessions.refresh_state(session)
         vim.wait(100)
         assert.are.equal(before, models_fetch_count(), "cached list must be reused within the TTL")
-        assert.are.equal("[qwen]", displayed_suffix(session))
+        assert.are.equal("@qwen", displayed_suffix(session))
     end)
 
     it("stays at the bare id when the model is unambiguous", function()
