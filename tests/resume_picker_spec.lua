@@ -874,6 +874,101 @@ describe("pi resume picker", function()
             )
         end)
 
+        it("re-runs the ranking per prompt and keeps telescope's sorter order-preserving", function()
+            History.list = function()
+                return {
+                    {
+                        path = T_TARGET,
+                        name = "main session",
+                        timestamp = "2025-06-03T10:00:00.000Z",
+                        first_message = "",
+                        modified = 500,
+                    },
+                    {
+                        path = T_OTHER,
+                        name = "auth review",
+                        timestamp = "2025-06-02T11:00:00.000Z",
+                        first_message = "",
+                        modified = 200,
+                        worktree = "polish",
+                        worktree_info = {
+                            kind = "linked",
+                            name = "polish",
+                            path = "/tmp/pi-resume-spec/repo/.worktrees/polish",
+                            repo_root = "/tmp/pi-resume-spec/repo",
+                        },
+                    },
+                    {
+                        path = "/tmp/pi-resume-spec/repo/.worktrees/fix-auth.jsonl",
+                        name = "deploy notes",
+                        timestamp = "2025-06-01T10:00:00.000Z",
+                        first_message = "",
+                        modified = 100,
+                        worktree = "fix-auth",
+                        worktree_info = {
+                            kind = "linked",
+                            name = "fix-auth",
+                            path = "/tmp/pi-resume-spec/repo/.worktrees/fix-auth",
+                            repo_root = "/tmp/pi-resume-spec/repo",
+                        },
+                    },
+                }
+            end
+            Sessions.resume_session()
+            local cfg = tele.new_cfgs[#tele.new_cfgs]
+            assert.is_table(cfg.sorter)
+            assert.equals(1, cfg.sorter.scoring_function("fix-auth", "2025-06-01  deploy notes"))
+
+            local function texts(prompt)
+                local out = {}
+                for _, row in ipairs(cfg.finder.fn(prompt)) do
+                    out[#out + 1] = row.kind == "group" and ("group:" .. row.text) or row.text
+                end
+                return out
+            end
+
+            local main_title = vim.fs.basename(vim.fn.getcwd())
+            assert.are.same({
+                "group:" .. main_title,
+                "2025-06-03  main session",
+                "group:󰙅 polish",
+                "2025-06-02  auth review",
+                "group:󰙅 fix-auth",
+                "2025-06-01  deploy notes",
+            }, texts(""))
+
+            -- "auth": fix-auth's partition-name match (class 0) outranks
+            -- polish's session-label-only match (class 1) even though polish's
+            -- session is newer. The finder recomputes on every prompt.
+            local rows = cfg.finder.fn("auth")
+            assert.are.same(
+                { "group", "session", "group", "session" },
+                vim.tbl_map(function(row)
+                    return row.kind
+                end, rows)
+            )
+            assert.equals("fix-auth", rows[1].text:gsub("^󰙅 ", ""))
+            assert.equals("deploy notes", rows[2].item.session.name)
+            assert.equals("polish", rows[3].text:gsub("^󰙅 ", ""))
+            assert.equals("auth review", rows[4].item.session.name)
+
+            -- "deploy": only fix-auth's matching session survives.
+            assert.are.same({
+                "group:󰙅 fix-auth",
+                "2025-06-01  deploy notes",
+            }, texts("deploy"))
+
+            -- Empty prompt again: ranking recomputes back to recency order.
+            assert.are.same({
+                "group:" .. main_title,
+                "2025-06-03  main session",
+                "group:󰙅 polish",
+                "2025-06-02  auth review",
+                "group:󰙅 fix-auth",
+                "2025-06-01  deploy notes",
+            }, texts(""))
+        end)
+
         it("deletes only session rows when a title row is multi-selected", function()
             local cfg = picker_with_worktree()
             cfg.attach_mappings(13, function(_modes, lhs, fn)
