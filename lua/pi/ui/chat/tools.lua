@@ -2449,6 +2449,54 @@ local function diff_line_counts(old_text, new_text)
     return added, removed
 end
 
+--- Bounded memo of `edit_diffstat` answers, keyed by tool name + call text.
+--- Grouped rendering asks for the same call repeatedly (every summary
+--- re-render and pinned-view rebuild), so the diff itself is paid once.
+---@type table<string, string|false>
+local diffstat_memo = {}
+
+---@type integer
+local diffstat_memo_size = 0
+
+--- Clear the whole memo once it holds this many answers: the entries are tiny
+--- and re-deriving one is a single diff, so a wholesale reset is cheaper and
+--- simpler than any eviction order.
+local DIFFSTAT_MEMO_LIMIT = 512
+
+--- Cache key of one `edit_diffstat` call: the tool name plus every text the
+--- computation reads, each preceded by its length so adjacent segments cannot
+--- shift into each other. Nil-safe on malformed input (the computation then
+--- answers nil, which is cached like any other answer).
+---@param tool_name string
+---@param tool_input table
+---@return string key
+local function diffstat_key(tool_name, tool_input)
+    local parts = { tool_name }
+    local function add(text)
+        parts[#parts + 1] = #text .. ":" .. text
+    end
+    if tool_name == "edit" then
+        local count = 0
+        local edits = tool_input.edits
+        if type(edits) == "table" then
+            for _, edit in ipairs(edits) do
+                if type(edit) == "table" then
+                    count = count + 1
+                    add(type(edit.oldText) == "string" and edit.oldText or "")
+                    add(type(edit.newText) == "string" and edit.newText or "")
+                end
+            end
+        end
+        if count == 0 and (type(tool_input.oldText) == "string" or type(tool_input.newText) == "string") then
+            add(type(tool_input.oldText) == "string" and tool_input.oldText or "")
+            add(type(tool_input.newText) == "string" and tool_input.newText or "")
+        end
+    elseif tool_name == "write" then
+        add(type(tool_input.content) == "string" and tool_input.content or "")
+    end
+    return table.concat(parts, "\n")
+end
+
 --- One-line diffstat of an `edit`/`write` call, or nil when there is none.
 ---
 --- `edit` -> `"+N -M"`, summed over every replacement in `edits` (or the legacy
@@ -2457,12 +2505,9 @@ end
 --- missing args, malformed edits, or a patch that changes no line (which
 --- `render_diff` also skips).
 ---@param tool_name string
----@param tool_input? table tool call arguments
+---@param tool_input table tool call arguments
 ---@return string? diffstat
-function M.edit_diffstat(tool_name, tool_input)
-    if type(tool_input) ~= "table" then
-        return nil
-    end
+local function compute_edit_diffstat(tool_name, tool_input)
     if tool_name == "edit" then
         local pairs_ = {}
         local edits = tool_input.edits
@@ -2505,6 +2550,33 @@ function M.edit_diffstat(tool_name, tool_input)
         return "+" .. n .. " lines"
     end
     return nil
+end
+
+--- One-line diffstat of an `edit`/`write` call, or nil when there is none.
+---
+--- Memoized: the answer is a pure function of the tool name and its text, so a
+--- repeated call (summary re-render, pinned-view rebuild) skips `vim.diff`.
+---@param tool_name string
+---@param tool_input? table
+---@return string? diffstat
+function M.edit_diffstat(tool_name, tool_input)
+    if type(tool_input) ~= "table" then
+        return nil
+    end
+    local key = diffstat_key(tool_name, tool_input)
+    local cached = diffstat_memo[key]
+    if cached ~= nil then
+        return cached or nil
+    end
+    local result = compute_edit_diffstat(tool_name, tool_input)
+    if diffstat_memo_size >= DIFFSTAT_MEMO_LIMIT then
+        diffstat_memo = {}
+        diffstat_memo_size = 0
+    end
+    -- `false` records a nil answer, so a repeated miss also skips the diff.
+    diffstat_memo[key] = result or false
+    diffstat_memo_size = diffstat_memo_size + 1
+    return result
 end
 
 --- Fragments that mark a line as the *actionable* part of a failed tool result.

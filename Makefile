@@ -75,6 +75,18 @@
 #                  Needs a real `pi` binary on PATH and the user's Neovim config,
 #                  so it is NOT a CI gate; it takes a few seconds per run and
 #                  makes NO model call (nothing is ever submitted).
+#   make bench-render — grouped assistant history rendering benchmark: replays
+#                  deterministic synthetic fixtures through the real History
+#                  module for assistant_render = "classic" and "grouped"
+#                  (same process, alternating order), covering replay, linear
+#                  scaling (10/20/40/80 steps, growth ratios + log-log slope),
+#                  expand-all/collapse-all via set_blocks_expanded,
+#                  hidden-vs-expanded streaming, plus optional
+#                  --session replay of a real pi session JSONL. Prints per-case
+#                  medians (RUNS rounds, default 3, after warmup), structural API
+#                  call counts, buffer line/extmark totals, CPU model and load.
+#                  Local-only like `make bench` — NOT a CI gate; no millisecond
+#                  threshold, only script errors exit non-zero.
 #   make format  — reformat in place: stylua (Lua) + ruff format (Python under scripts/)
 #   make style   — check formatting only (stylua --check + ruff format --check); for CI/hooks
 #   make lint    — static analysis: lua-language-server over lua/ (strict, .luarc.json)
@@ -105,6 +117,9 @@ TEST_JOBS ?= 8
 # Runs `make bench` aggregates (see the header). A startup number from a single
 # run is noise: one cold `pi` boot or a GC pause moves it by hundreds of ms.
 BENCH_RUNS ?= 5
+# Timed rounds per measurement group for `make bench-render` (median reported;
+# each group also runs one warmup per mode before the timed rounds).
+RUNS ?= 3
 # The checkout the benchmark loads, matching the user's `dir = vim.env.PI_DEV_DIR`
 # lazy spec (G23). `make smoke` loads the installed lazy copy; the bench must load
 # the tree under test, or it measures the wrong code.
@@ -117,7 +132,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke bench format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools
+.PHONY: test test-ts title-eval smoke bench bench-render format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -327,6 +342,11 @@ bench:
 			>"$$tmp/run-$$i.json" 2>"$$tmp/run-$$i.err"; \
 	done; \
 	$(PYTHON_BIN) scripts/bench/aggregate.py "$$tmp"
+
+# Grouped history render benchmark (see the header). Local observability tool,
+# not a CI gate: no absolute ms threshold, only script errors are non-zero.
+bench-render:
+	@$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/bench/grouped_render.lua --runs $(RUNS)
 
 # NOTE: stylua's built-in default indent is Tabs; .stylua.toml pins the 4-space
 # convention used here, so always format through this target (or `stylua .` with

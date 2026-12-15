@@ -1433,6 +1433,12 @@ function History:_run_render_summary(run)
     end
     local text = self:_run_summary_text(run)
     local cur = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1] or ""
+    if cur == text and #(run.summary_hl or {}) >= 2 then
+        -- Same text and the two highlight spans are still attached: the common
+        -- per-event case (stats unchanged) skips the del+set churn entirely. A
+        -- fold toggle changes the text, so it never lands here.
+        return
+    end
     if cur ~= text then
         -- set_text, not set_lines: replacing the row would move the summary
         -- extmark (gravity right follows the inserted line) and every later
@@ -1673,7 +1679,8 @@ end
 
 --- Replace the run's inner rows with the pinned view.
 ---@param run pi.HistoryRun
-function History:_run_hide(run)
+---@param skip_capture? boolean the caller already refreshed the expanded snapshot
+function History:_run_hide(run, skip_capture)
     if run.hidden then
         return
     end
@@ -1683,8 +1690,11 @@ function History:_run_hide(run)
     end
     -- Snapshot the current visible expanded view first: member updates and
     -- member-block toggles that happened while the run was expanded must
-    -- survive collapse -> re-expand.
-    self:_run_capture(run)
+    -- survive collapse -> re-expand. Callers that just captured the run
+    -- (`_with_run`, `_run_seal`) skip this second, identical read.
+    if not skip_capture then
+        self:_run_capture(run)
+    end
     local end_row = self:_run_end_row(run) or summary_row
     local inner_start = summary_row + 1
     local pinned, marks = self:_run_build_pinned(run)
@@ -1752,7 +1762,9 @@ function History:_with_run(run, fn)
         run.hidden = false
         self:_run_render_summary(run)
     else
-        self:_run_hide(run)
+        -- The capture above already refreshed the snapshot `_run_hide` would
+        -- take again before pinning.
+        self:_run_hide(run, true)
     end
     if not ok then
         error(err)
@@ -1772,7 +1784,7 @@ function History:_run_seal()
         -- keeps the content-end range.
         self:_run_capture(run)
         if not run.expanded then
-            self:_run_hide(run)
+            self:_run_hide(run, true)
         end
     end
     run.sealed = true
@@ -5157,8 +5169,9 @@ end
 
 ---@param target_block pi.ToolBlock
 ---@param expanded boolean
+---@param skip_run_refresh? boolean caller batches run snapshot refreshes itself
 ---@return boolean changed true if a tool block was changed
-function History:_set_tool_block_expanded(target_block, expanded)
+function History:_set_tool_block_expanded(target_block, expanded, skip_run_refresh)
     if not target_block.end_extmark or not target_block.collapsed_inner_lines then
         return false
     end
@@ -5212,7 +5225,9 @@ function History:_set_tool_block_expanded(target_block, expanded)
             vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #old_fold, { new_fold })
         end
     end)
-    self:_refresh_tool_run_snapshot(target_block)
+    if not skip_run_refresh then
+        self:_refresh_tool_run_snapshot(target_block)
+    end
     return true
 end
 
@@ -5304,8 +5319,17 @@ function History:set_blocks_expanded(expanded)
         changed = self:_set_compaction_block_expanded(block, expanded) or changed
     end
 
+    -- Batch the run snapshot refresh: capturing once per toggled block re-read
+    -- the whole run per member (O(members²)); collect the distinct runs and
+    -- refresh each once after every member toggle has landed.
+    local touched_runs, touched = {}, {}
     for _, block in pairs(self._tool_blocks) do
-        changed = self:_set_tool_block_expanded(block, expanded) or changed
+        local toggled = self:_set_tool_block_expanded(block, expanded, true)
+        changed = toggled or changed
+        if toggled and block.run and not touched_runs[block.run] then
+            touched_runs[block.run] = true
+            touched[#touched + 1] = block.run
+        end
     end
 
     for _, block in ipairs(self._thinking_blocks) do
@@ -5358,6 +5382,12 @@ function History:set_blocks_expanded(expanded)
                 end
             end
         end
+    end
+
+    -- After both member loops, so a run's single capture sees tool AND
+    -- thinking toggles. A collapsed run no-ops inside `_run_refresh_expanded`.
+    for _, run in ipairs(touched) do
+        self:_run_refresh_expanded(run)
     end
 
     if not expanded then
