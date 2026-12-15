@@ -8,6 +8,7 @@
 --- event and live setup() calls apply without respawning the RPC process.
 
 local Config = require("pi.config")
+local Ansi = require("pi.ui.chat.ansi")
 
 local M = {}
 
@@ -316,7 +317,7 @@ local function todo_text(todo)
     if type(text) ~= "string" or text == "" then
         return "?"
     end
-    return (text:gsub("[\r\n]+", " "))
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
 end
 
 ---@param todo table

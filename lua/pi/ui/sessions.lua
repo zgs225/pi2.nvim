@@ -18,8 +18,18 @@ local Highlights = require("pi.ui.highlights")
 local ChildFilter = require("pi.subsessions.sessions_list")
 local Workspace = require("pi.ui.workspace")
 local TabOrder = require("pi.sessions.tab_order")
+local Ansi = require("pi.ui.chat.ansi")
 
 local ns = vim.api.nvim_create_namespace("pi-sessions-list")
+
+---@param text any
+---@return string
+local function sanitize_text(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
 
 --- When true, :PiSessions shows filtered-out sub-session rows (dormant, settled, etc.).
 local show_hidden_children = false
@@ -459,8 +469,8 @@ end
 function M.format_group_line(row)
     local prefix = row.collapsed and "▸ " or "▾ "
     local count = (row.collapsed and row.child_count and row.child_count > 0) and (" (" .. row.child_count .. ")") or ""
-    local name = row.worktree or WORKTREE_GLYPH
-    local path = row.worktree_path or ""
+    local name = sanitize_text(row.worktree or WORKTREE_GLYPH)
+    local path = sanitize_text(row.worktree_path or "")
     local label = name .. count
     local separator = path ~= "" and (" · " .. path) or ""
     local line = prefix .. WORKTREE_GLYPH .. " " .. label .. separator
@@ -572,17 +582,17 @@ function M.format_line(row, tick, width)
         return line, chunks
     end
     local dot = M.status_glyph(row)
-    local name = row.name or "…"
     local pending = row.name == nil
+    local name = sanitize_text(row.name or "…")
     local extra = {}
     if row.subtitle and row.subtitle ~= "" then
-        extra[#extra + 1] = row.subtitle
+        extra[#extra + 1] = sanitize_text(row.subtitle)
     end
     if row.worktree then
-        extra[#extra + 1] = WORKTREE_GLYPH .. " " .. row.worktree
+        extra[#extra + 1] = WORKTREE_GLYPH .. " " .. sanitize_text(row.worktree)
     end
     local subtitle = #extra > 0 and (" · " .. table.concat(extra, " · ")) or ""
-    local forked = row.forked_from and (" ↳ forked from " .. row.forked_from) or ""
+    local forked = row.forked_from and (" ↳ forked from " .. sanitize_text(row.forked_from)) or ""
     local provisional = pending or name == "(unnamed)"
     local spinner = row.title_generating and provisional and M.spinner_frame(tick)
 

@@ -16,6 +16,16 @@ local Tasks = require("pi.tasks")
 local Vision = require("pi.vision")
 local Stats = require("pi.stats")
 local TodoToolUi = require("pi.todo.tool_ui")
+local Ansi = require("pi.ui.chat.ansi")
+
+---@param text any
+---@return string
+local function sanitize_text(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
 
 ---@class pi.SubsessionViewerOpts
 ---@field on_close? fun()
@@ -376,8 +386,9 @@ local function format_statusline(status)
             chunks[#chunks + 1] = { "  ·  ", "PiStatusLine" }
             plain_parts[#plain_parts + 1] = "  ·  "
         end
-        chunks[#chunks + 1] = item
-        plain_parts[#plain_parts + 1] = item[1]
+        local text = sanitize_text(item[1])
+        chunks[#chunks + 1] = { text, item[2] }
+        plain_parts[#plain_parts + 1] = text
     end
     chunks[#chunks + 1] = { " ", "PiStatusLine" }
 
@@ -420,9 +431,10 @@ end
 ---@param name string
 ---@return string
 local function format_title(name)
+    name = sanitize_text(name)
     local branch = viewer_status.branch_name
     if type(branch) == "string" and branch ~= "" then
-        return string.format(" %s %s %s ", name, BRANCH_GLYPH, branch)
+        return string.format(" %s %s %s ", name, BRANCH_GLYPH, sanitize_text(branch))
     end
     return string.format(" %s ", name)
 end
@@ -939,6 +951,9 @@ local function todo_panel_lines(details, max_items)
     local lines = TodoToolUi.format_lines(details, { max_items = max_items })
     if #lines == 0 then
         return { "no todos" }
+    end
+    for i, line in ipairs(lines) do
+        lines[i] = sanitize_text(line)
     end
     return lines
 end

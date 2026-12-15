@@ -469,7 +469,10 @@ function M.open(payload, callback, opts)
     vim.bo[before_buf].modifiable = false
     vim.bo[before_buf].readonly = true
 
-    -- Right: proposed changes (editable)
+    -- Right: proposed changes (editable). Deliberately NOT ANSI-sanitized:
+    -- this buffer is file content written back to disk, so its bytes must
+    -- match the proposal exactly; stripping escapes belongs only to display
+    -- buffers.
     wipe_stale_buf(after_name)
     local after_buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(after_buf, 0, -1, false, proposed_lines)

@@ -23,8 +23,18 @@
 local Keys = require("pi.keys")
 local Ft = require("pi.filetypes")
 local Strings = require("pi.ask.strings")
+local Ansi = require("pi.ui.chat.ansi")
 
 local M = {}
+
+---@param text any
+---@return string
+local function sanitize_text(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
 
 --- Reserved title of the select request that carries an ask payload.
 ---@type string
@@ -275,8 +285,12 @@ local function set_lines(buf, lines)
     if not vim.api.nvim_buf_is_valid(buf) then
         return
     end
+    local clean = {}
+    for i, line in ipairs(lines) do
+        clean[i] = sanitize_text(line)
+    end
     vim.bo[buf].modifiable = true
-    pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, lines)
+    pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, clean)
     vim.bo[buf].modifiable = false
 end
 
@@ -547,6 +561,7 @@ function M.open(req, opts)
     ---@param group? string
     ---@return integer row 0-based row of the appended line
     local function push(lines, highlights, text, group)
+        text = sanitize_text(text)
         lines[#lines + 1] = text
         if group then
             highlights[#highlights + 1] = { row = #lines - 1, group = group, text = text }

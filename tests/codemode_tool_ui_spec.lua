@@ -148,6 +148,143 @@ describe("codemode tool_ui", function()
             assert.are.equal(2, parsed.outputs)
         end)
 
+        it("renumbers surviving text sections after an empty middle item", function()
+            local result = {
+                content = {
+                    text_block(SCRIPT_HEADER),
+                    text_block("==> text 1/3 <==\nfirst\n==> text 2/3 <==\n\n==> text 3/3 <==\nthird"),
+                },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(2, #parsed.sections)
+            assert.are.equal("text 1/2", parsed.sections[1].label)
+            assert.are.same({ "first" }, parsed.sections[1].lines)
+            assert.are.equal("text 2/2", parsed.sections[2].label)
+            assert.are.same({ "third" }, parsed.sections[2].lines)
+            assert.are.equal(2, parsed.outputs)
+            assert.are.equal("2 outputs", CodemodeToolUi.summary(result))
+        end)
+
+        it("drops a whitespace-only middle item and renumbers", function()
+            local result = {
+                content = {
+                    text_block(SCRIPT_HEADER),
+                    text_block("==> text 1/3 <==\nfirst\n==> text 2/3 <==\n   \n\t\n==> text 3/3 <==\nthird"),
+                },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(2, #parsed.sections)
+            assert.are.equal("text 1/2", parsed.sections[1].label)
+            assert.are.equal("text 2/2", parsed.sections[2].label)
+            assert.are.equal(2, parsed.outputs)
+        end)
+
+        it("drops an empty trailing item and renumbers", function()
+            local result = {
+                content = {
+                    text_block(SCRIPT_HEADER),
+                    text_block("==> text 1/3 <==\nfirst\n==> text 2/3 <==\nsecond\n==> text 3/3 <==\n"),
+                },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(2, #parsed.sections)
+            assert.are.equal("text 1/2", parsed.sections[1].label)
+            assert.are.equal("text 2/2", parsed.sections[2].label)
+            assert.are.equal(2, parsed.outputs)
+        end)
+
+        it("leaves a lone surviving marked text section unlabeled", function()
+            local result = {
+                content = {
+                    text_block(SCRIPT_HEADER),
+                    text_block("==> text 1/2 <==\nonly\n==> text 2/2 <==\n"),
+                },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(1, #parsed.sections)
+            assert.is_nil(parsed.sections[1].label)
+            assert.are.same({ "only" }, parsed.sections[1].lines)
+            assert.are.equal(1, parsed.outputs)
+        end)
+
+        it("parses a single empty output as no sections and zero outputs", function()
+            local result = {
+                content = { text_block(SCRIPT_HEADER), text_block("\n\n") },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.same({}, parsed.sections)
+            assert.are.equal(0, parsed.outputs)
+
+            local marked = CodemodeToolUi.parse({
+                content = { text_block(SCRIPT_HEADER), text_block("==> text 1/1 <==\n") },
+                details = { calls = {} },
+            })
+            assert.are.same({}, marked.sections)
+            assert.are.equal(0, marked.outputs)
+        end)
+
+        it("keeps a truncation warning preamble unlabeled and out of the outputs", function()
+            local parts = { "Warning: truncated output (full-output.txt)" }
+            local function add_marker(i)
+                parts[#parts + 1] = ("==> text %d/14 <=="):format(i)
+                parts[#parts + 1] = ("section %d"):format(i)
+            end
+            for i = 1, 6 do
+                add_marker(i)
+            end
+            for i = 9, 14 do
+                add_marker(i)
+            end
+            local result = {
+                content = { text_block(SCRIPT_HEADER), text_block(table.concat(parts, "\n")) },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(13, #parsed.sections)
+            assert.are.equal("text", parsed.sections[1].kind)
+            assert.is_nil(parsed.sections[1].label)
+            assert.are.same({ "Warning: truncated output (full-output.txt)" }, parsed.sections[1].lines)
+            for i = 1, 12 do
+                assert.are.equal(("text %d/12"):format(i), parsed.sections[i + 1].label)
+                assert.are.same({ ("section %d"):format(i <= 6 and i or i + 2) }, parsed.sections[i + 1].lines)
+            end
+            assert.are.equal(12, parsed.outputs)
+            assert.are.equal("12 outputs", CodemodeToolUi.summary(result))
+        end)
+
+        it("keeps a literal null output as the fourth numbered section", function()
+            local result = {
+                content = {
+                    text_block(SCRIPT_HEADER),
+                    text_block("==> text 1/4 <==\na\n==> text 2/4 <==\nb\n==> text 3/4 <==\nc\n==> text 4/4 <==\nnull"),
+                },
+                details = { calls = {} },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.equal(4, #parsed.sections)
+            for i = 1, 4 do
+                assert.are.equal(("text %d/4"):format(i), parsed.sections[i].label)
+            end
+            assert.are.same({ "null" }, parsed.sections[4].lines)
+            assert.are.equal(4, parsed.outputs)
+        end)
+
+        it("counts zero outputs when the script only made calls", function()
+            local result = {
+                content = { text_block(SCRIPT_HEADER) },
+                details = { calls = { { name = "mcp__x", status = "ok" } } },
+            }
+            local parsed = CodemodeToolUi.parse(result)
+            assert.are.same({}, parsed.sections)
+            assert.are.equal(0, parsed.outputs)
+            assert.are.equal("1 call · 0 outputs", CodemodeToolUi.summary(result))
+        end)
+
         it("gives a single unmarked text item no label", function()
             local parsed = CodemodeToolUi.parse({
                 content = { text_block(SCRIPT_HEADER), text_block("just the answer") },

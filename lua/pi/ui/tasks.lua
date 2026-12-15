@@ -32,8 +32,18 @@ local Highlights = require("pi.ui.highlights")
 local PanelHeader = require("pi.ui.panel_header")
 local Workspace = require("pi.ui.workspace")
 local Tasks = require("pi.tasks")
+local Ansi = require("pi.ui.chat.ansi")
 
 local ns = vim.api.nvim_create_namespace("pi-tasks-list")
+
+---@param text any
+---@return string
+local function sanitize_text(text)
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
 
 local uv = vim.uv or vim.loop
 
@@ -252,6 +262,7 @@ function M.format_line(row, tick, width, now_ms, current_session_id)
     if task.log_removed then
         subtitle = subtitle .. " · log removed"
     end
+    subtitle = sanitize_text(subtitle)
 
     local prefix = dot .. " " .. (spinner and spinner .. " " or "")
     local sep = " · "
@@ -265,7 +276,7 @@ function M.format_line(row, tick, width, now_ms, current_session_id)
     if budget < 1 then
         budget = 1
     end
-    local summary = (task.command or ""):gsub("%s+", " ")
+    local summary = sanitize_text(task.command):gsub("%s+", " ")
     if vim.fn.strdisplaywidth(summary) > budget then
         summary = vim.fn.strcharpart(summary, 0, math.max(1, budget - 1)) .. "…"
     end
@@ -779,6 +790,9 @@ local function open_output_under_cursor(focus)
         return
     end
 
+    for i, line in ipairs(lines) do
+        lines[i] = sanitize_text(line)
+    end
     local list_win = vim.api.nvim_get_current_win()
     local b = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
@@ -888,7 +902,7 @@ end
 ---@param s string?
 ---@return string
 local function one_line(s)
-    return ((s or ""):gsub("%s+", " "))
+    return (sanitize_text(s):gsub("%s+", " "))
 end
 
 --- Compose the preview buffer: `$ command`, a blank, the id/status/pid line
@@ -907,13 +921,13 @@ local function preview_content(task, tail)
     if task.pid then
         head = head .. " · pid " .. task.pid
     end
-    lines[#lines + 1] = head
+    lines[#lines + 1] = sanitize_text(head)
     local duration = preview_duration(task, uv.now())
     if duration then
         lines[#lines + 1] = duration
     end
     if task.output_file and task.output_file ~= "" then
-        lines[#lines + 1] = task.output_file
+        lines[#lines + 1] = sanitize_text(task.output_file)
     end
     local meta = {}
     for i = 3, #lines do
@@ -922,7 +936,7 @@ local function preview_content(task, tail)
     if tail and #tail > 0 then
         lines[#lines + 1] = ""
         for _, line in ipairs(tail) do
-            lines[#lines + 1] = line
+            lines[#lines + 1] = sanitize_text(line)
         end
     end
     return lines, meta

@@ -65,7 +65,7 @@ local TOOL_ICONS = {
 ---@param tool_name string
 ---@return string
 function M.get_tool_icon(tool_name)
-    return TOOL_ICONS[tool_name] or require("pi.config").options.labels.tool
+    return TOOL_ICONS[tool_name] or M.sanitize_text(require("pi.config").options.labels.tool)
 end
 
 ---@param renderer pi.ToolRenderer
@@ -301,20 +301,33 @@ end
 ---@param insert_at? integer  when set, insert at this row instead of appending
 ---@return integer? next_insert_at  advanced insertion cursor (nil when appending)
 local function render_code_row(history, text, hl_group, insert_at)
-    text = (M.sanitize_text(text):gsub("[\r\n]+", " "))
+    if type(text) ~= "string" then
+        text = text == nil and "" or tostring(text)
+    end
+    local raw = (text:gsub("[\r\n]+", " "))
+    -- Lex raw SGR into spans and write only the escape-free text, like
+    -- render_output(). The base highlight stays below Ansi.PRIORITY (300) so
+    -- the colour spans remain visible on top of it.
+    local items = Ansi.scan({ raw })
+    local line = items[1].text
     local start
     if insert_at then
-        start, insert_at = history:_insert_lines(insert_at, { text })
+        start, insert_at = history:_insert_lines(insert_at, { line })
     else
-        start = history:_append_lines({ text })
+        start = history:_append_lines({ line })
     end
     M.set_border(history, start, M.GLYPHS.INDENT)
-    if #text > 0 then
-        vim.api.nvim_buf_set_extmark(history:buf(), history:ns(), start, 0, {
-            end_col = #text,
+    if #line > 0 then
+        local mark = {
+            end_col = #line,
             hl_group = hl_group or "PiToolCall",
-        })
+        }
+        if items[1].styled then
+            mark.priority = 200
+        end
+        vim.api.nvim_buf_set_extmark(history:buf(), history:ns(), start, 0, mark)
     end
+    Ansi.apply(history:buf(), history:ns(), start, items)
     return insert_at
 end
 
@@ -403,6 +416,13 @@ local apply_code_syntax
 ---@param insert_at? integer  when set, insert at this row instead of appending
 ---@return integer? next_insert_at  advanced insertion cursor (nil when appending)
 local function render_input(history, lines, lang, insert_at)
+    -- Sanitize before both the buffer write and the extmark math: `end_col = #line`
+    -- below must describe the line that is actually in the buffer.
+    local clean_lines = {}
+    for i, line in ipairs(lines) do
+        clean_lines[i] = M.sanitize_text(line)
+    end
+    lines = clean_lines
     local fenced = lines
     if Render.engine() == "render-markdown" then
         local max_run = 0
@@ -2495,7 +2515,7 @@ function M.run_live_activity(active_thinking, active_tools)
     if active_thinking then
         rows[#rows + 1] = {
             kind = "thinking",
-            icon = require("pi.config").options.labels.thinking,
+            icon = Ansi.strip(require("pi.config").options.labels.thinking),
             seq = math.huge,
         }
     end

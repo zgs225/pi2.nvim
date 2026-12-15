@@ -228,6 +228,87 @@ describe("codemode renderer", function()
             assert.are.equal(0, #rows_with(buf, "Wall time"))
         end)
 
+        it("renumbers sections after an empty middle output", function()
+            local h = new_history()
+            local result = {
+                content = {
+                    text_block("Script completed\nWall time 0.1 seconds\nOutput:\n"),
+                    text_block("==> text 1/3 <==\nfirst\n==> text 2/3 <==\n\n==> text 3/3 <==\nthird"),
+                },
+                details = { calls = {} },
+            }
+            codemode_tool(h, result)
+            local buf = h:buf()
+            assert.are.equal(1, #rows_with(buf, "── text 1/2 ──"))
+            assert.are.equal(1, #rows_with(buf, "── text 2/2 ──"))
+            assert.are.equal(0, #rows_with(buf, "── text 2/3 ──"))
+            assert.are.equal(0, #rows_with(buf, "── text 3/3 ──"))
+            assert.are.equal("2 outputs", Tools.get_renderer("codemode").inline_status(result, false))
+        end)
+
+        it("keeps a truncation warning unlabeled and closes the gap in section labels", function()
+            local parts = { "Warning: truncated output" }
+            for _, i in ipairs({ 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14 }) do
+                parts[#parts + 1] = ("==> text %d/14 <=="):format(i)
+                parts[#parts + 1] = ("section %d"):format(i)
+            end
+            local result = {
+                content = {
+                    text_block("Script completed\nWall time 0.1 seconds\nOutput:\n"),
+                    text_block(table.concat(parts, "\n")),
+                },
+                details = { calls = {} },
+            }
+            local h = new_history()
+            codemode_tool(h, result)
+            local buf = h:buf()
+            assert.are.equal(1, #rows_with(buf, "Warning: truncated output"))
+            assert.are.equal(0, #rows_with(buf, "── Warning"))
+            for i = 1, 12 do
+                assert.are.equal(1, #rows_with(buf, ("── text %d/12 ──"):format(i)))
+            end
+            assert.are.equal(0, #rows_with(buf, "── text 1/14 ──"))
+            assert.are.equal(0, #rows_with(buf, "── text 9/14 ──"))
+            assert.are.equal("12 outputs", Tools.get_renderer("codemode").inline_status(result, false))
+        end)
+
+        it("renders a literal null output as the fourth numbered section", function()
+            local h = new_history()
+            local result = {
+                content = {
+                    text_block("Script completed\nWall time 0.1 seconds\nOutput:\n"),
+                    text_block(
+                        "==> text 1/4 <==\none\n==> text 2/4 <==\ntwo\n==> text 3/4 <==\nthree\n==> text 4/4 <==\nnull"
+                    ),
+                },
+                details = { calls = {} },
+            }
+            codemode_tool(h, result)
+            local buf = h:buf()
+            for i = 1, 4 do
+                assert.are.equal(1, #rows_with(buf, ("── text %d/4 ──"):format(i)))
+            end
+            local found_null = false
+            for _, line in ipairs(lines_of(buf)) do
+                if line == "null" then
+                    found_null = true
+                end
+            end
+            assert.is_true(found_null, "expected the literal `null` body row")
+            assert.are.equal("4 outputs", Tools.get_renderer("codemode").inline_status(result, false))
+        end)
+
+        it("shows zero outputs on the badge for a calls-only script", function()
+            local h = new_history()
+            local result = {
+                content = { text_block("Script completed\nWall time 0.1 seconds\nOutput:\n") },
+                details = { calls = { { name = "mcp__x", status = "ok" } } },
+            }
+            codemode_tool(h, result)
+            assert.are.equal(0, #rows_with(h:buf(), "── "))
+            assert.are.equal("1 call · 0 outputs", Tools.get_renderer("codemode").inline_status(result, false))
+        end)
+
         it("renders a replay result without nested calls", function()
             local h = new_history()
             codemode_tool(h, no_call_result())
