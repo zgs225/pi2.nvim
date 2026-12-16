@@ -100,13 +100,16 @@ pi.set_steering_mode(mode)    -- how queued steering messages are delivered: "al
 pi.set_follow_up_mode(mode)   -- how queued follow-up messages are delivered: "all" (every
                               -- queued follow-up at completion) or "one-at-a-time" (one
                               -- per completion; backend default)
-pi.stop()                     -- kill the RPC process and close the chat for the current tab
+pi.stop()                     -- kill the RPC process and close the chat for the current tab;
+                              -- when viewing a sub-session, return to the parent first and
+                              -- stop only that child
 
 -- Sub-sessions
 pi.sub_new()                  -- spawn a background sub-session (:PiSubNew)
 pi.sub_switch()               -- picker to switch to a child sub-session
 pi.sub_parent()               -- return to parent session from child view
-pi.sub_close()                -- close current sub-session process (file retained)
+pi.sub_close()                -- return to parent if viewing a child, then close current
+                              -- sub-session process (file retained)
 pi.sub_view()                 -- picker to view a child sub-session in a read-only float with live streaming (:PiSubView)
 
 -- Prompt input

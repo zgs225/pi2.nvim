@@ -2401,8 +2401,16 @@ end
 --- Stop a session process and remove it from the registry.
 ---@param session pi.Session
 function M.close_session(session)
+    local detached = false
     if session.attached_tab then
         detach_tab(session.attached_tab)
+        detached = true
+    end
+    -- detach_tab already clears the tab's session tasks; the restored-view
+    -- path has no tab to detach, so clear this session's tasks explicitly,
+    -- keyed only by its id so the parent's tasks stay untouched.
+    if not detached then
+        remove_session_tasks(session.id)
     end
     Attention.clear_session(session)
     -- Process first, worktree second: the backend's cwd must be gone before
@@ -2420,6 +2428,8 @@ end
 
 ---@class pi.LoadSessionOpts
 ---@field rebind_parent_context? boolean Reset lineage/view state for :PiResume (default true). Set false for sub-session switches.
+---@field focus? boolean Focus the prompt after loading (default true). Set false to restore a
+---   background tab's view without stealing focus.
 
 --- Load a session file into an existing session (exported for sub-session switching).
 ---@param session pi.Session
@@ -2562,11 +2572,22 @@ function M.stop()
         return
     end
 
+    -- A tab viewing a child keeps its parent: restore the parent binding before
+    -- stopping the child, then leave the tab (and its chat) alone.
+    local restored = false
+    if session.view_parent_id then
+        restored = require("pi.subsessions").restore_parent_view(session, { focus = false }) == true
+    end
+
     Attention.clear_session(session)
     -- Same ordering/once-only contract as close_session: the process stops
     -- first, then its worktree is handed off for cleanup.
     session.rpc:stop()
-    detach_tab(tab)
+    if restored then
+        remove_session_tasks(session.id)
+    else
+        detach_tab(tab)
+    end
     registry[session_id] = nil
     prune_todo_state(session)
     release_session_worktree(session)
@@ -2998,7 +3019,9 @@ end
 --- clear + replay, flush the queue, restore busy/compacting status.
 ---@param session pi.Session
 ---@param callback? fun(ok: boolean)
-function M.reattach_view(session, callback)
+---@param opts? { focus?: boolean } Focus the prompt after rebuilding (default true). Set false for background tabs.
+function M.reattach_view(session, callback, opts)
+    local focus = not (opts and opts.focus == false)
     ---@param ok boolean
     local function done(ok)
         if callback then
@@ -3041,7 +3064,7 @@ function M.reattach_view(session, callback)
                 Notify.error(err)
                 bound:on_error(err, { pad_top = true, pad_bottom = true })
                 finish_view_rebuild(session)
-                bound:ensure_shown_and_focus_prompt()
+                bound:ensure_shown_and_focus_prompt({ focus = focus })
                 done(false)
                 return
             end
@@ -3053,7 +3076,7 @@ function M.reattach_view(session, callback)
             vim.schedule(function()
                 finish_view_rebuild(session)
                 if session.chat then
-                    session.chat:ensure_shown_and_focus_prompt()
+                    session.chat:ensure_shown_and_focus_prompt({ focus = focus })
                 end
                 done(true)
             end)
@@ -3064,7 +3087,7 @@ function M.reattach_view(session, callback)
         Notify.error("Failed to load session messages")
         if session.chat then
             session.chat:on_error("Failed to load session messages", { pad_top = true, pad_bottom = true })
-            session.chat:ensure_shown_and_focus_prompt()
+            session.chat:ensure_shown_and_focus_prompt({ focus = focus })
         end
         done(false)
     end
@@ -3077,6 +3100,7 @@ end
 ---@param callback? fun(ok: boolean) Invoked after switch_session succeeds or fails.
 function load_session(session, session_path, opts, callback)
     opts = opts or {}
+    local focus = opts.focus ~= false
     Attention.begin_session_transition(session)
 
     local function done(ok)
@@ -3170,7 +3194,7 @@ function load_session(session, session_path, opts, callback)
                     local err = res.error or "Failed to load session messages"
                     Notify.error(err)
                     session.chat:on_error(err, { pad_top = true, pad_bottom = true })
-                    session.chat:ensure_shown_and_focus_prompt()
+                    session.chat:ensure_shown_and_focus_prompt({ focus = focus })
                     return
                 end
 
@@ -3179,7 +3203,7 @@ function load_session(session, session_path, opts, callback)
                 CommandsCache.fetch(session.rpc, function(commands)
                     show_startup_block(session, commands)
                     replay_messages(session, messages)
-                    session.chat:ensure_shown_and_focus_prompt()
+                    session.chat:ensure_shown_and_focus_prompt({ focus = focus })
                 end)
             end)
         end)
@@ -3191,7 +3215,7 @@ function load_session(session, session_path, opts, callback)
                 session.chat:clear()
                 Notify.error("Failed to load session messages")
                 session.chat:on_error("Failed to load session messages", { pad_top = true, pad_bottom = true })
-                session.chat:ensure_shown_and_focus_prompt()
+                session.chat:ensure_shown_and_focus_prompt({ focus = focus })
             end)
         end
     end)
