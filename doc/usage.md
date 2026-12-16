@@ -937,7 +937,7 @@ Tool blocks print the paths they touch, and agent prose often references files. 
 pi.goto_file_under_cursor() -- returns true when a file was opened
 ```
 
-It recognizes a bare path (the tool body lines contain the path — shortened as described in [Path display](#path-display)), an `@path` mention with an optional `#L<line>`, a `path:line` suffix, and the full-output temp path in a bash truncation notice (`Output truncated. Full output: /tmp/…`), and jumps to the indicated line when present. Inside a tool block the real path comes from the tool call's own arguments, so it resolves even when the rendered line shows only a file name; relative paths are resolved against the session cwd first and then against Neovim's cwd. Lines that don't resolve to a real file are ignored. When the tab already has a real code window beside the chat — the split layout, `layout.side.full_tab = "never"`, or a tab where a file was already open — that window is reused; `winfixbuf`-pinned windows (π panels, the sessions list, anything you or another plugin pinned) are skipped, and otherwise the file opens in a new tab.
+It recognizes a bare path (the tool body lines contain the path — shortened as described in [Path display](#path-display)), an `@path` mention with an optional `#L<line>`, a `path:line` suffix, and the full-output temp path in a bash truncation notice (`Output truncated. Full output: /tmp/…`), and jumps to the indicated line when present. Inside a tool block the real path comes from the tool call's own arguments, so it resolves even when the rendered line shows only a file name; relative paths are resolved against the session cwd first and then against Neovim's cwd. Lines that don't resolve to a real file are ignored. In a collapsed grouped run, a pinned file row also carries its real path (even when the ledger shows only the shortened tail), so `gf` opens it; the directory header, the `⋯ +N more files` cap row and failure rows are not files and do nothing. When the tab already has a real code window beside the chat — the split layout, `layout.side.full_tab = "never"`, or a tab where a file was already open — that window is reused; `winfixbuf`-pinned windows (π panels, the sessions list, anything you or another plugin pinned) are skipped, and otherwise the file opens in a new tab.
 
 `gf` is bound to this on the history buffer by default, so once you move into the history (e.g. `<C-g>h`) you can just `gf` on a path to jump to it. The file tab is a normal tab: edit in it if you like, `:q` closes it, and `gt` / `gT` go back to the agent's tab, which keeps running while you were away.
 
@@ -999,10 +999,30 @@ Sealing the run — the turn ending, a following user message, prose/system/erro
 
 ### Pinned rows
 
-What a reader can act on is never folded away. Each failed call and each `edit` / `write` keeps one row under the summary while the run is collapsed:
+What a reader can act on is never folded away. While the run is collapsed its inner rows are the failures first, then a per-file ledger of the files it changed, then a blank line:
 
-- A failed call reads `✗ <icon> <tool>  <input summary> — <why>`, where the reason is the result's first line that looks like a failure (`✗`, `fail`, `error`, `expected`, `received`, `not found`, `no such file`, `denied`) or, if none does, its first line — cut at 120 columns. A missing `edit` match or a failing test suite says what went wrong without opening anything.
-- An `edit` reads `<icon> edit  <path>  +4 -2`, the diffstat summed over every replacement; a `write` reads `<icon> write  <path>  +12 lines`.
+- A failed call keeps one row of its own, in call order: `✗ <icon> <tool>  <input summary> — <why>`, where the reason is the result's first line that looks like a failure (`✗`, `fail`, `error`, `expected`, `received`, `not found`, `no such file`, `denied`) or, if none does, its first line — cut at 120 columns. Failure rows are never merged, never capped and never contribute to the ledger: a missing `edit` match or a failing test suite says what went wrong without opening anything and creates no file row.
+- The ledger has one row per **distinct file** the run changed successfully, in first-appearance order, summing every `edit` and `write` to that file: `<icon> <verbs>  <path>  <stat>`. `verbs` uses the summary's vocabulary (`write, 2 edits`; the icon is the file's last contributing verb), and `stat` sums added and removed lines — a `write` counts its content lines as added, a file that was only written reads `+N lines`, and a file with any `edit` reads `+A -R` (or `+A` when nothing was removed). A failed call, a no-op `edit` and an empty `write` contribute nothing and create no row.
+- Paths are workspace-relative; a file under your home but outside the workspace shows as `~/…`, and one outside home stays absolute. When two or more files share a directory, the longest common directory is factored into one header row (`  󰉋 <dir>/`) and the file rows sit one level deeper, showing only the tail (`types.ts`, `descriptors/location.ts`). Rows are **not** truncated to the window width — the shortening is structural — so a very long path may wrap.
+- `assistant_files_max` (default `10`) caps the file rows; the rest collapse into one `  ⋯ +N more files` row. `0` shows every file; failure rows are never capped.
+- `gf` on a file row opens that file — the row keeps the real path internally, so shortening cannot break it. On the directory header, the cap row and failure rows `gf` does nothing: they are not files.
+
+`<Tab>` on any pinned row still expands the run, and replay/resume, abort and the live activity row are unchanged. Colours: failed rows stay `PiToolError`, file rows use `PiToolHeader` / `PiToolCall`, and the directory header and cap row use `PiToolStatus` — no new groups.
+
+A run of 20 calls across 8 files collapses to:
+
+```
+▸ 20 steps · 8 writes, 12 edits · 614ms
+  󰉋 apps/web-antd/src/views/intelligent-qa/utils/qa-tool-renderers/
+    󰏫 write, 2 edits  types.ts  +80 -10
+    󰏫 write, 3 edits  format.ts  +358 -18
+    󰏫 write, 2 edits  phase.ts  +95 -9
+    󰏫 write, edit  descriptors/location-view.ts  +250 -5
+    󰏫 write, 2 edits  descriptors/location.ts  +161 -9
+    󰏫 write, edit  descriptors/index.ts  +3 -2
+    󰏫 write, edit  registry.ts  +108 -1
+    󰆓 write  index.ts  +3 lines
+```
 
 A successful `read`, a passing `bash` and a thought get no row at all: the summary already counts them.
 

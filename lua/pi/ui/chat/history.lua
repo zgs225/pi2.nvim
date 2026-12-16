@@ -191,6 +191,7 @@ History._stream_flush_ms = 30
 ---@field expanded_inner_lines string[]? saved full inner rows
 ---@field expanded_inner_marks table[]? saved inner extmarks, with ids, rows relative to the first inner row
 ---@field collapsed_inner_lines string[]? pinned rows currently rendered
+---@field pinned_paths? table<integer, string> row offset (0 = first inner row) -> absolute path of a file row
 ---@field has_snapshot? boolean the saved expanded view is valid (captured or materialized)
 ---@field active_thinking? boolean live grouped run: a thinking block is streaming right now
 ---@field active_tools? table<string, pi.HistoryRunActiveTool> live grouped run: calls executing right now, keyed by tool_call_id
@@ -1806,15 +1807,17 @@ function History:_run_sync_live(run)
     end
 end
 
---- The pinned (collapsed) view of a run: one row per failed call and per
---- edit/write, then a trailing blank row.
+--- The pinned (collapsed) view of a run: one row per failed call, then the
+--- per-file edit/write ledger, then a trailing blank row.
 ---@param run pi.HistoryRun
 ---@return string[] lines 0-indexed rows relative to the first inner row
 ---@return { row: integer, col: integer, end_col: integer, hl_group: string }[] marks
+---@return table<integer, string> paths 0-based inner row offset -> absolute path (file rows only)
 function History:_run_build_pinned(run)
     local labels = Config.options.labels
     local indent = Tools.GLYPHS.INDENT
-    local lines, marks = {}, {}
+    local lines, marks, paths = {}, {}, {}
+    -- Failure rows first: one per failing call, in member order, never capped.
     for _, member in ipairs(run.members) do
         local name = member.name or ""
         if member.type == "tool" and name ~= "" then
@@ -1831,30 +1834,49 @@ function History:_run_build_pinned(run)
                 line = sanitize_line(line)
                 lines[#lines + 1] = line
                 marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolError" }
-            elseif name == "edit" or name == "write" then
-                local diffstat = Tools.edit_diffstat(name, member.input)
-                if diffstat then
-                    local display_name = Tools.flatten_line(Tools.tool_display_name(name, member.input))
-                    local detail = Tools.tool_row_detail(name, member.input)
-                    local line = indent .. icon .. " " .. display_name
-                    local name_end = #line
-                    if detail and detail ~= "" then
-                        line = line .. "  " .. detail
-                    end
-                    line = line .. "  " .. diffstat
-                    lines[#lines + 1] = line
-                    marks[#marks + 1] =
-                        { row = #lines - 1, col = #indent, end_col = name_end, hl_group = "PiToolHeader" }
-                    if #line > name_end then
-                        marks[#marks + 1] =
-                            { row = #lines - 1, col = name_end, end_col = #line, hl_group = "PiToolCall" }
-                    end
-                end
             end
         end
     end
+    -- Per-file ledger: one row per distinct file changed by the run.
+    local files = Tools.group_edits(run.members, self._cwd)
+    local display_paths = {}
+    for i, file in ipairs(files) do
+        display_paths[i] = Path.display(file.path, { base = self._cwd })
+    end
+    local prefix = #files >= 2 and Tools.common_dir_prefix(display_paths) or ""
+    if prefix ~= "" then
+        local line = sanitize_line(indent .. Tools.GLYPHS.FOLDER .. prefix)
+        lines[#lines + 1] = line
+        marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolStatus" }
+    end
+    local max = tonumber(Config.options.assistant_files_max) or 10
+    max = math.floor(max)
+    if max < 0 then
+        max = 10
+    end
+    local file_indent = prefix ~= "" and (indent .. "  ") or indent
+    local limit = max > 0 and math.min(#files, max) or #files
+    for i = 1, limit do
+        local file = files[i]
+        local display = display_paths[i]
+        local verbs = Tools.run_breakdown(file.verbs)
+        local icon = Tools.get_tool_icon(file.verbs[#file.verbs])
+        local tail = prefix ~= "" and display:sub(#prefix + 1) or display
+        local stat = Tools.edit_stat(file.added, file.removed, file.edits)
+        local head = sanitize_line(file_indent .. icon .. " " .. verbs)
+        local line = head .. "  " .. sanitize_line(tail) .. "  " .. stat
+        lines[#lines + 1] = line
+        paths[#lines - 1] = file.path
+        marks[#marks + 1] = { row = #lines - 1, col = #file_indent, end_col = #head, hl_group = "PiToolHeader" }
+        marks[#marks + 1] = { row = #lines - 1, col = #head, end_col = #line, hl_group = "PiToolCall" }
+    end
+    if max > 0 and #files > max then
+        local line = sanitize_line(indent .. "⋯ +" .. (#files - max) .. " more files")
+        lines[#lines + 1] = line
+        marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolStatus" }
+    end
     lines[#lines + 1] = ""
-    return lines, marks
+    return lines, marks, paths
 end
 
 --- Open (or return) the run that is currently collecting members. Appends the
@@ -2049,7 +2071,7 @@ function History:_run_hide(run, skip_capture)
     end
     local end_row = self:_run_end_row(run) or summary_row
     local inner_start = summary_row + 1
-    local pinned, marks = self:_run_build_pinned(run)
+    local pinned, marks, paths = self:_run_build_pinned(run)
     vim.api.nvim_buf_clear_namespace(self._buf, ns, inner_start, end_row + 1)
     self:_with_modifiable(function()
         vim.api.nvim_buf_set_lines(self._buf, inner_start, end_row + 1, false, pinned)
@@ -2061,6 +2083,7 @@ function History:_run_hide(run, skip_capture)
         end
     end)
     run.collapsed_inner_lines = pinned
+    run.pinned_paths = paths
     set_single_line_extmark(self, run, inner_start + #pinned - 1)
     run.hidden = true
     run.expanded = false
@@ -2086,7 +2109,8 @@ function History:_run_refresh_pinned(run)
     if not summary_row then
         return
     end
-    local pinned, marks = self:_run_build_pinned(run)
+    local pinned, marks, paths = self:_run_build_pinned(run)
+    run.pinned_paths = paths
     local old = run.collapsed_inner_lines or {}
     if #old == #pinned then
         local same = true
@@ -7771,7 +7795,24 @@ function History:_tool_block_path_at_row(row)
             end
         end
     end
-    return found
+    if found then
+        return found
+    end
+    -- A collapsed grouped run has only stub blocks: resolve a pinned file row
+    -- through the per-file ledger map (row offset 0 = first inner row).
+    for _, run in ipairs(self._runs) do
+        if run.hidden and run.pinned_paths then
+            local summary_row = self:_run_summary_row(run)
+            local end_row = self:_run_end_row(run)
+            if summary_row and end_row and summary_row < row and row <= end_row then
+                local path = run.pinned_paths[row - summary_row - 1]
+                if path then
+                    return path
+                end
+            end
+        end
+    end
+    return nil
 end
 
 local PI_PANEL_FILETYPES = {

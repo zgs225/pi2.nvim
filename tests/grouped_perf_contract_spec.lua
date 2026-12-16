@@ -128,6 +128,39 @@ local function hidden_run_api_counts(steps)
     return counts, lines, #ems
 end
 
+--- Drive a hidden (collapsed) single run with `steps` distinct-file edit
+--- calls (one edit per file), returning the API counts accumulated during
+--- the edits after a warm event opens the run and its pinned ledger.
+local function hidden_edit_run_api_counts(steps)
+    local h = History.new(TAB + 100 + steps)
+    local win = open_window(h)
+    h:on_agent_start(os.time())
+    pump()
+    local counts
+    local function run()
+        for i = 1, steps do
+            local id = "edit-" .. i
+            h:on_tool_start("edit", id, {
+                path = "src/dir/file" .. i .. ".ts",
+                edits = { { oldText = "local a = 1", newText = "local a = 2" } },
+            })
+            pump()
+            h:on_tool_end("edit", id, txt("ok"), false)
+            pump()
+        end
+    end
+    h:on_tool_start("bash", "warm", { command = "warm" })
+    pump()
+    h:on_tool_end("bash", "warm", txt("warm output"), false)
+    pump()
+    counts = count_api(run, h:buf())
+    local lines = lines_of(h)
+    local ems = vim.api.nvim_buf_get_extmarks(h:buf(), -1, 0, -1, { details = false })
+    vim.api.nvim_win_close(win, true)
+    h:clear()
+    return counts, lines, #ems
+end
+
 describe("grouped render: structural performance contract", function()
     before_each(function()
         Config.options.render = { engine = "builtin" }
@@ -201,6 +234,39 @@ describe("grouped render: structural performance contract", function()
         -- A collapsed event must not create a member extmark per tool line.
         assert.is_true(c40.set_extmark <= 12 * 40, "no per-row extmark churn while collapsed")
         assert.is_true(ems20 <= 60 and ems40 <= 60, ("collapsed extmark count bounded: %d / %d"):format(ems20, ems40))
+    end)
+
+    it("bounds rows and extmarks for a 40-file collapsed ledger", function()
+        local c20, lines20, ems20 = hidden_edit_run_api_counts(20)
+        local c40, lines40, ems40 = hidden_edit_run_api_counts(40)
+
+        -- Measured composition: label + blank + summary + prefix header +
+        -- 10 file rows + cap row + trailing blank = 16 rows, independent of
+        -- whether the run touched 20 or 40 distinct files.
+        assert.are.equal(16, #lines20, "20-file collapsed ledger stays at 16 rows")
+        assert.are.equal(16, #lines40, "40-file collapsed ledger stays at 16 rows")
+        assert.are.equal(
+            Tools.GLYPHS.INDENT .. "⋯ +30 more files",
+            lines40[15],
+            "the cap row counts the 30 hidden files"
+        )
+        assert.are.equal(0, c20.get_extmarks, "collapsed ledger events never scan extmarks")
+        assert.are.equal(0, c40.get_extmarks, "collapsed ledger events never scan extmarks")
+        assert.is_true(ems20 <= 40, ("20-file collapsed extmarks stay bounded: %d"):format(ems20))
+        assert.is_true(ems40 <= 40, ("40-file collapsed extmarks stay bounded: %d"):format(ems40))
+
+        local function linear_ratio(key)
+            local a = c20[key]
+            local b = c40[key]
+            if a == 0 then
+                return b == 0 and 1 or math.huge
+            end
+            return b / a
+        end
+        assert.is_true(linear_ratio("set_lines") <= 2.6, "set_lines scales linearly with file count")
+        assert.is_true(linear_ratio("set_text") <= 2.6, "set_text scales linearly with file count")
+        assert.is_true(linear_ratio("set_extmark") <= 2.6, "set_extmark scales linearly with file count")
+        assert.is_true(c40.set_extmark <= 32 * 40, "no per-row extmark churn while collapsed")
     end)
 
     it("expands every block without per-block run snapshot scans", function()

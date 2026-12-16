@@ -511,6 +511,7 @@
 ---@field spinner pi.SpinnerPreset|string[]|{ refresh_rate?: integer, frames: string[] } preset name or custom
 ---@field show_thinking boolean
 ---@field assistant_render? "grouped"|"classic" How assistant messages render in the history: "grouped" (default) folds each run of consecutive thinking/tool calls into one expandable summary row and labels the assistant once per turn; "classic" keeps the flat per-message block waterfall (default: "grouped")
+---@field assistant_files_max? integer Maximum number of per-file rows a collapsed grouped run shows: more files are counted in a trailing `⋯ +N more files` row. `0` shows every file; failing calls are never capped (default: 10)
 ---@field turn_separator? boolean Extra blank line between conversation turns (default: true)
 ---@field turn_stats? boolean Append the run's generation speed (output tokens per second) to the turn's completion marker in the history (default: true)
 ---@field user_message_align "left"|"right" Horizontal alignment of user message blocks in the history: "left" keeps the label and body flush left, "right" (default) pushes both to the window's right edge (default: "right")
@@ -602,6 +603,9 @@ local defaults = {
     -- "grouped" folds runs of thinking/tool calls into one summary row;
     -- "classic" renders every block in the flat waterfall.
     assistant_render = "grouped",
+    -- Per-file rows a collapsed grouped run pins before the `+N more files` row;
+    -- 0 lists every file (failures are always listed).
+    assistant_files_max = 10,
     turn_separator = true,
     -- Append the generation speed (`58 tok/s`) to the turn's completion marker.
     turn_stats = true,

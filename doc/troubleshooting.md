@@ -139,8 +139,10 @@ key, environment variable or CLI flag to disable parallel tool execution**. If y
 is an upstream pi feature request. The screen side is documented in [Interface → Tool blocks](ui.md#tool-blocks):
 blocks stay in emission order, each running call has its own spinner, and output stays inside its
 own block. In the default grouped layout those parallel calls join one run in emission order — the
-summary row counts them, expanding restores each call's own block, and a late end event on a run
-member never disturbs content after the run, while an aborted run omits its wall-time duration.
+summary row counts them, collapsed pinned rows put failures first and aggregate successful
+`edit` / `write` calls into one ledger row per file (not one row per call), expanding restores each
+call's own block, and a late end event on a run member never disturbs content after the run, while
+an aborted run omits its wall-time duration.
 `make e2e-parallel-tools` is the real-backend proof: one assistant message with two
 bash calls shows plain overlap (two starts before any end, ends in completion order), and a second
 scenario has both calls stream interleaved `tool_execution_update` events with each block's live

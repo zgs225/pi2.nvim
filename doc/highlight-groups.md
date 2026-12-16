@@ -81,7 +81,7 @@ right-aligned `labelDetails.description`, Vim's `menu` column — and keeps that
 | `PiDiffAddSign` | The `+` sign on added diff lines (semantic color from `DiffAdd`) |
 | `PiDiffDeleteSign` | The `-` sign on removed diff lines (semantic color from `DiffDelete`) |
 
-A grouped [run](ui.md#assistant-runs) adds no groups of its own: its summary row reuses `PiToolBorder` for the fold glyph, `PiToolHeader` for the text and `PiToolRunning` for the live spinner after the fold, and its pinned rows reuse `PiToolError` (failed call) and `PiToolHeader` / `PiToolCall` (the `edit`/`write` name, path and diffstat).
+A grouped [run](ui.md#assistant-runs) adds no groups of its own: its summary row reuses `PiToolBorder` for the fold glyph, `PiToolHeader` for the text and `PiToolRunning` for the live spinner after the fold, and its pinned rows reuse `PiToolError` (failed call), `PiToolHeader` / `PiToolCall` (a ledger file row's icon/verbs and path/diffstat) and `PiToolStatus` (the directory header and the `⋯ +N more files` cap row).
 
 ## Terminal colours in tool output (`PiAnsi*`)
 

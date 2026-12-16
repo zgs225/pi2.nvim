@@ -249,9 +249,13 @@ message of the same turn continues under it with no second label (see
   clock, and is omitted when a legacy record carries no timing data. An aborted run also omits the
   duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`).
   A sub-millisecond span is never rendered as `0ms`, and expanded member tool blocks keep their own
-  `Took …` from recorded `durationMs`. Failed
-  calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
-  actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
+  `Took …` from recorded `durationMs`. Nothing
+  actionable hides: failed calls stay visible as one pinned row each (never merged or capped),
+  followed by a per-file ledger of the files the run changed successfully — one row per file with
+  its verbs (`write, 2 edits`), workspace-relative path and summed diffstat, optionally under a
+  factored directory header, capped by `assistant_files_max` (default `10`, `0` = every file) with
+  a `⋯ +N more files` row. A successful `read`, a passing `bash` and a thought get no row at all;
+  failed calls and no-op edits contribute nothing to the ledger. `<Tab>` on
   the summary row (or on a pinned row) expands the run into the original member blocks in emission
   order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
   `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
@@ -263,8 +267,9 @@ message of the same turn continues under it with no second label (see
   too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
   The summary row carries no thinking icon — a thinking block inside the run is counted by the
   `N thought(s)` part. Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader` (a live run's
-  spinner after the fold is `PiToolRunning`), pinned failures in `PiToolError`, pinned edit rows in
-  `PiToolHeader` / `PiToolCall` — no new groups.
+  spinner after the fold is `PiToolRunning`), pinned failures in `PiToolError`, pinned file rows in
+  `PiToolHeader` / `PiToolCall`, and the directory header and cap row in `PiToolStatus` — no new
+  groups.
 - `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
   block on its own rows, nothing combined.
 
@@ -370,8 +375,8 @@ engine reports one.
   `todo_write`, `edit` and `write` — the checklist and the diff are the content — and the inline
   sub-agent tools.
 - **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
-  the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
-  the block described above. While it executes, the run's live activity row names it with the same
+  the summary row (a failed call keeps a pinned failure row, and successful `edit` / `write` calls
+  aggregate into one ledger row per file); expanded, it is the block described above. While it executes, the run's live activity row names it with the same
   icon and detail (`󰆍 bash  git status --short --branch`) — see [Assistant runs](#assistant-runs).
   Concurrent calls are members of the same run in emission order; a
   late member end updates only that run's rows and never touches content after the sealed run. With

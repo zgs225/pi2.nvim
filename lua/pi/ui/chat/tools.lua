@@ -14,6 +14,8 @@ local M = {}
 M.GLYPHS = {
     FOLD_OPEN = "▾ ",
     FOLD_CLOSE = "▸ ",
+    -- Folder marker of a grouped run's per-file ledger header row (`.../path/`).
+    FOLDER = "󰉋 ",
     INDENT = "  ",
     -- Legacy aliases for code that references old glyph names
     TOP = "▾ ",
@@ -2552,10 +2554,11 @@ local function diff_line_counts(old_text, new_text)
     return added, removed
 end
 
---- Bounded memo of `edit_diffstat` answers, keyed by tool name + call text.
+--- Bounded memo of `edit_counts` answers, keyed by tool name + call text.
 --- Grouped rendering asks for the same call repeatedly (every summary
 --- re-render and pinned-view rebuild), so the diff itself is paid once.
----@type table<string, string|false>
+--- `false` records a call with nothing countable (see `compute_edit_counts`).
+---@type table<string, pi.EditCounts|false>
 local diffstat_memo = {}
 
 ---@type integer
@@ -2566,7 +2569,7 @@ local diffstat_memo_size = 0
 --- simpler than any eviction order.
 local DIFFSTAT_MEMO_LIMIT = 512
 
---- Cache key of one `edit_diffstat` call: the tool name plus every text the
+--- Cache key of one `edit_counts` call: the tool name plus every text the
 --- computation reads, each preceded by its length so adjacent segments cannot
 --- shift into each other. Nil-safe on malformed input (the computation then
 --- answers nil, which is cached like any other answer).
@@ -2600,20 +2603,24 @@ local function diffstat_key(tool_name, tool_input)
     return table.concat(parts, "\n")
 end
 
---- One-line diffstat of an `edit`/`write` call, or nil when there is none.
+--- Added/removed line counts of one `edit`/`write` call.
+---@class pi.EditCounts
+---@field added integer
+---@field removed integer
+
+--- Added/removed line counts of one `edit`/`write` call, or nil when the call
+--- carries nothing countable at all.
 ---
---- `edit` -> `"+N -M"`, summed over every replacement in `edits` (or the legacy
---- top-level `oldText`/`newText` pair the renderer still accepts). `write` ->
---- `"+N lines"` for the content being written. Nil means "no pinned row":
---- missing args, malformed edits, or a patch that changes no line (which
---- `render_diff` also skips).
----
---- Memoized: the answer is a pure function of the tool name and its text, so a
---- repeated call (summary re-render, pinned-view rebuild) skips `vim.diff`.
+--- `edit` sums `diff_line_counts` over every replacement in `edits` (or the
+--- legacy top-level `oldText`/`newText` pair the renderer still accepts) and
+--- answers `{ 0, 0 }` for a patch that changes no line (which `render_diff`
+--- also skips). `write` counts the lines of its content as added; nil content,
+--- non-string content and whitespace-only content write no line and answer nil.
+--- An unknown tool name answers nil too.
 ---@param tool_name string
 ---@param tool_input table tool call arguments
----@return string? diffstat
-local function compute_edit_diffstat(tool_name, tool_input)
+---@return pi.EditCounts? counts
+local function compute_edit_counts(tool_name, tool_input)
     if tool_name == "edit" then
         local pairs_ = {}
         local edits = tool_input.edits
@@ -2639,10 +2646,7 @@ local function compute_edit_diffstat(tool_name, tool_input)
             added = added + a
             removed = removed + r
         end
-        if added == 0 and removed == 0 then
-            return nil
-        end
-        return "+" .. added .. " -" .. removed
+        return { added = added, removed = removed }
     end
     if tool_name == "write" then
         local content = tool_input.content
@@ -2653,36 +2657,243 @@ local function compute_edit_diffstat(tool_name, tool_input)
         -- is two lines, not three (the same reading `read`'s "(N lines)" uses).
         local body = content:gsub("\r", ""):gsub("\n+$", "")
         local n = select(2, body:gsub("\n", "\n")) + 1
-        return "+" .. n .. " lines"
+        return { added = n, removed = 0 }
     end
     return nil
 end
 
---- One-line diffstat of an `edit`/`write` call, or nil when there is none.
----
---- Memoized: the answer is a pure function of the tool name and its text, so a
---- repeated call (summary re-render, pinned-view rebuild) skips `vim.diff`.
+--- Memoized `compute_edit_counts` answer, or nil when the call has nothing
+--- countable. A repeated call (summary re-render, per-file ledger rebuild)
+--- skips `vim.diff`.
 ---@param tool_name string
----@param tool_input? table
----@return string? diffstat
-function M.edit_diffstat(tool_name, tool_input)
-    if type(tool_input) ~= "table" then
-        return nil
-    end
+---@param tool_input table tool call arguments
+---@return pi.EditCounts? counts
+local function memo_edit_counts(tool_name, tool_input)
     local key = diffstat_key(tool_name, tool_input)
     local cached = diffstat_memo[key]
     if cached ~= nil then
         return cached or nil
     end
-    local result = compute_edit_diffstat(tool_name, tool_input)
+    local counts = compute_edit_counts(tool_name, tool_input)
     if diffstat_memo_size >= DIFFSTAT_MEMO_LIMIT then
         diffstat_memo = {}
         diffstat_memo_size = 0
     end
     -- `false` records a nil answer, so a repeated miss also skips the diff.
-    diffstat_memo[key] = result or false
+    diffstat_memo[key] = counts or false
     diffstat_memo_size = diffstat_memo_size + 1
-    return result
+    return counts
+end
+
+--- Added/removed line counts of one `edit`/`write` call.
+---
+--- `edit` sums `diff_line_counts` over `edits` (or the legacy top-level
+--- `oldText`/`newText` pair); `write` counts its content lines as added.
+--- Malformed input and a no-change call both answer
+--- `{ added = 0, removed = 0 }`.
+---
+--- The answer is a copy, so a caller summing into it cannot corrupt the memo.
+---@param tool_name string
+---@param tool_input? table tool call arguments
+---@return pi.EditCounts counts
+function M.edit_counts(tool_name, tool_input)
+    if type(tool_input) ~= "table" then
+        return { added = 0, removed = 0 }
+    end
+    local counts = memo_edit_counts(tool_name, tool_input)
+    if not counts then
+        return { added = 0, removed = 0 }
+    end
+    return { added = counts.added, removed = counts.removed }
+end
+
+--- One-line diffstat of an `edit`/`write` call, or nil when there is none.
+---
+--- `edit` -> `"+A -M"`, summed over every replacement in `edits` (or the legacy
+--- top-level `oldText`/`newText` pair), nil when the patch changes no line
+--- (which `render_diff` also skips). `write` -> `"+N lines"` for the content
+--- being written, nil for nil/empty/whitespace-only content. Nil also covers
+--- missing args and an unknown tool name, and means "no pinned row".
+---
+--- Memoized through `M.edit_counts`: a repeated call (summary re-render,
+--- pinned-view rebuild) skips `vim.diff`.
+---@param tool_name string
+---@param tool_input? table tool call arguments
+---@return string? diffstat
+function M.edit_diffstat(tool_name, tool_input)
+    local counts = M.edit_counts(tool_name, tool_input)
+    if tool_name == "edit" then
+        if counts.added == 0 and counts.removed == 0 then
+            return nil
+        end
+        return "+" .. counts.added .. " -" .. counts.removed
+    end
+    if tool_name == "write" then
+        if counts.added == 0 then
+            return nil
+        end
+        return "+" .. counts.added .. " lines"
+    end
+    return nil
+end
+
+--- Directory segments of `path`'s directory part, with a leading "" marking a
+--- rooted path (so joining them with "/" and appending "/" rebuilds the prefix).
+---@param path string
+---@return string[] segments
+local function dir_segments(path)
+    local rooted = path:sub(1, 1) == "/"
+    local dir = path:match("^(.*)/")
+    if not dir then
+        return rooted and { "" } or {}
+    end
+    if rooted then
+        dir = dir:sub(2)
+    end
+    local segments = rooted and { "" } or {}
+    if dir ~= "" then
+        for segment in (dir .. "/"):gmatch("([^/]*)/") do
+            segments[#segments + 1] = segment
+        end
+    end
+    return segments
+end
+
+--- Longest common directory prefix of `paths`, ending with "/" ("" when none).
+---
+--- Only whole segments count: `{"a/b/c.ts","a/b/d.ts"}` -> `"a/b/"`, and
+--- `{"a/b/c.ts","ab/d.ts"}` -> `""`. Fewer than two paths answer `""` (with one
+--- path its whole directory would count as common, which pins nothing), and so
+--- does a non-string entry. Absolute paths keep their leading "/"
+--- (`{"/x/a.ts","/x/b.ts"}` -> `"/x/"`).
+---@param paths string[]
+---@return string prefix
+function M.common_dir_prefix(paths)
+    if type(paths) ~= "table" or #paths < 2 then
+        return ""
+    end
+    local common = nil ---@type string[]?
+    for _, path in ipairs(paths) do
+        if type(path) ~= "string" or path == "" then
+            return ""
+        end
+        local segments = dir_segments(path)
+        if common == nil then
+            common = segments
+        else
+            local keep = 0
+            local limit = math.min(#common, #segments)
+            while keep < limit and common[keep + 1] == segments[keep + 1] do
+                keep = keep + 1
+            end
+            for i = #common, keep + 1, -1 do
+                common[i] = nil
+            end
+            if keep == 0 then
+                return ""
+            end
+        end
+    end
+    if not common or #common == 0 then
+        return ""
+    end
+    return table.concat(common, "/") .. "/"
+end
+
+--- Right-hand diffstat of a per-file pinned row.
+---
+--- `edits == 0` (a file only written) -> `"+N lines"`; otherwise `"+A -R"`, or
+--- `"+A"` when nothing was removed. Pure and type-safe: a missing or non-number
+--- argument counts as 0 rather than producing `"+nil"`.
+---@param added integer summed added lines
+---@param removed integer summed removed lines
+---@param edits integer contributing `edit` calls (0 for a write-only file)
+---@return string stat
+function M.edit_stat(added, removed, edits)
+    local a = math.max(0, math.floor(tonumber(added) or 0))
+    local r = math.max(0, math.floor(tonumber(removed) or 0))
+    local e = math.floor(tonumber(edits) or 0)
+    if e <= 0 then
+        return "+" .. a .. " lines"
+    end
+    if r == 0 then
+        return "+" .. a
+    end
+    return "+" .. a .. " -" .. r
+end
+
+--- One file a run changed, aggregated over its successful edit/write calls.
+---@class pi.EditFile
+---@field path string absolute resolved path (the aggregation key)
+---@field first integer 1-based index into `members` of the first contributing call
+---@field verbs string[] contributing tool names in call order (`{"write","edit","edit"}`)
+---@field added integer summed added lines (`write` counts its content lines)
+---@field removed integer summed removed lines (always 0 from `write`)
+---@field writes integer number of contributing `write` calls
+---@field edits integer number of contributing `edit` calls
+
+--- Aggregate the successful edit/write calls of one run per file, in
+--- first-appearance order.
+---
+--- Contributor rules: `member.type == "tool"`, `member.name` is `"edit"` or
+--- `"write"`, `member.is_error` falsy, `input.path`/`input.file_path` a
+--- non-empty string, and `M.edit_counts` answering a non-zero total. A failed
+--- call, a no-op edit and a `write` with empty content contribute nothing and
+--- never create a row.
+---
+--- `base` is the session cwd used to resolve relative paths (nil -> the process
+--- cwd), so `src/a.ts` and `/abs/src/a.ts` aggregate into one entry.
+--- Deterministic: the result depends only on `members` and `base`.
+---@param members table[] list of `{ type?: string, name?: string, input?: table, is_error?: boolean }`
+---@param base? string session cwd
+---@return pi.EditFile[] files
+function M.group_edits(members, base)
+    local files = {} ---@type pi.EditFile[]
+    if type(members) ~= "table" then
+        return files
+    end
+    local by_path = {} ---@type table<string, pi.EditFile>
+    for index, member in ipairs(members) do
+        if type(member) == "table" and member.type == "tool" and not member.is_error then
+            local name = member.name
+            local input = member.input
+            if (name == "edit" or name == "write") and type(input) == "table" then
+                local raw = input.path
+                if type(raw) ~= "string" or vim.trim(raw) == "" then
+                    raw = input.file_path
+                end
+                if type(raw) == "string" and vim.trim(raw) ~= "" then
+                    local counts = M.edit_counts(name, input)
+                    if counts.added + counts.removed > 0 then
+                        local path = Path.resolve(raw, base)
+                        local file = by_path[path]
+                        if not file then
+                            file = {
+                                path = path,
+                                first = index,
+                                verbs = {},
+                                added = 0,
+                                removed = 0,
+                                writes = 0,
+                                edits = 0,
+                            }
+                            by_path[path] = file
+                            files[#files + 1] = file
+                        end
+                        file.verbs[#file.verbs + 1] = name
+                        file.added = file.added + counts.added
+                        file.removed = file.removed + counts.removed
+                        if name == "write" then
+                            file.writes = file.writes + 1
+                        else
+                            file.edits = file.edits + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return files
 end
 
 --- Fragments that mark a line as the *actionable* part of a failed tool result.
