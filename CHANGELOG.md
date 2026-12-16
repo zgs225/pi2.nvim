@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-17
+
+- **FIXED:** pre-execution diff review (`lua/pi/ui/diff.lua`) left the reviewed file's buffer behind after closing when the plugin itself opened it (for example, temporary files in `/tmp` written by the agent). Teardown (`accept`, `reject`, timeout, and manual `:tabclose`) now deletes `before_buf` only when it did not exist before the review opened, is unmodified, and is no longer displayed in any window; pre-existing buffers (active, hidden, or unloaded) are never deleted and have their prior `buflisted` and loaded state restored when no window displays them. Covered by `tests/diff_close_spec.lua`.
+
 ## 2026-12-16
 
 - **FIXED:** closing a sub-session that a tab is viewing — `x` in `:PiSessions`, `stop_subagents`, a batch cancel, or `:PiStop` — no longer detaches the tab from the dead child view and drops its parent from `:PiSessions` (which could make the whole worktree group vanish). The tab is bound back to its parent and its history starts rebuilding from `get_messages` asynchronously, then the child process stops right away, so the parent stays live and listed in its worktree group; when the close is issued from another tab's or worktree's list, the restore runs in the background without switching tabs or windows, stealing focus, or entering Insert mode. If the parent is missing, not running, has no chat, or is already bound to another tab, the close falls back to the old detach behavior without crashing. `:PiStop` while viewing a child likewise rebinds the parent view first and stops only the child, leaving the parent process untouched; closing a non-viewed child is unchanged, and `:PiSubClose` returns to the parent and waits for that rebuild before closing the child. See [Sessions → Sub-sessions](doc/sessions.md#sub-sessions) and [Sessions → Sessions overview](doc/sessions.md#sessions-overview-pisessions).

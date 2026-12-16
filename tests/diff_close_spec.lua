@@ -90,7 +90,9 @@ describe("diff review close", function()
         local path = dir .. "/reviewed.txt"
 
         vim.fn.writefile({ "old line" }, path)
-        vim.fn.bufload(vim.fn.bufadd(path))
+        local pre_buf = vim.fn.bufadd(path)
+        vim.bo[pre_buf].buflisted = true
+        vim.fn.bufload(pre_buf)
         local tabs_before = #vim.api.nvim_list_tabpages()
         local buffers_before = vim.api.nvim_list_bufs()
         local result = nil ---@type string?
@@ -116,10 +118,115 @@ describe("diff review close", function()
         assert.is_true(tab_valid_at_callback, "callback must run before the review tab is closed")
         assert.are.same({ "new line" }, vim.fn.readfile(path))
 
-        -- cleanup really happened after the callback
+        -- cleanup really happened after the callback, while keeping the already-listed buffer
         assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
         assert.are.equal(tabs_before, #vim.api.nvim_list_tabpages())
         assert.is_false(vim.api.nvim_buf_is_valid(after_buf --[[@as integer]]))
+        assert.is_true(vim.api.nvim_buf_is_valid(pre_buf))
+        assert.is_true(vim.bo[pre_buf].buflisted)
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
+    end)
+
+    it("deletes temporary buffers opened for an unlisted file on accept", function()
+        local dir = tmp_dir()
+        tmpdirs[#tmpdirs + 1] = dir
+        local path = dir .. "/unopened.txt"
+
+        local buffers_before = vim.api.nvim_list_bufs()
+        local result = nil ---@type string?
+
+        local review_tab = open_review(path, "new line\n", function(res)
+            result = res
+        end)
+        local before_buf = vim.fn.bufnr(path)
+        local after_buf = vim.fn.bufnr("pi://review" .. path)
+        assert.is_true(before_buf > 0)
+
+        accept_via_write(path)
+
+        assert.is_truthy(result)
+        assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf))
+        assert.is_false(vim.api.nvim_buf_is_valid(before_buf))
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
+    end)
+
+    it("restores a pre-existing unlisted unloaded buffer without deleting it", function()
+        local dir = tmp_dir()
+        tmpdirs[#tmpdirs + 1] = dir
+        local path = dir .. "/unlisted-unloaded.txt"
+
+        vim.fn.writefile({ "old line" }, path)
+        local unlisted_buf = vim.fn.bufadd(path)
+        assert.is_false(vim.bo[unlisted_buf].buflisted)
+        assert.is_false(vim.api.nvim_buf_is_loaded(unlisted_buf))
+        local buffers_before = vim.api.nvim_list_bufs()
+
+        local review_tab = open_review(path, "new line\n", function() end)
+        local after_buf = vim.fn.bufnr("pi://review" .. path)
+
+        accept_via_write(path)
+
+        assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf))
+        assert.is_true(vim.api.nvim_buf_is_valid(unlisted_buf))
+        assert.is_false(vim.bo[unlisted_buf].buflisted)
+        assert.is_false(vim.api.nvim_buf_is_loaded(unlisted_buf))
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
+    end)
+
+    it("keeps a loaded hidden unlisted buffer and restores buflisted=false", function()
+        local dir = tmp_dir()
+        tmpdirs[#tmpdirs + 1] = dir
+        local path = dir .. "/hidden-unlisted.txt"
+
+        vim.fn.writefile({ "old line" }, path)
+        local hidden_buf = vim.fn.bufadd(path)
+        vim.fn.bufload(hidden_buf)
+        assert.is_false(vim.bo[hidden_buf].buflisted)
+        assert.is_true(vim.api.nvim_buf_is_loaded(hidden_buf))
+        assert.are.equal(0, #vim.fn.win_findbuf(hidden_buf))
+        local buffers_before = vim.api.nvim_list_bufs()
+
+        local review_tab = open_review(path, "new line\n", function() end)
+        local after_buf = vim.fn.bufnr("pi://review" .. path)
+
+        accept_via_write(path)
+
+        assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf))
+        assert.is_true(vim.api.nvim_buf_is_valid(hidden_buf))
+        assert.is_true(vim.api.nvim_buf_is_loaded(hidden_buf))
+        assert.is_false(vim.bo[hidden_buf].buflisted)
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
+    end)
+
+    it("keeps a listed hidden buffer on accept", function()
+        local dir = tmp_dir()
+        tmpdirs[#tmpdirs + 1] = dir
+        local path = dir .. "/hidden-listed.txt"
+        local other = dir .. "/other.txt"
+
+        vim.fn.writefile({ "old line" }, path)
+        vim.fn.writefile({ "other" }, other)
+        vim.cmd.edit(vim.fn.fnameescape(path))
+        local hidden_buf = vim.api.nvim_get_current_buf()
+        vim.cmd.edit(vim.fn.fnameescape(other))
+        assert.is_true(vim.bo[hidden_buf].buflisted)
+        assert.is_true(vim.api.nvim_buf_is_loaded(hidden_buf))
+        assert.are.equal(0, #vim.fn.win_findbuf(hidden_buf))
+        local buffers_before = vim.api.nvim_list_bufs()
+
+        local review_tab = open_review(path, "new line\n", function() end)
+        local after_buf = vim.fn.bufnr("pi://review" .. path)
+
+        accept_via_write(path)
+
+        assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf))
+        assert.is_true(vim.api.nvim_buf_is_valid(hidden_buf))
+        assert.is_true(vim.api.nvim_buf_is_loaded(hidden_buf))
+        assert.is_true(vim.bo[hidden_buf].buflisted)
         assert.are.same(buffers_before, vim.api.nvim_list_bufs())
     end)
 
@@ -173,6 +280,7 @@ describe("diff review close", function()
         tmpdirs[#tmpdirs + 1] = dir
         local path = dir .. "/rejected.txt"
 
+        local buffers_before = vim.api.nvim_list_bufs()
         local result = nil ---@type string?
         local after_buf = nil ---@type integer?
         local buf_live_at_callback = nil ---@type boolean?
@@ -182,6 +290,7 @@ describe("diff review close", function()
             result = res
             buf_live_at_callback = after_buf ~= nil and vim.api.nvim_buf_is_valid(after_buf)
         end)
+        local before_buf = vim.fn.bufnr(path)
         after_buf = vim.fn.bufnr("pi://review" .. path)
 
         local lhs = mapped_lhs(after_buf, "Reject edit")
@@ -194,6 +303,36 @@ describe("diff review close", function()
         assert.are.same({ "old line" }, vim.fn.readfile(path))
         -- cleanup still happened afterwards
         assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf --[[@as integer]]))
+        assert.is_false(vim.api.nvim_buf_is_valid(before_buf))
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
+    end)
+
+    it("deletes temporary buffers when the review tab is closed manually", function()
+        local dir = tmp_dir()
+        tmpdirs[#tmpdirs + 1] = dir
+        local path = dir .. "/tabclosed.txt"
+
+        local buffers_before = vim.api.nvim_list_bufs()
+        local result = nil ---@type string?
+
+        local review_tab = open_review(path, "not wanted\n", function(res)
+            result = res
+        end)
+        local before_buf = vim.fn.bufnr(path)
+        local after_buf = vim.fn.bufnr("pi://review" .. path)
+
+        vim.api.nvim_set_current_tabpage(review_tab)
+        vim.cmd("tabclose")
+
+        assert.are.equal("Reject", result)
+        assert.is_true(
+            vim.wait(1000, function()
+                return not vim.api.nvim_buf_is_valid(after_buf) and not vim.api.nvim_buf_is_valid(before_buf)
+            end, 10),
+            "temporary buffers were not deleted after TabClosed"
+        )
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
     end)
 
     it("runs the timeout handler before tearing the review UI down", function()
@@ -201,6 +340,7 @@ describe("diff review close", function()
         tmpdirs[#tmpdirs + 1] = dir
         local path = dir .. "/timeout.txt"
 
+        local buffers_before = vim.api.nvim_list_bufs()
         local after_buf = nil ---@type integer?
         local observed = nil ---@type { tab_valid: boolean, buf_live: boolean }?
 
@@ -214,6 +354,7 @@ describe("diff review close", function()
                 }
             end,
         })
+        local before_buf = vim.fn.bufnr(path)
         after_buf = vim.fn.bufnr("pi://review" .. path)
 
         assert.is_true(
@@ -225,5 +366,8 @@ describe("diff review close", function()
         assert.is_true(observed.tab_valid, "on_timeout must run before the review tab is closed")
         assert.is_true(observed.buf_live, "on_timeout must run before the proposed buffer is deleted")
         assert.is_false(vim.api.nvim_tabpage_is_valid(review_tab))
+        assert.is_false(vim.api.nvim_buf_is_valid(after_buf --[[@as integer]]))
+        assert.is_false(vim.api.nvim_buf_is_valid(before_buf))
+        assert.are.same(buffers_before, vim.api.nvim_list_bufs())
     end)
 end)
