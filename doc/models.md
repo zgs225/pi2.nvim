@@ -123,8 +123,12 @@ Both are useful on the prompt buffer, where you spend the turn; see
 Every switch applies immediately and persists for the current session, and each tab keeps its own
 pin: picking a model in one tab does not change what another tab's *next* conversation starts on,
 and a resumed session adopts the model stored in its file. In the statusline the `model` component
-shows the active model (with a `[provider]` suffix when the same id is served by several providers)
-and the `thinking` component the active level (`H`, `MIN`, `X`, `MAX`, or the off icon) — see
+shows the active model — under the default `provider = "ambiguous"`, ambiguity detection attaches
+an `@<alias>` suffix (`deepseek-flash@cpa`, or `@<alias>:<host>` for endpoint ambiguity) when the
+same id is served by several providers/endpoints; `provider = "always"` attaches `@<alias>`
+unconditionally without a host suffix, `"never"` keeps the bare id, and `provider_aliases`
+shortens aliases. The suffix is soft-dropped on narrow windows — and the `thinking` component the
+active level as its full lowercase word (`max`, `high`, `minimal`, `off`, …) — see
 [Interface → Statusline](ui.md#statusline).
 
 ## The engine side

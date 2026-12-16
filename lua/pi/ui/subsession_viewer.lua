@@ -5,7 +5,9 @@
 local M = {}
 
 local Config = require("pi.config")
+local Models = require("pi.models")
 local Notify = require("pi.notify")
+local StatusDisplay = require("pi.status_display")
 local Highlights = require("pi.ui.highlights")
 local History = require("pi.ui.chat.history")
 local Render = require("pi.ui.render")
@@ -40,6 +42,8 @@ end
 ---@class pi.SubsessionViewerStatus
 ---@field model_id string?
 ---@field model_provider string?
+---@field model_base_url? string Backend base URL of the current model (endpoint-ambiguity host suffix)
+---@field model_ambiguity_suffix? string Cached provider-disambiguation suffix (`@alias` / `@alias:host`)
 ---@field model_context_window integer?
 ---@field model_reasoning boolean?
 ---@field thinking_level string?
@@ -83,6 +87,8 @@ local viewer_branch_unwatch = nil
 local viewer_status = {
     model_id = nil,
     model_provider = nil,
+    model_base_url = nil,
+    model_ambiguity_suffix = nil,
     model_context_window = nil,
     model_reasoning = nil,
     thinking_level = nil,
@@ -174,6 +180,9 @@ local function build_context_chunk(status)
     return { text, hl }
 end
 
+--- Build the model footer chunk. The provider suffix is attached directly to
+--- the model id without a space: `@alias` for `provider = "always"`, or the
+--- cached ambiguity suffix in the default `"ambiguous"` mode.
 ---@param status pi.SubsessionViewerStatus
 ---@return string[]?
 local function build_model_chunk(status)
@@ -181,10 +190,19 @@ local function build_model_chunk(status)
         return nil
     end
     local cfg = component_config("model")
-    local text = status.model_id
-    if cfg.provider == "always" and status.model_provider and status.model_provider ~= "" then
-        text = text .. "  [" .. status.model_provider .. "]"
+    local mode = cfg.provider
+    ---@type string?
+    local suffix = nil
+    if mode == "always" and status.model_provider and status.model_provider ~= "" then
+        suffix = StatusDisplay.provider_suffix(status.model_provider)
+    elseif
+        (mode == "ambiguous" or mode == nil)
+        and type(status.model_ambiguity_suffix) == "string"
+        and status.model_ambiguity_suffix ~= ""
+    then
+        suffix = status.model_ambiguity_suffix
     end
+    local text = status.model_id .. (suffix or "")
     local icon = cfg.icon
     if type(icon) == "string" and icon ~= "" then
         text = icon .. " " .. text
@@ -192,74 +210,18 @@ local function build_model_chunk(status)
     return { text, "PiStatusLine" }
 end
 
-local DEFAULT_THINKING_LEVELS = {
-    off = { icon = "󰹏", text = "" },
-    minimal = { text = "MIN" },
-    low = { text = "L" },
-    medium = { text = "M" },
-    high = { text = "H" },
-    xhigh = { text = "X" },
-    max = { text = "MAX" },
-}
-
-local DEFAULT_THINKING_HLS = {
-    off = "PiThinkingOff",
-    minimal = "PiThinkingMinimal",
-    low = "PiThinkingLow",
-    medium = "PiThinkingMedium",
-    high = "PiThinkingHigh",
-    xhigh = "PiThinkingXhigh",
-    max = "PiThinkingMax",
-}
-
+--- Build the thinking footer chunk using the shared statusline display
+--- formatting, so words, icons, and highlights stay identical on both surfaces.
 ---@param status pi.SubsessionViewerStatus
 ---@return string[]?
 local function build_thinking_chunk(status)
     if not status.thinking_level or status.thinking_level == "" then
         return nil
     end
-    local level = status.thinking_level
-    local cfg = component_config("thinking")
-    local user_levels = type(cfg.levels) == "table" and cfg.levels or {}
-    local def_level = DEFAULT_THINKING_LEVELS[level] or { text = level }
-    local level_cfg = user_levels[level] or {}
-
-    local icon = level_cfg.icon
-    if icon == nil then
-        if level == "off" then
-            icon = (DEFAULT_THINKING_LEVELS.off or {}).icon or "󰹏"
-        elseif cfg.icon == false then
-            icon = ""
-        elseif type(cfg.icon) == "string" and cfg.icon ~= "" then
-            icon = cfg.icon
-        else
-            icon = "󰌵"
-        end
+    local display, hl = StatusDisplay.thinking(status.thinking_level)
+    if not display or display == "" then
+        return nil
     end
-
-    local text = level_cfg.text
-    if text == nil then
-        text = def_level.text
-    end
-
-    local hl = level_cfg.hl
-    if not hl then
-        if cfg.colored ~= false then
-            hl = DEFAULT_THINKING_HLS[level] or "PiThinking"
-        else
-            hl = "PiStatusLine"
-        end
-    end
-
-    local display
-    if icon ~= "" and text ~= "" then
-        display = icon .. " " .. text
-    elseif icon ~= "" then
-        display = icon
-    else
-        display = text
-    end
-
     return { display, hl }
 end
 
@@ -381,10 +343,12 @@ local function format_statusline(status)
     ---@type string[][]
     local chunks = { { " ", "PiStatusLine" } }
     local plain_parts = {}
+    -- Items are separated by the statusline's own " · " separator, with a
+    -- single leading/trailing pad space on the whole footer.
     for i, item in ipairs(items) do
         if i > 1 then
-            chunks[#chunks + 1] = { "  ·  ", "PiStatusLine" }
-            plain_parts[#plain_parts + 1] = "  ·  "
+            chunks[#chunks + 1] = { " · ", "PiStatusLine" }
+            plain_parts[#plain_parts + 1] = " · "
         end
         local text = sanitize_text(item[1])
         chunks[#chunks + 1] = { text, item[2] }
@@ -412,6 +376,29 @@ local function resolve_context_window(model_id, provider)
                         return m.contextWindow
                     end
                 end
+            end
+        end
+    end
+    return nil
+end
+
+--- Resolve the provider-disambiguation suffix for the viewer model by scanning
+--- the model lists cached on live sessions by the session manager.
+---@param status pi.SubsessionViewerStatus
+---@return string?
+local function resolve_model_ambiguity(status)
+    if not status.model_id or status.model_id == "" then
+        return nil
+    end
+    for _, sess in ipairs(Sessions.list_all()) do
+        if sess._models_cache and type(sess._models_cache.list) == "table" then
+            local suffix = Models.ambiguity_suffix({
+                id = status.model_id,
+                provider = status.model_provider,
+                baseUrl = status.model_base_url,
+            }, sess._models_cache.list)
+            if suffix and suffix ~= "" then
+                return suffix
             end
         end
     end
@@ -1229,6 +1216,8 @@ function M.close()
     viewer_status = {
         model_id = nil,
         model_provider = nil,
+        model_base_url = nil,
+        model_ambiguity_suffix = nil,
         model_context_window = nil,
         model_reasoning = nil,
         thinking_level = nil,
@@ -1448,11 +1437,29 @@ local function handle_live_event(session, msg)
         refresh_branch()
         M.update_statusline()
     elseif t == "model_change" then
+        local model_changed = false
         if msg.modelId then
+            if msg.modelId ~= viewer_status.model_id then
+                model_changed = true
+            end
             viewer_status.model_id = msg.modelId
         end
         if msg.provider then
+            if msg.provider ~= viewer_status.model_provider then
+                model_changed = true
+            end
             viewer_status.model_provider = msg.provider
+        end
+        if msg.baseUrl then
+            if msg.baseUrl ~= viewer_status.model_base_url then
+                model_changed = true
+            end
+            viewer_status.model_base_url = msg.baseUrl
+        elseif model_changed then
+            viewer_status.model_base_url = nil
+        end
+        if model_changed then
+            viewer_status.model_ambiguity_suffix = nil
         end
         if msg.contextWindow then
             viewer_status.model_context_window = msg.contextWindow
@@ -1460,6 +1467,7 @@ local function handle_live_event(session, msg)
             viewer_status.model_context_window =
                 resolve_context_window(viewer_status.model_id, viewer_status.model_provider)
         end
+        viewer_status.model_ambiguity_suffix = resolve_model_ambiguity(viewer_status)
         M.update_statusline()
     elseif t == "thinking_level_change" then
         if msg.thinkingLevel then
@@ -1539,6 +1547,8 @@ function M.open(child_id, opts)
     viewer_status = {
         model_id = nil,
         model_provider = nil,
+        model_base_url = nil,
+        model_ambiguity_suffix = nil,
         model_context_window = nil,
         model_reasoning = nil,
         thinking_level = nil,
@@ -1641,6 +1651,7 @@ function M.open(child_id, opts)
         viewer_status.model_context_window =
             resolve_context_window(viewer_status.model_id, viewer_status.model_provider)
     end
+    viewer_status.model_ambiguity_suffix = resolve_model_ambiguity(viewer_status)
 
     -- Worktree badge: resolved once, from the row's own label or the checkout
     -- the session actually ran in (the transcript cwd is the freshest value —
@@ -1893,12 +1904,15 @@ function M.open(child_id, opts)
                     if type(m) == "table" then
                         viewer_status.model_id = m.id
                         viewer_status.model_provider = m.provider
+                        viewer_status.model_base_url = (type(m.baseUrl) == "string" and m.baseUrl ~= "") and m.baseUrl
+                            or nil
                         viewer_status.model_context_window = m.contextWindow
                         viewer_status.model_reasoning = m.reasoning == true
                     end
                     if d.thinkingLevel then
                         viewer_status.thinking_level = d.thinkingLevel
                     end
+                    viewer_status.model_ambiguity_suffix = resolve_model_ambiguity(viewer_status)
                     M.update_statusline()
                 end
             end)
@@ -1942,6 +1956,7 @@ function M.open(child_id, opts)
                     viewer_status.model_context_window =
                         resolve_context_window(viewer_status.model_id, viewer_status.model_provider)
                 end
+                viewer_status.model_ambiguity_suffix = resolve_model_ambiguity(viewer_status)
                 M.update_statusline()
                 replay(history, messages, viewed_session_id, {
                     live_tail = session ~= nil and session._detached_busy == true,

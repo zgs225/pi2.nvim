@@ -187,15 +187,15 @@ show is skipped **together with its separator**. The center group is centered an
 a narrow window the left and right groups are truncated into what remains.
 
 The shipped groups are `left = { context, attention, queue, compaction }`, `center = { spinner }`,
-`right = { model, thinking }` (separated by two/three spaces), so a busy turn reads
-`63.9%/200k  ⏵ 1  󰏗 37k   ⠋ Working… 12s   claude-opus-4-6 󰌵 H`.
+`right = { model, " · ", thinking }`, so a busy turn reads
+`63.9%/200k  ⏵ 1  󰏗 37k   ⠋ Working… 12s   deepseek-flash@cpa · max`.
 | Component | Config keys (`statusline.components.*`) | Shows |
 | --- | --- | --- |
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
 | `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
 | `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status. When two or more tool calls are running concurrently it appends a `· N tools` suffix (`⠋ Working… 12s · 2 tools`); a single running tool is left unannotated. The suffix is pushed as soon as the running count changes, not on the next spinner tick |
-| `model` / `thinking` | `icon`, `provider = "ambiguous"` / `icon`, `colored = false`, `levels.<level>.{icon,text}` | Active model — `"ambiguous"` appends `[provider]` only when the id is served by several providers — and the active thinking level as a letter (`H`, `MIN`, `X`, `MAX`, or the off icon) |
+| `model` / `thinking` | `icon = false`, `provider = "ambiguous"`, `provider_aliases = { cliproxyapi = "cpa" }` / `icon = false`, `colored = true`, `levels.<level>.{icon,text,hl}` | Active model with the provider suffix attached under the default `provider = "ambiguous"` (`@<alias>`, e.g. `deepseek-flash@cpa`; `@<alias>:<host>` for endpoint ambiguity) — soft-dropped on narrow windows; `"always"` attaches `@<alias>` unconditionally and `"never"` hides it — and the active thinking level as a full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default |
 | `tokens` / `cache` / `cost` | `icon` each | Session token totals, prompt-cache read/write totals, cost (hidden at zero) |
 
 Custom components are `function(state)` returning a string, a `{ text, hl }` chunk, a list of
@@ -490,11 +490,12 @@ require("pi").setup({
         layout = {
             left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
             center = { "spinner" },
-            right = { "model", "   ", "thinking" },
+            right = { "model", " · ", "thinking" },
         },
         components = {
             compaction = { icon = false, countdown = "near", near = 80 },
-            thinking = { colored = false },
+            model = { icon = false, provider = "ambiguous", provider_aliases = { cliproxyapi = "cpa" } },
+            thinking = { icon = false, colored = true },
         },
     },
 })

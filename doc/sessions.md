@@ -248,6 +248,8 @@ The read-only viewer replays a session the way the chat does, so a background-ta
 
 Those records land in the same task table that backs `:PiTasks`, but stamped with the **viewed** session's id: a child's rows never reach the parent's panel (the current-session view is unchanged), they appear only in the all-sessions view (`A`), and the viewer itself opens and closes nothing. One known limitation follows from that scoping: a child has no tab attachment of its own, so closing the child does not reclaim its rows — they stay in the all-sessions view until Neovim exits.
 
+The viewer's footer statusline (context, model, thinking level, plus the todo summary when present) uses the same text-first `model@alias · thinking-level` wording as the prompt statusline — for example `deepseek-flash@cpa · max` — with coloured thinking labels and compact ` · ` item separators. The viewer resolves provider ambiguity for the `@<alias>` suffix itself.
+
 ## Auto session titles
 
 pi itself does not name sessions: `session_info.name` is only written when someone calls `setSessionName`. With `title` enabled (on by default), pi2.nvim injects a small extension (`extensions/title.ts`) into every RPC process that closes this gap in **two phases**:

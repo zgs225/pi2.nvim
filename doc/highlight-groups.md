@@ -173,6 +173,8 @@ Inspect what a block actually uses with `:Inspect` over the coloured text, or li
 | `PiThinkingXhigh` | Statusline thinking indicator: `xhigh` level |
 | `PiThinkingMax` | Statusline thinking indicator: `max` level |
 
+`PiThinkingOff`–`PiThinkingMax` colour the statusline thinking level words by default (`thinking.colored = true`), using a TokyoNight-derived palette: off `#565f89`, minimal `#7aa2f7`, low `#7dcfff`, medium `#73daca`, high `#e0af68`, xhigh `#ff9e64`, max `#f7768e`; high, xhigh and max are bold. The sub-session viewer footer uses the same labels. Set `thinking.colored = false` to render the word uncoloured, or override a level with `thinking.levels.<level>.hl`.
+
 ## Session stats
 
 | Group | Role |

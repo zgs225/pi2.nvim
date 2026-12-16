@@ -583,6 +583,11 @@ local function set_chat_status(session, status)
     chat:set_status(status, session._busy_started_at)
 end
 
+--- Ask the terminal status reporter to refresh (debounced/off the hot path).
+local function notify_terminal_status()
+    require("pi.terminal_status").schedule()
+end
+
 --- Remember compacting/retry/verb when unbinding. Busy + clock stay on the
 --- session (event-driven); do not clear them from chat streaming state.
 ---@param session pi.Session
@@ -1676,6 +1681,7 @@ function M.handle_event(session, msg)
         session._last_stop_reason = nil
         session._last_error_message = nil
         session._detached_retrying = false
+        require("pi.terminal_status").on_run_start(session)
         -- A retry / post-compaction start begins a fresh speed measurement: the
         -- completion marker of the previous run was already written.
         get_turn_rate(session):reset()
@@ -1698,6 +1704,11 @@ function M.handle_event(session, msg)
         -- compaction/retry branches above restore state piecemeal; this is the
         -- final fallback that converges any leftover spinner.
         mark_run_end(session)
+        require("pi.terminal_status").on_run_settle(session, {
+            aborted = msg.aborted == true or session._last_stop_reason == "aborted",
+            error = session._last_stop_reason == "error",
+            error_message = session._last_error_message,
+        })
         if msg.aborted == true then
             -- The run ended because it was aborted (pi >= 1.1.0; older pi
             -- omits the flag and the message_end path above covers it):
@@ -1800,6 +1811,7 @@ function M.handle_event(session, msg)
             chat:set_compacting(true)
             set_chat_status(session, { type = "compaction" })
         end
+        notify_terminal_status()
     elseif t == "compaction_end" or t == "auto_compaction_end" then
         session._detached_compacting = false
         -- The record must exist before the rebuild replays the transcript: the
@@ -1849,6 +1861,7 @@ function M.handle_event(session, msg)
         end
         warn_budget_once(session, push_budget(session))
         warn_thrash(session)
+        notify_terminal_status()
     elseif t == "auto_retry_start" then
         session._detached_retrying = true
         mark_run_start(session)
@@ -1856,6 +1869,7 @@ function M.handle_event(session, msg)
             chat:set_retrying(true)
             set_chat_status(session, { type = "agent", text = "Retrying…" })
         end
+        notify_terminal_status()
     elseif t == "auto_retry_end" then
         session._detached_retrying = false
         if msg.success == false then
@@ -1877,6 +1891,7 @@ function M.handle_event(session, msg)
                 restore_active_agent_status(session)
             end
         end
+        notify_terminal_status()
     elseif t == "summarization_retry_scheduled" then
         -- Transient error while generating a compaction or branch summary.
         -- Compaction retries are already covered by the ongoing compaction
@@ -1912,6 +1927,7 @@ function M.handle_event(session, msg)
             -- staring at "Compacting…": show which attempt it is on and why.
             set_chat_status(session, { type = "compaction", text = retry_status_text(session.compaction.retry) })
         end
+        notify_terminal_status()
     elseif t == "summarization_retry_finished" then
         -- Retry loop ended. During compaction, compaction_end restores the
         -- status; only the branchSummary state (agent idle) needs settling.
@@ -1923,6 +1939,7 @@ function M.handle_event(session, msg)
                 restore_active_agent_status(session)
             end
         end
+        notify_terminal_status()
     elseif t == "extension_ui_request" then
         vim.schedule(function()
             Extension.handle(session, msg)
@@ -1969,6 +1986,7 @@ function M.handle_event(session, msg)
         end
     elseif t == "_process_exit" then
         mark_run_end(session)
+        notify_terminal_status()
         -- The process is gone: its queued dialogs can never be answered and
         -- its in-flight tool stash is dead weight.
         abandon_inflight_tool_calls(session)
@@ -2314,6 +2332,7 @@ end
 function M.bind_chat(session, chat, tab)
     bind_chat_to_session(session, chat, tab)
     require("pi.ui.sessions").request_refresh()
+    notify_terminal_status()
 end
 
 --- Migrate or assign a session's registry id.
@@ -2375,6 +2394,7 @@ function M.create_detached(tab, opts)
     -- manifest config, sent right after this call): never `models.default`.
     refresh_state_and_pin(session, { startup_config = false })
     require("pi.ui.sessions").request_refresh()
+    notify_terminal_status()
     return session
 end
 
@@ -2395,6 +2415,7 @@ function M.close_session(session)
     prune_todo_state(session)
     release_session_worktree(session)
     require("pi.ui.sessions").request_refresh()
+    notify_terminal_status()
 end
 
 ---@class pi.LoadSessionOpts
@@ -2525,6 +2546,7 @@ function M.get_or_create(opts)
     -- capture the initial config pin.
     refresh_state_and_pin(session)
 
+    notify_terminal_status()
     return session
 end
 
@@ -2549,6 +2571,7 @@ function M.stop()
     prune_todo_state(session)
     release_session_worktree(session)
     require("pi.ui.sessions").request_refresh()
+    notify_terminal_status()
 end
 
 ---@param session pi.Session

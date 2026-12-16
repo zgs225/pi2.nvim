@@ -229,31 +229,43 @@ describe("statusline", function()
         assert.is_not_nil(text:find("claude-x", 1, true))
         assert.is_nil(text:find("anthropic", 1, true))
 
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         text = status_row()
-        assert.is_not_nil(text:find("claude-x  [anthropic]", 1, true))
+        assert.is_not_nil(text:find("claude-x@anthropic", 1, true))
     end)
 
     it("model component: ambiguity push is dropped when the model no longer matches", function()
         sl:update_state({ model = { provider = "anthropic", id = "claude-x" } })
         -- Provider mismatch: push computed for another provider's copy.
-        sl:set_model_ambiguity_for("openrouter", "claude-x", "[openrouter]")
-        assert.is_nil(status_row():find("openrouter", 1, true))
+        sl:set_model_ambiguity_for("openrouter", "claude-x", "@openrouter")
+        assert.is_nil(status_row():find("@openrouter", 1, true))
         -- Model switched while the list fetch was in flight: stale id.
         sl:update_state({ model = { provider = "anthropic", id = "claude-new" } })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         local text = status_row()
-        assert.is_nil(text:find("[anthropic]", 1, true))
+        assert.is_nil(text:find("@anthropic", 1, true))
         assert.is_not_nil(text:find("claude-new", 1, true))
     end)
 
     it("model component: update_state clears a stale suffix from the previous model", function()
         sl:update_state({ model = { provider = "anthropic", id = "claude-x" } })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         sl:update_state({ model = { provider = "openrouter", id = "claude-x" } })
         local text = status_row()
         assert.is_not_nil(text:find("claude-x", 1, true))
-        assert.is_nil(text:find("[anthropic]", 1, true))
+        assert.is_nil(text:find("@anthropic", 1, true))
+    end)
+
+    it("default right group renders model@alias · thinking-word without icons", function()
+        sl:update_state({
+            model = { provider = "cliproxyapi", id = "deepseek-flash", reasoning = true },
+            thinkingLevel = "max",
+        })
+        sl:set_model_ambiguity_for("cliproxyapi", "deepseek-flash", "@cpa")
+        local text = status_row()
+        assert.is_not_nil(text:find("deepseek-flash@cpa · max", 1, true), text)
+        assert.is_nil(text:find("󰚩", 1, true))
+        assert.is_nil(text:find("󰌵", 1, true))
     end)
 
     it("model component: provider=always shows the provider unconditionally", function()
@@ -262,7 +274,16 @@ describe("statusline", function()
         })
         sl:update_state({ model = { provider = "anthropic", id = "claude-x" } })
         local text = status_row()
-        assert.is_not_nil(text:find("claude-x  [anthropic]", 1, true))
+        assert.is_not_nil(text:find("claude-x@anthropic", 1, true))
+    end)
+
+    it("model component: provider=always uses the provider_aliases map", function()
+        Config.options.statusline = vim.tbl_deep_extend("force", {}, saved_statusline_cfg, {
+            components = { model = { provider = "always", provider_aliases = { cliproxyapi = "cpa" } } },
+        })
+        sl:update_state({ model = { provider = "cliproxyapi", id = "deepseek-flash" } })
+        local text = status_row()
+        assert.is_not_nil(text:find("deepseek-flash@cpa", 1, true))
     end)
 
     it("model component: provider=never hides a pushed ambiguity suffix", function()
@@ -270,10 +291,10 @@ describe("statusline", function()
             components = { model = { provider = "never" } },
         })
         sl:update_state({ model = { provider = "anthropic", id = "claude-x" } })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         local text = status_row()
         assert.is_not_nil(text:find("claude-x", 1, true))
-        assert.is_nil(text:find("[anthropic]", 1, true))
+        assert.is_nil(text:find("@anthropic", 1, true))
     end)
 
     --- Narrow the current window like a small-screen side layout.
@@ -286,16 +307,16 @@ describe("statusline", function()
     end
 
     it("truncation: narrow window drops the soft provider suffix, thinking stays", function()
-        narrow_window(30)
+        narrow_window(20)
         sl:update_state({
             model = { provider = "anthropic", id = "claude-x", reasoning = true },
             thinkingLevel = "xhigh",
         })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         local text = status_row()
         assert.is_not_nil(text:find("claude-x", 1, true))
-        assert.is_not_nil(text:find("󰌵 X", 1, true))
-        assert.is_nil(text:find("[anthropic]", 1, true))
+        assert.is_not_nil(text:find("xhigh", 1, true))
+        assert.is_nil(text:find("@anthropic", 1, true))
     end)
 
     it("truncation: wide window keeps suffix and thinking", function()
@@ -304,22 +325,22 @@ describe("statusline", function()
             model = { provider = "anthropic", id = "claude-x", reasoning = true },
             thinkingLevel = "xhigh",
         })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         local text = status_row()
-        assert.is_not_nil(text:find("claude-x  [anthropic]", 1, true))
-        assert.is_not_nil(text:find("󰌵 X", 1, true))
+        assert.is_not_nil(text:find("claude-x@anthropic", 1, true))
+        assert.is_not_nil(text:find("xhigh", 1, true))
     end)
 
     it("truncation: narrowest window ellipsizes the model id, thinking drops", function()
-        narrow_window(18)
+        narrow_window(8)
         sl:update_state({
             model = { provider = "anthropic", id = "claude-x", reasoning = true },
             thinkingLevel = "xhigh",
         })
-        sl:set_model_ambiguity_for("anthropic", "claude-x", "[anthropic]")
+        sl:set_model_ambiguity_for("anthropic", "claude-x", "@anthropic")
         local text = status_row()
         assert.is_not_nil(text:find("…", 1, true))
-        assert.is_nil(text:find("󰌵 X", 1, true))
+        assert.is_nil(text:find("xhigh", 1, true))
     end)
 
     it("truncation: separators are skipped, never cut", function()
@@ -334,7 +355,7 @@ describe("statusline", function()
         })
         local text = status_row()
         assert.is_not_nil(text:find("claude-x", 1, true))
-        assert.is_not_nil(text:find("󰌵 X", 1, true))
+        assert.is_not_nil(text:find("xhigh", 1, true))
         assert.is_nil(text:find("Z", 1, true))
     end)
 
@@ -357,11 +378,23 @@ describe("statusline", function()
 
     describe("thinking component", function()
         before_each(function()
-            -- The shipped default is `colored = false` (one less layer of colour
-            -- noise); the per-level cases below pin the colours they assert.
+            -- The shipped default is colored; the cases below pin the colours
+            -- (and the no-icon default) they assert.
             Config.options.statusline = vim.tbl_deep_extend("force", {}, saved_statusline_cfg, {
                 components = { thinking = { colored = true } },
             })
+        end)
+
+        it("hides the model and thinking icons by default", function()
+            sl:update_state({
+                model = { provider = "anthropic", id = "claude-sonnet", reasoning = true },
+                thinkingLevel = "medium",
+            })
+            local text = status_row()
+            assert.is_not_nil(text:find("claude-sonnet", 1, true))
+            assert.is_not_nil(text:find("medium", 1, true))
+            assert.is_nil(text:find("󰚩", 1, true))
+            assert.is_nil(text:find("󰌵", 1, true))
         end)
 
         it("hides when the model does not support reasoning", function()
@@ -374,17 +407,27 @@ describe("statusline", function()
             assert.is_nil(text:find("󰹏", 1, true))
         end)
 
-        it("renders off level as slashed lightbulb without text and PiThinkingOff highlight", function()
+        it("hides an empty thinking level without a dangling separator", function()
+            sl:update_state({
+                model = { provider = "anthropic", id = "claude-sonnet", reasoning = true },
+                thinkingLevel = "",
+            })
+            local text = status_row()
+            assert.is_not_nil(text:find("claude-sonnet", 1, true))
+            assert.is_nil(text:find(" · ", 1, true))
+        end)
+
+        it("renders off as the lowercase word with PiThinkingOff highlight", function()
             sl:update_state({
                 model = { provider = "anthropic", id = "claude-sonnet", reasoning = true },
                 thinkingLevel = "off",
             })
             local text, row = status_row()
-            assert.is_not_nil(text:find("󰹏", 1, true))
-            assert.is_nil(text:find("off", 1, true))
+            assert.is_not_nil(text:find("off", 1, true))
+            assert.is_nil(text:find("󰹏", 1, true))
             local found = false
             for _, chunk in ipairs(row) do
-                if chunk[1]:find("󰹏", 1, true) then
+                if chunk[1]:find("off", 1, true) then
                     assert.are.equal("PiThinkingOff", chunk[2])
                     found = true
                 end
@@ -392,14 +435,14 @@ describe("statusline", function()
             assert.is_true(found)
         end)
 
-        it("renders all active thinking levels with compact letter text and distinct highlights", function()
+        it("renders all active thinking levels as lowercase words with distinct highlights", function()
             local cases = {
-                { level = "minimal", expected_text = "󰌵 MIN", expected_hl = "PiThinkingMinimal" },
-                { level = "low", expected_text = "󰌵 L", expected_hl = "PiThinkingLow" },
-                { level = "medium", expected_text = "󰌵 M", expected_hl = "PiThinkingMedium" },
-                { level = "high", expected_text = "󰌵 H", expected_hl = "PiThinkingHigh" },
-                { level = "xhigh", expected_text = "󰌵 X", expected_hl = "PiThinkingXhigh" },
-                { level = "max", expected_text = "󰌵 MAX", expected_hl = "PiThinkingMax" },
+                { level = "minimal", expected_text = "minimal", expected_hl = "PiThinkingMinimal" },
+                { level = "low", expected_text = "low", expected_hl = "PiThinkingLow" },
+                { level = "medium", expected_text = "medium", expected_hl = "PiThinkingMedium" },
+                { level = "high", expected_text = "high", expected_hl = "PiThinkingHigh" },
+                { level = "xhigh", expected_text = "xhigh", expected_hl = "PiThinkingXhigh" },
+                { level = "max", expected_text = "max", expected_hl = "PiThinkingMax" },
             }
             for _, c in ipairs(cases) do
                 sl:update_state({
@@ -428,10 +471,10 @@ describe("statusline", function()
                 thinkingLevel = "high",
             })
             local text, row = status_row()
-            assert.is_not_nil(text:find("󰌵 H", 1, true))
+            assert.is_not_nil(text:find("high", 1, true))
             local found = false
             for _, chunk in ipairs(row) do
-                if chunk[1]:find("󰌵 H", 1, true) then
+                if chunk[1]:find("high", 1, true) then
                     assert.are.equal("PiStatusLine", chunk[2])
                     found = true
                 end
@@ -483,7 +526,7 @@ describe("statusline", function()
                 thinkingLevel = "medium",
             })
             local text = status_row()
-            assert.is_not_nil(text:find(" M", 1, true))
+            assert.is_not_nil(text:find(" medium", 1, true))
             -- Ensure no duplicate icons
             assert.is_nil(text:find(" ", 1, true))
         end)

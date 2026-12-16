@@ -172,6 +172,7 @@
 ---@class pi.StatusLineModelConfig
 ---@field icon? string|false Prefix icon rendered before the component text. Use false to disable.
 ---@field provider? "never"|"ambiguous"|"always" Show the provider alongside the model id: "never" hides it, "ambiguous" (default) shows it only when the same model id exists under several providers/endpoints, "always" shows it unconditionally
+---@field provider_aliases? table<string, string> Short provider labels used in the `@alias` suffix (e.g. `{ cliproxyapi = "cpa" }`). Unmapped providers fall back to their full id
 
 ---@class pi.StatusLineThinkingLevelConfig
 ---@field icon? string Icon displayed for this level.
@@ -179,9 +180,9 @@
 ---@field hl? string Highlight group for this level (overrides the default level color).
 
 ---@class pi.StatusLineThinkingConfig
----@field icon? string|false Default/fallback prefix icon. Use false to disable.
----@field colored? boolean Colorize thinking indicator per level (default false).
----@field levels? table<string, pi.StatusLineThinkingLevelConfig> Level-specific icon/text/hl mappings.
+---@field icon? string|false Default/fallback prefix icon. Use false to disable (default false).
+---@field colored? boolean Colorize thinking indicator per level (default true).
+---@field levels? table<string, pi.StatusLineThinkingLevelConfig> Level-specific icon/text/hl mappings (defaults are the lowercase level words).
 
 ---@class pi.StatusLineComponents
 ---@field tokens? pi.StatusLineComponentConfig
@@ -201,6 +202,12 @@
 ---@class pi.UiAttentionConfig
 ---@field auto_open_on_prompt_focus boolean Automatically open the next pending attention request for the current tab when the prompt gains focus and has no draft.
 ---@field notify_on_completion boolean Show an info notification when the agent finishes a turn, unless history is being replayed or the user is already looking at this chat / :PiSessions.
+
+---@class pi.TerminalStatusConfig
+---@field enabled boolean Report agent/attention state to the terminal with OSC 7501 (Program Status Protocol). Unsupported terminals ignore the sequences. Default true.
+---@field app string Program identifier sent as `app=` in every non-clear report (a clear report is just `state=clear`) (allowed `[A-Za-z0-9_.+-]{1,32}`, default "pi").
+---@field tmux boolean Inside tmux: expose the status as pane options (`@pi_status`, `@pi_kind`, `@pi_msg`, `@pi_app`) for tmux formats, and pass reports through to the outer terminal with tmux passthrough (requires `allow-passthrough on` for tmux < 3.9). Default true.
+---@field wezterm boolean Inside WezTerm: also emit OSC 1337 `SetUserVar` values (`pi_status`, `pi_kind`, `pi_msg`) for a `user-var-changed` hook (WezTerm has no native OSC 7501 support yet). Default true.
 
 ---@class pi.ReloadConfig
 ---@field mode? "silent"|"notify"|false How to handle open buffers when pi modifies their file. "silent": reload unmodified buffers silently, skip modified ones. "notify": same as silent but also show a notification listing reloaded and skipped files. false: disabled. Default: "silent"
@@ -525,6 +532,7 @@
 ---@field statusline pi.StatusLineConfig
 ---@field diff pi.DiffConfig
 ---@field attention pi.UiAttentionConfig
+---@field terminal_status pi.TerminalStatusConfig
 ---@field reload pi.ReloadConfig
 ---@field quickfix pi.QuickfixConfig
 ---@field abort pi.AbortConfig
@@ -663,7 +671,7 @@ local defaults = {
         layout = {
             left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
             center = { "spinner" },
-            right = { "model", "   ", "thinking" },
+            right = { "model", " · ", "thinking" },
         },
         components = {
             tokens = { icon = "" },
@@ -672,18 +680,18 @@ local defaults = {
             compaction = { icon = false, countdown = "near", near = 80 },
             context = { icon = "", warn = 70, error = 90 },
             attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
-            model = { icon = "󰚩", provider = "ambiguous" },
+            model = { icon = false, provider = "ambiguous", provider_aliases = { cliproxyapi = "cpa" } },
             thinking = {
-                icon = "󰌵",
-                colored = false,
+                icon = false,
+                colored = true,
                 levels = {
-                    off = { icon = "󰹏", text = "" },
-                    minimal = { text = "MIN" },
-                    low = { text = "L" },
-                    medium = { text = "M" },
-                    high = { text = "H" },
-                    xhigh = { text = "X" },
-                    max = { text = "MAX" },
+                    off = { text = "off" },
+                    minimal = { text = "minimal" },
+                    low = { text = "low" },
+                    medium = { text = "medium" },
+                    high = { text = "high" },
+                    xhigh = { text = "xhigh" },
+                    max = { text = "max" },
                 },
             },
             queue = { icon = "⏵" },
@@ -711,6 +719,12 @@ local defaults = {
     attention = {
         auto_open_on_prompt_focus = true,
         notify_on_completion = true,
+    },
+    terminal_status = {
+        enabled = true,
+        app = "pi",
+        tmux = true,
+        wezterm = true,
     },
     reload = {
         mode = "silent",

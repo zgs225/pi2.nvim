@@ -1134,15 +1134,17 @@ describe("pi.ui.subsession_viewer", function()
         })
         assert.is_table(chunks)
         assert.is_truthy(plain:find("claude-3-5-sonnet", 1, true))
-        assert.is_truthy(plain:find("󰌵 H", 1, true))
-        assert.is_truthy(plain:find("12.5%/200k", 1, true))
+        assert.is_truthy(plain:find("12.5%/200k · claude-3-5-sonnet · high", 1, true), plain)
+        assert.is_nil(plain:find("󰌵", 1, true))
+        assert.is_nil(plain:find("󰚩", 1, true))
 
         -- Thinking off
         local _, plain_off = Viewer._format_statusline({
             model_id = "gpt-4o",
             thinking_level = "off",
         })
-        assert.is_truthy(plain_off:find("󰹏", 1, true))
+        assert.is_truthy(plain_off:find("gpt-4o · off", 1, true), plain_off)
+        assert.is_nil(plain_off:find("󰹏", 1, true))
 
         -- Tokens only without context window
         local _, plain_tokens = Viewer._format_statusline({
@@ -1186,6 +1188,70 @@ describe("pi.ui.subsession_viewer", function()
             model_context_window = 200000,
         })
         assert.is_truthy(plain_unknown:find("?/200k", 1, true))
+    end)
+
+    it("renders the ambiguity suffix attached by default and hides it with provider=never", function()
+        local saved = Config.options.statusline
+        local ok, err = pcall(function()
+            local _, plain = Viewer._format_statusline({
+                model_id = "deepseek-flash",
+                model_provider = "cliproxyapi",
+                model_ambiguity_suffix = "@cpa",
+            })
+            assert.is_truthy(plain:find("deepseek-flash@cpa", 1, true), plain)
+            assert.is_nil(plain:find("[cpa]", 1, true))
+
+            Config.options.statusline = vim.tbl_deep_extend("force", {}, saved, {
+                components = { model = { provider = "never" } },
+            })
+            local _, hidden = Viewer._format_statusline({
+                model_id = "deepseek-flash",
+                model_provider = "cliproxyapi",
+                model_ambiguity_suffix = "@cpa",
+            })
+            assert.is_truthy(hidden:find("deepseek-flash", 1, true))
+            assert.is_nil(hidden:find("@cpa", 1, true))
+        end)
+        Config.options.statusline = saved
+        if not ok then
+            error(err)
+        end
+    end)
+
+    it("renders provider=always as the @alias suffix attached without brackets", function()
+        local saved = Config.options.statusline
+        Config.options.statusline = vim.tbl_deep_extend("force", {}, saved, {
+            components = { model = { provider = "always" } },
+        })
+        local ok, err = pcall(function()
+            local _, plain = Viewer._format_statusline({
+                model_id = "deepseek-flash",
+                model_provider = "cliproxyapi",
+            })
+            assert.is_truthy(plain:find("deepseek-flash@cpa", 1, true), plain)
+            assert.is_nil(plain:find("[", 1, true))
+        end)
+        Config.options.statusline = saved
+        if not ok then
+            error(err)
+        end
+    end)
+
+    it("renders thinking as lowercase words with the level highlight by default", function()
+        local chunks, plain = Viewer._format_statusline({
+            model_id = "claude-3-5-sonnet",
+            thinking_level = "high",
+        })
+        assert.is_truthy(plain:find("claude-3-5-sonnet · high", 1, true), plain)
+        assert.is_nil(plain:find("󰌵", 1, true))
+        local found = false
+        for _, chunk in ipairs(chunks) do
+            if chunk[1] == "high" then
+                assert.are.equal("PiThinkingHigh", chunk[2])
+                found = true
+            end
+        end
+        assert.is_true(found)
     end)
 
     it("leads the statusline with the viewed session's worktree badge", function()
@@ -1301,7 +1367,7 @@ describe("pi.ui.subsession_viewer", function()
             footer_text = footer_text .. chunk[1]
         end
         assert.is_truthy(footer_text:find("claude-3-7-sonnet", 1, true))
-        assert.is_truthy(footer_text:find("󰌵 H", 1, true))
+        assert.is_truthy(footer_text:find("12k · claude-3-7-sonnet · high", 1, true), footer_text)
         assert.is_truthy(footer_text:find("12k", 1, true))
         -- The float window's local 'statusline' must stay untouched: under
         -- 'laststatus' = 3 it feeds the global statusline and would duplicate
@@ -1504,7 +1570,7 @@ describe("pi.ui.subsession_viewer", function()
             footer_text = footer_text .. chunk[1]
         end
         assert.is_truthy(footer_text:find("gpt-4o", 1, true))
-        assert.is_truthy(footer_text:find("󰌵 L", 1, true))
+        assert.is_truthy(footer_text:find("20.0%/128k · gpt-4o · low", 1, true), footer_text)
         assert.is_truthy(footer_text:find("20.0%/128k", 1, true))
 
         -- Live event: message_end with higher usage
@@ -1539,6 +1605,90 @@ describe("pi.ui.subsession_viewer", function()
         Viewer.close()
         Manifest.load = orig_load
         Sessions.get_by_id = orig_get_by_id
+    end)
+
+    it("resolves the ambiguity suffix from cached models and clears it on model_change", function()
+        local child_id = "child-live-ambiguity-1"
+        local rpc_cbs = {}
+        local mock_session = {
+            id = child_id,
+            _models_cache = {
+                fetched_at = os.time(),
+                list = {
+                    { id = "deepseek-flash", provider = "cliproxyapi", baseUrl = "https://a.example/v1" },
+                    { id = "deepseek-flash", provider = "openrouter", baseUrl = "https://b.example/v1" },
+                },
+            },
+            rpc = {
+                is_running = function()
+                    return true
+                end,
+                send = function(_, payload, cb)
+                    rpc_cbs[payload.type] = cb
+                    return true
+                end,
+            },
+        }
+
+        local orig_load = Manifest.load
+        local orig_get_by_id = Sessions.get_by_id
+        local orig_list_all = Sessions.list_all
+        Manifest.load = function()
+            return { [child_id] = { name = "Ambiguity Worker", status = "active" } }
+        end
+        Sessions.get_by_id = function(id)
+            return id == child_id and mock_session or nil
+        end
+        Sessions.list_all = function()
+            return { mock_session }
+        end
+
+        local ok, err = pcall(function()
+            Viewer.open(child_id)
+            rpc_cbs["get_state"]({
+                success = true,
+                data = {
+                    model = {
+                        id = "deepseek-flash",
+                        provider = "cliproxyapi",
+                        baseUrl = "https://a.example/v1",
+                        contextWindow = 128000,
+                    },
+                    thinkingLevel = "medium",
+                },
+            })
+            rpc_cbs["get_messages"]({ success = true, data = { messages = {} } })
+            pump(50)
+
+            local st = Viewer._status()
+            assert.equals("https://a.example/v1", st.model_base_url)
+            assert.equals("@cpa", st.model_ambiguity_suffix)
+            assert.is_truthy(footer_of(Viewer._win()):find("deepseek-flash@cpa", 1, true))
+
+            Viewer.on_session_event(mock_session, {
+                type = "model_change",
+                modelId = "claude-3-5",
+                provider = "anthropic",
+                contextWindow = 200000,
+            })
+            pump(50)
+
+            st = Viewer._status()
+            assert.equals("claude-3-5", st.model_id)
+            assert.is_nil(st.model_ambiguity_suffix)
+            assert.is_nil(st.model_base_url)
+            local text = footer_of(Viewer._win())
+            assert.is_truthy(text:find("claude-3-5", 1, true))
+            assert.is_nil(text:find("@cpa", 1, true))
+        end)
+
+        Viewer.close()
+        Manifest.load = orig_load
+        Sessions.get_by_id = orig_get_by_id
+        Sessions.list_all = orig_list_all
+        if not ok then
+            error(err)
+        end
     end)
 
     describe("viewer for non-child sessions", function()

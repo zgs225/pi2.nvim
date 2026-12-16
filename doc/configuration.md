@@ -117,7 +117,7 @@ require("pi").setup({
             left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
             -- Centered group; has placement priority over left/right.
             center = { "spinner" },
-            right = { "model", "   ", "thinking" },
+            right = { "model", " · ", "thinking" },
         },
         components = {
             tokens = { icon = "" },
@@ -129,21 +129,31 @@ require("pi").setup({
             -- minimized (an ask closed with `q`): still blocked, but nothing
             -- reopens it on its own — :PiAttention does.
             attention = { icon = "󰵚", hidden_icon = "󰆆", counter = false },
-            -- provider: "ambiguous" (default) appends a [provider] suffix
-            -- when the same model id is served by several providers/endpoints,
-            -- "always" appends it unconditionally, "never" keeps the bare id.
-            model = { icon = "󰚩", provider = "ambiguous" },
+            -- provider: "ambiguous" (default) uses ambiguity detection to
+            -- attach `@<alias>` when the same model id is served by several
+            -- providers, or `@<alias>:<host>` for endpoint ambiguity;
+            -- "always" attaches `@<alias>` unconditionally (no host suffix),
+            -- "never" keeps the bare id. The suffix is soft-dropped on narrow
+            -- windows. provider_aliases maps provider ids to short aliases.
+            model = {
+                icon = false,
+                provider = "ambiguous",
+                provider_aliases = { cliproxyapi = "cpa" },
+            },
+            -- Thinking levels render as lowercase words, colored per level by
+            -- default (`PiThinkingOff` … `PiThinkingMax`); per-level
+            -- `{ icon, text, hl }` overrides still apply.
             thinking = {
-                icon = "󰌵",
-                colored = false,
+                icon = false,
+                colored = true,
                 levels = {
-                    off = { icon = "󰹏", text = "" },
-                    minimal = { text = "MIN" },
-                    low = { text = "L" },
-                    medium = { text = "M" },
-                    high = { text = "H" },
-                    xhigh = { text = "X" },
-                    max = { text = "MAX" },
+                    off = { text = "off" },
+                    minimal = { text = "minimal" },
+                    low = { text = "low" },
+                    medium = { text = "medium" },
+                    high = { text = "high" },
+                    xhigh = { text = "xhigh" },
+                    max = { text = "max" },
                 },
             },
             queue = { icon = "⏵" },
@@ -321,6 +331,26 @@ require("pi").setup({
         notify_on_completion = true,
     },
 
+    -- Terminal status: report attention and agent run state to the hosting
+    -- terminal with the Program Status Protocol (OSC 7501), so a tab
+    -- indicator, inbox or notification shows it without watching the screen.
+    -- Terminals that do not know the sequence ignore it. See
+    -- doc/attention.md#terminal-status-osc-7501.
+    terminal_status = {
+        -- Report state with OSC 7501; unsupported terminals ignore it.
+        enabled = true,
+        -- Program identifier sent as `app=` in every state report
+        -- (`clear` carries `state=clear` alone).
+        app = "pi",
+        -- Inside tmux, set the pane options `@pi_status` / `@pi_kind` /
+        -- `@pi_msg` / `@pi_app` and pass reports to the outer terminal through
+        -- tmux passthrough (`set -g allow-passthrough on` for tmux < 3.9).
+        tmux = true,
+        -- Inside WezTerm, also emit OSC 1337 SetUserVar (`pi_status`,
+        -- `pi_kind`, `pi_msg`).
+        wezterm = true,
+    },
+
     -- Buffer reload: what to do when pi modifies a file that is open in a buffer.
     reload = {
         -- "silent" : reload unmodified buffers silently; skip modified ones (default)
@@ -450,7 +480,7 @@ require("pi").setup({
             width = 0.7, -- columns (>=1) or fraction of editor width (<1, default 0.7)
             height = 0.75, -- lines (>=1) or fraction of editor height (<1, default 0.75)
             border = "rounded", -- float border style (default "rounded")
-            statusline = true, -- show statusline in float footer (context, model, thinking level)
+            statusline = true, -- show statusline in float footer (context, model, thinking level; same compact wording)
             worktree = true, -- show which checkout the viewed session ran in as a `󰙅 <name>` footer badge (linked worktrees only; `statusline = false` hides it too)
             -- The title always badges the checkout's git branch (`󰘬 <branch>`, or a
             -- short sha for a detached HEAD, read from the session cwd; nothing
@@ -887,16 +917,17 @@ The side layout is **three columns**: the chat column, a left column and a right
 |---|---|---|
 | `statusline.layout.left` | `context`, `attention`, `queue`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. |
 | `statusline.layout.center` | `spinner` | Centered group; it gets placement priority over left and right. |
-| `statusline.layout.right` | `model`, `thinking` | Right group. |
-| `statusline.components.<name>.icon` | per component, see the example | Prefix icon; `false` hides it. |
+| `statusline.layout.right` | `model`, ` · `, `thinking` | Right group. The shipped layout renders model and thinking joined by a compact ` · ` separator (e.g. `deepseek-flash@cpa · max`). |
+| `statusline.components.<name>.icon` | per component, see the example | Prefix icon; `false` hides it (`model` and `thinking` default to `false`). |
 | `statusline.components.compaction.countdown` | `"near"` | Distance to pi's automatic compaction threshold: `false` = marker only, `true` = always, `"near"` = once the context reaches `near` percent of the threshold. |
 | `statusline.components.compaction.near` | `80` | Percentage at which `countdown = "near"` starts showing the distance. |
 | `statusline.components.context.warn` / `.error` | `70` / `90` | Percentage thresholds for the warning/error highlight. |
 | `statusline.components.attention.counter` | `false` | Show the pending attention count next to the icon. |
 | `statusline.components.attention.hidden_icon` | `󰆆` | Glyph used instead of `icon` when every pending request in the tab was minimized (an [`ask`](ask.md) closed with `q`) — the question bubble `:PiSessions` uses for a session blocked on an ask. `counter` and `icon = false` ignore it. |
-| `statusline.components.model.provider` | `"ambiguous"` | Provider suffix: `"never"`, `"ambiguous"` (only when the id exists under several providers), `"always"`. |
-| `statusline.components.thinking.colored` | `false` | Colour the thinking indicator per level. |
-| `statusline.components.thinking.levels.<level>` | `off`…`max`, see the example | Per-level `icon`, `text` and optional `hl` override. |
+| `statusline.components.model.provider` | `"ambiguous"` | Provider suffix: `"ambiguous"` (default; ambiguity detection attaches `@<alias>` when several providers serve the id, or `@<alias>:<host>` for endpoint ambiguity), `"always"` (attaches `@<alias>` unconditionally; no host suffix), or `"never"` (bare id). The suffix is soft-dropped first on narrow windows. |
+| `statusline.components.model.provider_aliases` | `{ cliproxyapi = "cpa" }` | Map of provider id → short suffix alias (e.g. `deepseek-flash@cpa`). An unmapped provider uses its full id; a colliding alias falls back to the full id. |
+| `statusline.components.thinking.colored` | `true` | Colour the thinking level word per level (`PiThinkingOff` … `PiThinkingMax`, TokyoNight-derived palette) unless a level sets `hl`. |
+| `statusline.components.thinking.levels.<level>` | lowercase words `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see the example) | Per-level `icon`, `text` and optional `hl` override. |
 
 ### Diff review and history copy
 
@@ -941,6 +972,10 @@ Keys that belong to one surface live inside that surface's table rather than her
 |---|---|---|
 | `attention.auto_open_on_prompt_focus` | `true` | Auto-open the next pending attention request when the current tab's prompt is refocused and empty. A blocking `ask` ignores the gate. `false` leaves them for `:PiAttention`. |
 | `attention.notify_on_completion` | `true` | Notify when the agent finishes a turn, unless history is being replayed or you are already looking at that chat / `:PiSessions`. |
+| `terminal_status.enabled` | `true` | Report attention and agent run state to the host terminal with OSC 7501 (Program Status Protocol). Unsupported terminals ignore it. |
+| `terminal_status.app` | `"pi"` | Program identifier sent as `app=` in every state report; the `clear` report carries only `state=clear`. |
+| `terminal_status.tmux` | `true` | Inside tmux, set the `@pi_status` / `@pi_kind` / `@pi_msg` / `@pi_app` pane options and pass reports to the outer terminal through tmux passthrough. |
+| `terminal_status.wezterm` | `true` | Inside WezTerm, also emit OSC 1337 `SetUserVar` (`pi_status`, `pi_kind`, `pi_msg`). |
 | `reload.mode` | `"silent"` | Open buffers when pi modifies their file: `"silent"` reloads unmodified buffers and skips modified ones, `"notify"` also lists them, `false` never touches a buffer. |
 | `quickfix.grep` | `true` | Fill the quickfix list from grep results (`path:line[:col]: text`). |
 | `quickfix.find` | `false` | Fill it from the find tool's file list. |
@@ -978,7 +1013,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `subagent.sessions_list.show_completed` | `"unread"` | `"all"`, `"unread"` or `"none"` — `"unread"` hides agent workers and acknowledged completions. |
 | `subagent.sessions_list.show_failed` | `"unread"` | Same, for failed children. |
 | `subagent.viewer.width` / `.height` / `.border` | `0.7` / `0.75` / `"rounded"` | Sub-session viewer float size (share `< 1` or columns/lines `>= 1`) and border. |
-| `subagent.viewer.statusline` | `true` | Statusline in the viewer's footer (context, model, thinking level). |
+| `subagent.viewer.statusline` | `true` | Statusline in the viewer's footer (context, model, thinking level) using the same compact `model@alias · level` wording and ` · ` item separators as the prompt statusline. |
 | `subagent.viewer.worktree` | `true` | Show the checkout the viewed session ran in as a footer badge (linked worktrees only). |
 | `subagent.viewer.todo.enabled` | `true` | Show the todo footer chunk and its `T` panel. |
 | `subagent.viewer.todo.auto_open` | `false` | Auto-open that panel when todos first appear. |
@@ -1054,6 +1089,7 @@ A few of these need more than a table row:
 - `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
 - `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
 - The 15 built-in verb pairs: `rm -rf'ing /` · `Cooking spaghetti` · `Burning tokens` · `Shaving yaks` · `Racking up debt` · `Mining bitcoins` · `Stacking overflow` · `Deploying on Friday` (Saturdays only) · `Jiggling wiggling` · `Rewriting in Rust` · `Git blaming` · `Tail-recursing` · `Making no mistakes` · `Dangerously skipping permissions` · `Agently replacing you`.
+- `terminal_status` reports one state record for the whole Neovim instance — `blocked`, `working`, `done`, `error`, `idle` or `clear` — to the terminal, and additionally to tmux (pane options, passthrough) and WezTerm (`SetUserVar`). No capability probe is sent, so a terminal that ignores OSC 7501 simply shows nothing. The mapping, the tmux/WezTerm snippets and the nested-`:terminal` exception are in [Attention → Terminal status](attention.md#terminal-status-osc-7501).
 - `worktree` runs each worktree session's pi process in a linked checkout under `<repo>/.worktrees/<name>` (detached HEAD); the retention sweep runs after a create, never at startup, and only touches checkouts carrying π's own `<git dir>/pi2-worktree.json` metadata. See [Worktrees](worktrees.md).
 
 Behaviour of a running session is also covered by [Usage](usage.md) (turns, attention, compaction timeline, todo list), [Sessions](sessions.md) (session list, sub-sessions, titles), [Diff review](diff-review.md), [Attention](attention.md), [Extensions](extensions.md) and [Worktrees](worktrees.md).
