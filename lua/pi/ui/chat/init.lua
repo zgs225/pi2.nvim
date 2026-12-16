@@ -765,9 +765,25 @@ end
 
 ---@class pi.ChatShowOpts
 ---@field loading? boolean Show "Loading session…" placeholder
+---@field focus? boolean Focus the prompt after showing (default true). Set false to restore a
+---   background tab's view without stealing focus.
 
 ---@param opts? pi.ChatShowOpts
 function Chat:show(opts)
+    local focus = not (opts and opts.focus == false)
+    -- A background tab must not have its chat created inside the current tab:
+    -- Layout:show() opens windows in whatever tab is current. Skip it when the
+    -- chat is hidden and belongs to another tab; only refresh chrome.
+    if
+        opts
+        and opts.focus == false
+        and self._tab
+        and self._tab ~= vim.api.nvim_get_current_tabpage()
+        and not self:is_visible()
+    then
+        self:refresh_prompt_attention()
+        return
+    end
     if not self._layout:show() then
         -- already shown
         self:refresh_prompt_attention()
@@ -786,7 +802,9 @@ function Chat:show(opts)
         self._history:show_loading_startup()
     end
     self:refresh_prompt_attention()
-    self._prompt:focus()
+    if focus then
+        self._prompt:focus()
+    end
 end
 
 --- Show a loading placeholder on the empty history buffer.
@@ -930,20 +948,26 @@ function Chat:focus_prompt(cb)
     end)
 end
 
-function Chat:ensure_shown_and_focus_prompt()
-    self:show()
-    vim.schedule(function()
-        self._prompt:focus()
-    end)
+---@param opts? pi.ChatShowOpts
+function Chat:ensure_shown_and_focus_prompt(opts)
+    self:show(opts)
+    if not opts or opts.focus ~= false then
+        vim.schedule(function()
+            self._prompt:focus()
+        end)
+    end
 end
 
 --- Like ensure_shown_and_focus_prompt(), but enters Insert mode with the
 --- cursor appended past the very end of the draft (multi-line included).
-function Chat:ensure_shown_and_focus_prompt_at_end()
-    self:show()
-    vim.schedule(function()
-        self._prompt:focus_end()
-    end)
+---@param opts? pi.ChatShowOpts
+function Chat:ensure_shown_and_focus_prompt_at_end(opts)
+    self:show(opts)
+    if not opts or opts.focus ~= false then
+        vim.schedule(function()
+            self._prompt:focus_end()
+        end)
+    end
 end
 
 function Chat:focus_history()

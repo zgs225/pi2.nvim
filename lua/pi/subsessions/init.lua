@@ -116,17 +116,18 @@ end
 ---@param session pi.Session
 ---@param path string?
 ---@param callback fun(ok: boolean, err?: string)
-local function reattach_or_load(session, path, callback)
+---@param opts? { focus?: boolean }
+local function reattach_or_load(session, path, callback, opts)
     if process_has_session_file(session, path) then
         Sessions.reattach_view(session, function(ok)
             callback(ok, ok and nil or "failed to rebuild session view")
-        end)
+        end, opts)
         return
     end
     if path then
         Sessions.load_session_path(session, path, function(ok)
             callback(ok, ok and nil or "failed to load session")
-        end, { rebind_parent_context = false })
+        end, vim.tbl_extend("force", { rebind_parent_context = false }, opts or {}))
         return
     end
     callback(true)
@@ -1279,7 +1280,9 @@ end
 
 --- Switch current tab back to the parent session.
 ---@param callback fun(ok: boolean, err?: string)
----@param opts? { for_new_session?: boolean } When true, bind the parent and clear child history without reloading the parent file (used by `/new`).
+---@param opts? { for_new_session?: boolean, focus?: boolean }
+---   `for_new_session` binds the parent and clears child history without reloading the parent file
+---   (used by `/new`). `focus` defaults to true.
 function M.switch_to_parent(callback, opts)
     opts = opts or {}
     local current = Sessions.get()
@@ -1288,7 +1291,7 @@ function M.switch_to_parent(callback, opts)
         return
     end
     local parent = Sessions.get_by_id(current.view_parent_id)
-    if not parent or not parent.rpc:is_running() then
+    if not parent or not parent.rpc or not parent.rpc:is_running() then
         callback(false, "parent session not running")
         return
     end
@@ -1299,7 +1302,9 @@ function M.switch_to_parent(callback, opts)
         return
     end
     Sessions.bind_chat(parent, chat, tab)
-    chat:clear_subsession_breadcrumb()
+    if type(chat.clear_subsession_breadcrumb) == "function" then
+        chat:clear_subsession_breadcrumb()
+    end
     parent.view_parent_id = nil
     if opts.for_new_session then
         chat:clear()
@@ -1308,7 +1313,60 @@ function M.switch_to_parent(callback, opts)
     end
     local disk_path = Read.find_path(parent.id, { cwd = parent.cwd })
     local path = disk_path or parent.session_file
-    reattach_or_load(parent, path, callback)
+    reattach_or_load(parent, path, callback, { focus = opts.focus ~= false })
+end
+
+--- Restore a tab currently viewing a child to its parent session without
+--- touching the current tab/window or entering Insert mode.
+---
+--- Used by the close/stop paths: rebinding the parent keeps its row (and the
+--- worktree group) in :PiSessions instead of detaching the tab and destroying
+--- its chat. Does not focus the prompt by default; pass `focus = true` to focus.
+---@param child pi.Session?
+---@param opts? { focus?: boolean, callback?: fun(ok: boolean, err?: string) }
+---@return boolean restored True when the parent was bound synchronously; false with no state changes otherwise.
+function M.restore_parent_view(child, opts)
+    if type(child) ~= "table" then
+        return false
+    end
+    opts = opts or {}
+    local tab = child.attached_tab
+    if type(tab) ~= "number" or not vim.api.nvim_tabpage_is_valid(tab) then
+        return false
+    end
+    local parent_id = child.view_parent_id
+    if type(parent_id) ~= "string" or parent_id == "" then
+        return false
+    end
+    local parent = Sessions.get_by_id(parent_id)
+    if not parent or type(parent.rpc) ~= "table" or type(parent.rpc.is_running) ~= "function" then
+        return false
+    end
+    if not parent.rpc:is_running() then
+        return false
+    end
+    local chat = child.chat
+    if not chat then
+        return false
+    end
+    if parent.attached_tab ~= nil and parent.attached_tab ~= tab then
+        return false
+    end
+
+    Sessions.bind_chat(parent, chat, tab)
+    if type(chat.clear_subsession_breadcrumb) == "function" then
+        chat:clear_subsession_breadcrumb()
+    end
+    parent.view_parent_id = nil
+    local disk_path = Read.find_path(parent.id, { cwd = parent.cwd })
+    local path = disk_path or parent.session_file
+    local callback = opts.callback
+    reattach_or_load(parent, path, function(ok, err)
+        if type(callback) == "function" then
+            callback(ok, err)
+        end
+    end, { focus = opts.focus == true })
+    return true
 end
 
 --- Resolve the registry session behind a child id, tolerating the revive
@@ -1374,6 +1432,12 @@ end
 function M.close(child_id, callback)
     local stopped = false
     local child = resolve_child(child_id)
+    if child and child.attached_tab and child.view_parent_id then
+        -- Restore the parent BEFORE close_session: otherwise the tab stays bound
+        -- to the child and close_session detaches it, destroying the chat and
+        -- dropping the parent (and its worktree group) from :PiSessions.
+        M.restore_parent_view(child, { focus = false })
+    end
     local _, workspace = Manifest.locate(child_id, Manifest.workspace(child))
     if child and child.rpc:is_running() then
         Sessions.close_session(child)
@@ -2851,9 +2915,9 @@ function M.sub_close()
         return
     end
     if in_child_view then
-        -- Return to the parent BEFORE closing: M.close detaches the tab, after
-        -- which switch_to_parent's Sessions.get() fails and the user is
-        -- stranded on a dead child view.
+        -- Return to the parent BEFORE closing so the tab already views the
+        -- parent when the child closes (M.close's restore path is then a no-op,
+        -- and the user is never stranded on a dead child view).
         local child_id = current.id
         M.switch_to_parent(function(ok)
             if ok then
