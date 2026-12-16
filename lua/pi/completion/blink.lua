@@ -73,6 +73,29 @@ local function find_trigger(line, col, trigger)
     return nil
 end
 
+--- Explicit text edit replacing the trigger-to-cursor span with `new_text`.
+---
+--- blink normally guesses the edit range from `insertText` with a keyword
+--- heuristic. A fuzzy hit can differ from the typed query before a non-keyword
+--- byte (e.g. `@cliprox/` -> `@cli-proxy-api/values.yaml`), and blink then
+--- fails to extend the range past `@`, replacing nothing and inserting the full
+--- path beside the old prefix. Pinning the range to the trigger makes accept
+--- replace exactly the text the source matched.
+---@param new_text string
+---@param trigger_col integer 1-indexed byte column of the `@` or `/` trigger
+---@param ctx { cursor: integer[], line: string }
+---@return lsp.TextEdit
+local function text_edit_for(new_text, trigger_col, ctx)
+    local row = ctx.cursor[1] - 1
+    return {
+        newText = new_text,
+        range = {
+            start = { line = row, character = trigger_col - 1 },
+            ["end"] = { line = row, character = ctx.cursor[2] },
+        },
+    }
+end
+
 function source:get_completions(ctx, callback)
     local line = ctx.line
     local col = ctx.cursor[2]
@@ -83,11 +106,13 @@ function source:get_completions(ctx, callback)
         if slash_col and slash_col == 1 then
             local prefix = line:sub(2, col)
             local items = Matcher.complete_commands(prefix, function(cmd, is_fuzzy)
+                local insert_text = "/" .. cmd.name
                 return {
-                    label = "/" .. cmd.name,
+                    label = insert_text,
                     kind = source_kinds[cmd.source] or vim.lsp.protocol.CompletionItemKind.Function,
-                    insertText = "/" .. cmd.name,
-                    filterText = "/" .. cmd.name,
+                    insertText = insert_text,
+                    filterText = insert_text,
+                    textEdit = text_edit_for(insert_text, slash_col, ctx),
                     sortText = (is_fuzzy and "1" or "0") .. cmd.name,
                     score_offset = is_fuzzy and -10 or 0,
                     labelDetails = { description = cmd.description or "" },
@@ -109,11 +134,13 @@ function source:get_completions(ctx, callback)
 
     -- Dynamic mention providers (@git-diff, @quickfix, …) come first.
     local items = Matcher.complete_providers(prefix, function(provider, is_fuzzy)
+        local insert_text = "@" .. provider.name
         return {
-            label = "@" .. provider.name,
+            label = insert_text,
             kind = vim.lsp.protocol.CompletionItemKind.Reference,
-            insertText = "@" .. provider.name,
-            filterText = "@" .. provider.name,
+            insertText = insert_text,
+            filterText = insert_text,
+            textEdit = text_edit_for(insert_text, at_col, ctx),
             sortText = (is_fuzzy and "1" or "0") .. provider.name,
             score_offset = is_fuzzy and -10 or 0,
             labelDetails = { description = provider.description },
@@ -125,6 +152,8 @@ function source:get_completions(ctx, callback)
         -- directly-invoked callback (specs, embedding) from erroring.
         item_ctx = item_ctx or { dir_first = false, label = path, detail = nil }
         local label, label_details = decorate(path, kind, item_ctx)
+        local insert_text = "@" .. path
+        local text_edit = text_edit_for(insert_text, at_col, ctx)
         if is_fuzzy then
             -- Ranked hits keep the full path as label (no compact prefix) and
             -- sort behind every prefix item ("1" vs "0"). Inside that block
@@ -146,8 +175,9 @@ function source:get_completions(ctx, callback)
             return {
                 label = label,
                 kind = lsp_kind(kind),
-                insertText = "@" .. path,
-                filterText = "@" .. path,
+                insertText = insert_text,
+                filterText = insert_text,
+                textEdit = text_edit,
                 sortText = "1" .. string.format("%06d", 99999 - clamped) .. path,
                 score_offset = -10,
                 labelDetails = label_details,
@@ -156,8 +186,9 @@ function source:get_completions(ctx, callback)
         return {
             label = label,
             kind = lsp_kind(kind),
-            insertText = "@" .. path,
-            filterText = "@" .. path,
+            insertText = insert_text,
+            filterText = insert_text,
+            textEdit = text_edit,
             sortText = "0" .. path,
             -- blink sorts by {'score', 'sort_text'} and score is
             -- match(keyword, filterText or label) + score_offset, so a positive

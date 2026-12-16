@@ -1,8 +1,8 @@
 --- Popup item fields for both @-mention completion sources: the blink.cmp
 --- source and the completefunc fallback. Pins the glyph + compact-path label,
---- the label detail, the full path used for insertion, the directory-first
---- score boost, the popup `kind` letters (never "d" for a directory), and that
---- providers/commands stay undecorated.
+--- the label detail, the full path used for insertion, the explicit blink
+--- textEdit range, the directory-first score boost, the popup `kind` letters
+--- (never "d" for a directory), and that providers/commands stay undecorated.
 
 describe("completion popup items", function()
     local Config = require("pi.config")
@@ -62,6 +62,22 @@ describe("completion popup items", function()
             result = res
         end)
         return result.items
+    end
+
+    --- The explicit textEdit the blink source must attach: from the trigger
+    --- (`@` or `/`) to the cursor, which the helper above puts at line end.
+    ---@param line string
+    ---@param trigger string
+    ---@param new_text string
+    ---@return lsp.TextEdit
+    local function text_edit_for(line, trigger, new_text)
+        return {
+            newText = new_text,
+            range = {
+                start = { line = 0, character = assert(line:find(trigger, 1, true)) - 1 },
+                ["end"] = { line = 0, character = #line },
+            },
+        }
     end
 
     --- Every callback the real matcher makes for a prefix (path, kind,
@@ -151,6 +167,7 @@ describe("completion popup items", function()
                     kind = Kinds.Folder,
                     insertText = "@lua/pi/",
                     filterText = "@lua/pi/",
+                    textEdit = text_edit_for("@lua/", "@", "@lua/pi/"),
                     sortText = "0lua/pi/",
                     score_offset = 100,
                     labelDetails = { description = "lua/" },
@@ -160,6 +177,7 @@ describe("completion popup items", function()
                     kind = Kinds.File,
                     insertText = "@lua/init.lua",
                     filterText = "@lua/init.lua",
+                    textEdit = text_edit_for("@lua/", "@", "@lua/init.lua"),
                     sortText = "0lua/init.lua",
                     labelDetails = { description = "lua/" },
                 },
@@ -174,6 +192,7 @@ describe("completion popup items", function()
                     kind = Kinds.Folder,
                     insertText = "@pi/sub/",
                     filterText = "@pi/sub/",
+                    textEdit = text_edit_for("@pi/", "@", "@pi/sub/"),
                     sortText = "0pi/sub/",
                     score_offset = 100,
                     labelDetails = { description = "pi/" },
@@ -183,6 +202,7 @@ describe("completion popup items", function()
                     kind = Kinds.File,
                     insertText = "@lua/pi/init.lua",
                     filterText = "@lua/pi/init.lua",
+                    textEdit = text_edit_for("@pi/", "@", "@lua/pi/init.lua"),
                     sortText = fuzzy_sort_text(fuzzy_score("pi/", "lua/pi/init.lua"), "lua/pi/init.lua"),
                     score_offset = -10,
                     labelDetails = { description = "" },
@@ -214,6 +234,21 @@ describe("completion popup items", function()
             assert.are.equal("@lua/pi/", items[1].insertText)
         end)
 
+        it("pins textEdit from the trigger to the cursor so a fuzzy query is replaced, not duplicated", function()
+            with_files({ "cli-proxy-api/values.yaml" })
+            -- The prefix ends in "/" and differs from the fuzzy hit before it;
+            -- blink's keyword heuristic would leave it in place and insert the
+            -- full path after it (`@cliprox/@cli-proxy-api/values.yaml`).
+            local line = "从我的 @cliprox/"
+            local item = item_for(blink(line), "cli-proxy-api/values.yaml")
+            assert.same(text_edit_for(line, "@", "@cli-proxy-api/values.yaml"), item.textEdit)
+            local range = item.textEdit.range
+            local accepted = line:sub(1, range.start.character)
+                .. item.textEdit.newText
+                .. line:sub(range["end"].character + 1)
+            assert.are.equal("从我的 @cli-proxy-api/values.yaml", accepted)
+        end)
+
         it("uses the full path as label when compact_paths is off", function()
             with_files({ "lua/pi/init.lua" })
             Config.setup({ completion = { compact_paths = false } })
@@ -223,6 +258,7 @@ describe("completion popup items", function()
                     kind = Kinds.Folder,
                     insertText = "@lua/pi/",
                     filterText = "@lua/pi/",
+                    textEdit = text_edit_for("@lua/", "@", "@lua/pi/"),
                     sortText = "0lua/pi/",
                     score_offset = 100,
                     labelDetails = { description = "" },
@@ -452,6 +488,7 @@ describe("completion popup items", function()
                     kind = Kinds.Reference,
                     insertText = "@git-diff",
                     filterText = "@git-diff",
+                    textEdit = text_edit_for("@git", "@", "@git-diff"),
                     sortText = "0git-diff",
                     score_offset = 0,
                     labelDetails = { description = "Show the diff" },
@@ -472,6 +509,7 @@ describe("completion popup items", function()
                     kind = Kinds.Snippet,
                     insertText = "/help",
                     filterText = "/help",
+                    textEdit = text_edit_for("/he", "/", "/help"),
                     sortText = "0help",
                     score_offset = 0,
                     labelDetails = { description = "show help" },
