@@ -61,7 +61,9 @@
 ---@field _turn_anchors integer[] extmark ids of the user label rows, one per turn, in render order
 ---@field _user_blocks pi.UserBlock[] right-aligned user blocks, kept so a window resize can re-pad them
 ---@field _realign_pending boolean a realign pass is already queued for the next tick
----@field _realign_aucmd? integer WinResized/VimResized watcher (created with the first right-aligned block)
+---@field _run_realign_pending boolean a hidden-run pinned refresh is already queued for the next tick
+---@field _realign_aucmd? integer WinResized/VimResized watcher (created with the first right-aligned block or pinned run)
+---@field _grouped_member_replay? boolean scratch replay flag: render grouped-member failure footers while classic
 ---@field _entries pi.HistoryEntry[] rendered messages in append order (copy source)
 ---@field _text_batches pi.TextBatch[] sealed/open text-delta batches, one per structural boundary
 ---@field _ansi_text_tail string trailing partial escape carried across streamed text deltas
@@ -192,6 +194,7 @@ History._stream_flush_ms = 30
 ---@field expanded_inner_marks table[]? saved inner extmarks, with ids, rows relative to the first inner row
 ---@field collapsed_inner_lines string[]? pinned rows currently rendered
 ---@field pinned_paths? table<integer, string> row offset (0 = first inner row) -> absolute path of a file row
+---@field pinned_width? integer history width the currently pinned rows were built for
 ---@field has_snapshot? boolean the saved expanded view is valid (captured or materialized)
 ---@field active_thinking? boolean live grouped run: a thinking block is streaming right now
 ---@field active_tools? table<string, pi.HistoryRunActiveTool> live grouped run: calls executing right now, keyed by tool_call_id
@@ -895,6 +898,7 @@ function History.new(tab)
     self._turn_anchors = {}
     self._user_blocks = {}
     self._realign_pending = false
+    self._run_realign_pending = false
     self._realign_aucmd = nil
     self._entries = {}
     self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
@@ -1807,6 +1811,145 @@ function History:_run_sync_live(run)
     end
 end
 
+local PINNED_MIN_BUDGET = 20
+local FAILURE_SEPARATOR = " — "
+local FAILURE_MIN_DETAIL = 16
+local FAILURE_DETAIL_SHARE = 0.30
+local FAILURE_REASON_MAX = 120
+
+--- Build one pinned failure row inside `budget` display columns.
+---@param name string
+---@param member pi.HistoryRunMember
+---@param cwd? string
+---@param labels table
+---@param budget integer
+---@return string line
+---@return { col: integer, end_col: integer, hl_group: string }[] spans
+local function build_pinned_failure_row(name, member, cwd, labels, budget)
+    local indent = Tools.GLYPHS.INDENT
+    local glyph = sanitize_line(labels.tool_failure)
+    local icon = sanitize_line(Tools.get_tool_icon(name))
+    local name_out = sanitize_line(name)
+    local detail = Tools.flatten_line(Tools.tool_row_detail(name, member.input, cwd) or "")
+    local raw_reason = Tools.tool_error_line(name, member.result, true, member.input)
+    local reason = ""
+    if raw_reason ~= nil then
+        reason = Tools.strip_failure_mark(raw_reason, labels.tool_failure)
+    end
+    if reason == "" then
+        reason = sanitize_line(Tools.resolve_status(member.result, true))
+    end
+    reason = sanitize_line(reason)
+
+    local sep_w = vim.fn.strdisplaywidth(FAILURE_SEPARATOR)
+    local overhead = indent .. glyph .. " " .. icon .. " "
+    local prefix = overhead .. name_out
+    local available = budget - vim.fn.strdisplaywidth(prefix) - sep_w
+    if available < 1 then
+        local allowed_name = budget - sep_w - 1 - vim.fn.strdisplaywidth(overhead)
+        if allowed_name >= 1 then
+            name_out = Tools.truncate_line(name_out, allowed_name)
+        else
+            name_out = ""
+        end
+        prefix = overhead .. name_out
+        available = budget - vim.fn.strdisplaywidth(prefix) - sep_w
+    end
+    local pathological = available < 1
+
+    local dw = vim.fn.strdisplaywidth(detail)
+    local rw = math.min(vim.fn.strdisplaywidth(reason), FAILURE_REASON_MAX)
+    local keep_detail = false
+    local detail_budget = 0
+    local reason_budget = available
+    local detail_gap = 2
+    local avail = available - detail_gap
+    if detail == "" then
+        keep_detail = false
+        reason_budget = available
+    elseif dw + rw <= avail then
+        keep_detail = true
+        detail_budget = dw
+        reason_budget = rw
+    elseif rw + FAILURE_MIN_DETAIL <= avail then
+        keep_detail = true
+        reason_budget = rw
+        detail_budget = math.min(dw, avail - rw)
+    else
+        local dshare = math.min(dw, math.floor(avail * FAILURE_DETAIL_SHARE))
+        if dshare < FAILURE_MIN_DETAIL then
+            keep_detail = false
+            reason_budget = available
+        else
+            keep_detail = true
+            detail_budget = dshare
+            reason_budget = avail - dshare
+        end
+    end
+    if pathological then
+        keep_detail = false
+        reason_budget = available
+    end
+
+    local detail_out = ""
+    if keep_detail then
+        detail_out = Tools.truncate_line(detail, math.max(1, detail_budget))
+        if detail_out == "" then
+            keep_detail = false
+        end
+    end
+    local reason_target = math.max(1, math.min(FAILURE_REASON_MAX, reason_budget))
+    local reason_out = Tools.truncate_line(reason, reason_target)
+    local line
+    if keep_detail then
+        line = prefix .. "  " .. detail_out .. FAILURE_SEPARATOR .. reason_out
+    else
+        line = prefix .. FAILURE_SEPARATOR .. reason_out
+    end
+
+    local spans = {} ---@type { col: integer, end_col: integer, hl_group: string }[]
+    local function add_span(col, end_col, hl_group)
+        col = math.max(0, math.min(col, #line))
+        end_col = math.max(0, math.min(end_col, #line))
+        if end_col > col then
+            spans[#spans + 1] = { col = col, end_col = end_col, hl_group = hl_group }
+        end
+    end
+
+    if vim.fn.strdisplaywidth(line) > budget then
+        -- Pathological prefix: middle-elide the whole row and keep only safe spans.
+        line = Tools.truncate_line(line, budget)
+        local glyph_end = #indent + #glyph
+        if #line >= glyph_end and line:sub(#indent + 1, glyph_end) == glyph then
+            add_span(#indent, glyph_end, "PiToolError")
+            if #line > glyph_end then
+                add_span(glyph_end, #line, "PiToolCall")
+            end
+        elseif #line > 0 then
+            add_span(0, #line, "PiToolCall")
+        end
+        return line, spans
+    end
+
+    local pos = #indent
+    add_span(pos, pos + #glyph, "PiToolError")
+    pos = pos + #glyph + 1
+    local header_start = pos
+    local header_end = header_start + #icon + 1 + #name_out
+    add_span(header_start, header_end, "PiToolHeader")
+    pos = header_end
+    if keep_detail then
+        add_span(pos, pos + 2, "PiToolStatus")
+        pos = pos + 2
+        add_span(pos, pos + #detail_out, "PiToolCall")
+        pos = pos + #detail_out
+    end
+    add_span(pos, pos + #FAILURE_SEPARATOR, "PiToolStatus")
+    pos = pos + #FAILURE_SEPARATOR
+    add_span(pos, pos + #reason_out, "PiToolCall")
+    return line, spans
+end
+
 --- The pinned (collapsed) view of a run: one row per failed call, then the
 --- per-file edit/write ledger, then a trailing blank row.
 ---@param run pi.HistoryRun
@@ -1814,26 +1957,27 @@ end
 ---@return { row: integer, col: integer, end_col: integer, hl_group: string }[] marks
 ---@return table<integer, string> paths 0-based inner row offset -> absolute path (file rows only)
 function History:_run_build_pinned(run)
+    self:_ensure_realign_autocmd()
     local labels = Config.options.labels
     local indent = Tools.GLYPHS.INDENT
+    local width = self:_history_width()
+    run.pinned_width = width
+    local budget = math.max(PINNED_MIN_BUDGET, width - 1)
     local lines, marks, paths = {}, {}, {}
     -- Failure rows first: one per failing call, in member order, never capped.
     for _, member in ipairs(run.members) do
         local name = member.name or ""
-        if member.type == "tool" and name ~= "" then
-            local icon = Tools.get_tool_icon(name)
-            if member.is_error then
-                local detail = Tools.tool_row_detail(name, member.input) or ""
-                local err = Tools.tool_error_summary(name, member.result, true, member.input)
-                    or Tools.resolve_status(member.result, true)
-                local line = indent .. sanitize_line(labels.tool_failure) .. " " .. icon .. " " .. sanitize_line(name)
-                if detail ~= "" then
-                    line = line .. "  " .. detail
-                end
-                line = line .. " — " .. err
-                line = sanitize_line(line)
-                lines[#lines + 1] = line
-                marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolError" }
+        if member.type == "tool" and name ~= "" and member.is_error then
+            local line, spans = build_pinned_failure_row(name, member, self._cwd, labels, budget)
+            lines[#lines + 1] = line
+            local row = #lines - 1
+            for _, span in ipairs(spans) do
+                marks[#marks + 1] = {
+                    row = row,
+                    col = span.col,
+                    end_col = span.end_col,
+                    hl_group = span.hl_group,
+                }
             end
         end
     end
@@ -1845,7 +1989,28 @@ function History:_run_build_pinned(run)
     end
     local prefix = #files >= 2 and Tools.common_dir_prefix(display_paths) or ""
     if prefix ~= "" then
-        local line = sanitize_line(indent .. Tools.GLYPHS.FOLDER .. prefix)
+        local folder = sanitize_line(Tools.GLYPHS.FOLDER)
+        local header_prefix = sanitize_line(indent .. folder)
+        local prefix_out = sanitize_line(prefix)
+        local line = header_prefix .. prefix_out
+        if vim.fn.strdisplaywidth(line) > budget then
+            local avail = budget - vim.fn.strdisplaywidth(header_prefix)
+            if avail >= 2 then
+                local body = prefix_out
+                local trailing = ""
+                if body:sub(-1) == "/" then
+                    trailing = "/"
+                    body = body:sub(1, -2)
+                end
+                local body_out = Tools.truncate_line(body, avail - 1)
+                line = header_prefix .. body_out .. trailing
+            else
+                line = header_prefix .. Tools.truncate_line(prefix_out, math.max(1, avail))
+            end
+            if vim.fn.strdisplaywidth(line) > budget then
+                line = Tools.truncate_line(line, budget)
+            end
+        end
         lines[#lines + 1] = line
         marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolStatus" }
     end
@@ -1864,16 +2029,56 @@ function History:_run_build_pinned(run)
         local tail = prefix ~= "" and display:sub(#prefix + 1) or display
         local stat = Tools.edit_stat(file.added, file.removed, file.edits)
         local head = sanitize_line(file_indent .. icon .. " " .. verbs)
-        local line = head .. "  " .. sanitize_line(tail) .. "  " .. stat
+        local tail_out = sanitize_line(tail)
+        local line = head .. "  " .. tail_out .. "  " .. stat
+        if vim.fn.strdisplaywidth(line) > budget then
+            local available_path = budget - vim.fn.strdisplaywidth(head) - 4 - vim.fn.strdisplaywidth(stat)
+            if available_path >= 1 then
+                local path_out = Tools.truncate_line(tail_out, available_path)
+                line = head .. "  " .. path_out .. "  " .. stat
+            else
+                local short = head .. "  " .. stat
+                if vim.fn.strdisplaywidth(short) <= budget then
+                    line = short
+                else
+                    line = Tools.truncate_line(line, budget)
+                end
+            end
+            if vim.fn.strdisplaywidth(line) > budget then
+                line = Tools.truncate_line(line, budget)
+            end
+        end
         lines[#lines + 1] = line
         paths[#lines - 1] = file.path
-        marks[#marks + 1] = { row = #lines - 1, col = #file_indent, end_col = #head, hl_group = "PiToolHeader" }
-        marks[#marks + 1] = { row = #lines - 1, col = #head, end_col = #line, hl_group = "PiToolCall" }
+        local row = #lines - 1
+        local header_end = math.min(#head, #line)
+        if header_end > #file_indent then
+            marks[#marks + 1] = {
+                row = row,
+                col = #file_indent,
+                end_col = header_end,
+                hl_group = "PiToolHeader",
+            }
+        end
+        local call_start = math.min(#head, #line)
+        if #line > call_start then
+            marks[#marks + 1] = {
+                row = row,
+                col = call_start,
+                end_col = #line,
+                hl_group = "PiToolCall",
+            }
+        end
     end
     if max > 0 and #files > max then
         local line = sanitize_line(indent .. "⋯ +" .. (#files - max) .. " more files")
+        if vim.fn.strdisplaywidth(line) > budget then
+            line = Tools.truncate_line(line, budget)
+        end
         lines[#lines + 1] = line
-        marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolStatus" }
+        if #line > 0 then
+            marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #line, hl_group = "PiToolStatus" }
+        end
     end
     lines[#lines + 1] = ""
     return lines, marks, paths
@@ -2144,8 +2349,9 @@ end
 --- returning the rendered rows and marks so a collapsed run is materialized
 --- only when the user expands it.
 ---@param run pi.HistoryRun
+---@param opts? { no_window?: boolean } render width-independent (copy source)
 ---@return { lines: string[], marks: table[], tool_blocks: table, thinking_blocks: table[] }
-function History:_run_scratch_replay(run)
+function History:_run_scratch_replay(run, opts)
     local saved_render = Config.options.assistant_render
     local saved_schedule = vim.schedule
     local queue = {}
@@ -2170,11 +2376,16 @@ function History:_run_scratch_replay(run)
     local result = { lines = {}, marks = {}, tool_blocks = {}, thinking_blocks = {} }
     local ok_run, err = true, nil
     if created and scratch then
-        scratch._win = self._win
+        if opts and opts.no_window then
+            scratch._win = nil
+        else
+            scratch._win = self._win
+        end
         scratch._cwd = self._cwd
         scratch._show_thinking = self._show_thinking
         scratch._blocks_expanded = self._blocks_expanded
         scratch._replaying = true
+        scratch._grouped_member_replay = true
         ok_run, err = pcall(function()
             for _, member in ipairs(run.members) do
                 if member.type == "thinking" then
@@ -3347,9 +3558,11 @@ function History:set_win(win)
         self._pending_cursor = nil
     else
         -- The window a session reopens in need not be the width the buffer was
-        -- rendered for: re-pad the right-aligned user blocks (a no-op when no
-        -- block is tracked or the width is unchanged).
+        -- rendered for: re-pad the right-aligned user blocks and refit hidden
+        -- pinned runs (both no-ops when there is nothing tracked or the width
+        -- is unchanged).
         self:_schedule_user_realign()
+        self:_schedule_run_realign()
     end
 end
 
@@ -3961,8 +4174,8 @@ function History:_track_user_block(spec, row, line_count, width)
 end
 
 --- Create this History's resize watcher (once, with its first right-aligned
---- block). It removes itself the first time it fires after the buffer was
---- wiped, so a closed tab leaves no autocmd behind.
+--- block or pinned hidden run). It removes itself the first time it fires
+--- after the buffer was wiped, so a closed tab leaves no autocmd behind.
 function History:_ensure_realign_autocmd()
     if self._realign_aucmd then
         return
@@ -3977,6 +4190,7 @@ function History:_ensure_realign_autocmd()
                 return
             end
             self:_schedule_user_realign()
+            self:_schedule_run_realign()
         end,
     })
     self._realign_aucmd = id
@@ -3994,6 +4208,36 @@ function History:_schedule_user_realign()
         self._realign_pending = false
         self:_realign_user_blocks()
     end)
+end
+
+--- Queue a refit of hidden pinned runs for the next event-loop tick. Coalesced
+--- like user-block realign so a drag resize rebuilds each run at most once.
+function History:_schedule_run_realign()
+    if self._run_realign_pending or not self._runs or #self._runs == 0 then
+        return
+    end
+    self._run_realign_pending = true
+    vim.schedule(function()
+        self._run_realign_pending = false
+        self:_realign_hidden_runs()
+    end)
+end
+
+--- Refit every hidden (collapsed) run whose pinned rows were built for another
+--- history width. No-op without a valid buffer/window or any runs.
+function History:_realign_hidden_runs()
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return
+    end
+    if not self:win() or not self._runs or #self._runs == 0 then
+        return
+    end
+    local width = self:_history_width()
+    for _, run in ipairs(self._runs) do
+        if run.hidden and not run.expanded and run.pinned_width ~= width then
+            self:_run_refresh_pinned(run)
+        end
+    end
 end
 
 --- The anchor namespaces a user block owns, with the gravity each must keep.
@@ -5817,22 +6061,84 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
             local labels = Config.options.labels
             local status = Tools.resolve_status(result, is_error)
             local is_success = status == "completed"
+            local grouped_member_footer = not is_success
+                and (self._grouped_member_replay == true or (self:_grouped() and run ~= nil))
             -- Silent success: blank line as structural end marker + breathing room.
-            -- Error: indented error text, no border.
-            local footer = is_success and ""
-                or (Tools.GLYPHS.INDENT .. sanitize_line(labels.tool_failure) .. " " .. status)
-            local footer_hl = is_success and "PiToolStatus" or "PiToolError"
+            -- Error: indented error text, no border. A grouped member block puts
+            -- the actionable reason on its footer (glyph PiToolError, reason
+            -- PiToolCall); classic and breaker blocks keep the status footer.
+            local footer = ""
+            local footer_hl = is_success and "PiToolStatus" or "PiToolError" ---@type string?
+            local footer_glyph = nil ---@type string?
+            local footer_prefix = nil ---@type string?
+            if not is_success then
+                local glyph = sanitize_line(labels.tool_failure)
+                if grouped_member_footer then
+                    local prefix = Tools.GLYPHS.INDENT .. glyph .. " "
+                    local raw_reason = Tools.tool_error_line(tool_name, result, is_error)
+                    local reason = ""
+                    if raw_reason ~= nil then
+                        reason = Tools.strip_failure_mark(raw_reason, labels.tool_failure)
+                    end
+                    if reason == "" then
+                        reason = status
+                    end
+                    reason = sanitize_line(reason)
+                    local budget = math.max(PINNED_MIN_BUDGET, self:_history_width() - 1)
+                    local available = budget - vim.fn.strdisplaywidth(prefix)
+                    if available >= 1 then
+                        footer = prefix .. Tools.truncate_line(reason, available)
+                        if vim.fn.strdisplaywidth(footer) > budget then
+                            footer = Tools.truncate_line(footer, budget)
+                        end
+                    else
+                        footer = Tools.truncate_line(prefix .. reason, budget)
+                    end
+                    footer_glyph = glyph
+                    footer_prefix = prefix
+                    footer_hl = nil
+                else
+                    footer = Tools.GLYPHS.INDENT .. glyph .. " " .. status
+                end
+            end
             local start
             if insert_at then
                 start, insert_at = self:_insert_lines(insert_at, { footer })
             else
                 start = self:_append_lines({ footer })
             end
-            local footer_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, {
-                end_col = #footer,
-                hl_group = footer_hl,
-                line_hl_group = "PiToolBody",
-            })
+            local footer_extmark
+            if footer_hl ~= nil then
+                footer_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, {
+                    end_col = #footer,
+                    hl_group = footer_hl,
+                    line_hl_group = "PiToolBody",
+                })
+            else
+                footer_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, {
+                    end_col = #footer,
+                    line_hl_group = "PiToolBody",
+                })
+            end
+            if grouped_member_footer and footer_glyph ~= nil and #footer_glyph > 0 then
+                local glyph_start = #Tools.GLYPHS.INDENT
+                local glyph_end = glyph_start + #footer_glyph
+                if #footer >= glyph_end and footer:sub(glyph_start + 1, glyph_end) == footer_glyph then
+                    vim.api.nvim_buf_set_extmark(self._buf, ns, start, glyph_start, {
+                        end_col = glyph_end,
+                        hl_group = "PiToolError",
+                    })
+                end
+            end
+            if grouped_member_footer then
+                local reason_start = math.min(#(footer_prefix or ""), #footer)
+                if #footer > reason_start then
+                    vim.api.nvim_buf_set_extmark(self._buf, ns, start, reason_start, {
+                        end_col = #footer,
+                        hl_group = "PiToolCall",
+                    })
+                end
+            end
 
             if block then
                 local icon_hl = is_success and "PiToolHeader" or "PiToolError"
@@ -8085,7 +8391,7 @@ function History:_run_target_at(row)
                 local lines
                 if run.hidden and not run.has_snapshot then
                     if #run.members > 0 then
-                        lines = self:_run_scratch_replay(run).lines
+                        lines = self:_run_scratch_replay(run, { no_window = true }).lines
                     else
                         lines = {}
                     end

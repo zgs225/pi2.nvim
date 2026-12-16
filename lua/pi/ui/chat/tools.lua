@@ -838,7 +838,7 @@ end
 ---@param line string
 ---@param max_width integer
 ---@return string
-local function truncate_line(line, max_width)
+function M.truncate_line(line, max_width)
     line = M.sanitize_text(line)
     if max_width <= 0 or vim.fn.strdisplaywidth(line) <= max_width then
         return line
@@ -848,6 +848,8 @@ local function truncate_line(line, max_width)
     local head_width = budget - tail_width
     return cut_prefix(line, head_width) .. "…" .. cut_suffix(line, tail_width)
 end
+
+local truncate_line = M.truncate_line
 
 --- Length of the code fence left open at the end of `lines`, or nil when every
 --- fence is closed.
@@ -2928,8 +2930,8 @@ end
 ---@param result? string|table tool result text or result table
 ---@param is_error? boolean
 ---@param tool_input? table tool call arguments (unused; kept for the row layout)
----@return string? summary
-function M.tool_error_summary(tool_name, result, is_error, tool_input)
+---@return string? line untruncated actionable line
+function M.tool_error_line(tool_name, result, is_error, tool_input)
     if not is_error then
         return nil
     end
@@ -2947,12 +2949,79 @@ function M.tool_error_summary(tool_name, result, is_error, tool_input)
         local line = vim.trim(M.flatten_line(raw))
         if line ~= "" then
             if looks_like_error(line) then
-                return truncate_line(line, ERROR_SUMMARY_WIDTH)
+                return line
             end
             fallback = fallback or line
         end
     end
-    return fallback and truncate_line(fallback, ERROR_SUMMARY_WIDTH) or nil
+    return fallback
+end
+
+--- One flattened line saying why a tool call failed, truncated to the pin width.
+---
+--- A pinned failure row has room for one line, and the useful line is rarely
+--- the first: bash errors arrive after a banner, a rejected `edit` after its
+--- diffstat. So pick the first non-empty line that looks like an error and fall
+--- back to the first non-empty line when nothing matches. Nil whenever
+--- `is_error` is falsy — a successful call has no error to summarise.
+---@param tool_name string RPC tool name (the row already shows it; reserved)
+---@param result? string|table tool result text or result table
+---@param is_error? boolean
+---@param tool_input? table tool call arguments (unused; kept for the row layout)
+---@return string? summary
+function M.tool_error_summary(tool_name, result, is_error, tool_input)
+    local line = M.tool_error_line(tool_name, result, is_error, tool_input)
+    return line and M.truncate_line(line, ERROR_SUMMARY_WIDTH) or nil
+end
+
+--- Strip leading failure marks (the configured label and common cross glyphs)
+--- from an error reason, repeatedly, without touching marks inside the text.
+---@param text string?
+---@param failure_label? string defaults to `labels.tool_failure`
+---@return string remainder
+function M.strip_failure_mark(text, failure_label)
+    if type(text) ~= "string" then
+        return ""
+    end
+    text = vim.trim(M.sanitize_text(text))
+    local label = failure_label
+    if type(label) ~= "string" or label == "" then
+        local labels = require("pi.config").options.labels
+        label = labels and labels.tool_failure or nil
+    end
+    local marks = {} ---@type string[]
+    local seen = {} ---@type table<string, boolean>
+    local function add_mark(mark)
+        if type(mark) ~= "string" then
+            return
+        end
+        mark = vim.trim(M.sanitize_text(mark))
+        if mark ~= "" and not seen[mark] then
+            seen[mark] = true
+            marks[#marks + 1] = mark
+        end
+    end
+    add_mark(label)
+    for _, mark in ipairs({ "✗", "✘", "✕", "×" }) do
+        add_mark(mark)
+    end
+    table.sort(marks, function(a, b)
+        return #a > #b
+    end)
+    while true do
+        local stripped = false
+        for _, mark in ipairs(marks) do
+            if vim.startswith(text, mark) then
+                text = vim.trim(text:sub(#mark + 1))
+                stripped = true
+                break
+            end
+        end
+        if not stripped then
+            break
+        end
+    end
+    return vim.trim(text)
 end
 
 --- One-line detail of a tool call (read path, bash command, grep pattern), or
@@ -2960,13 +3029,25 @@ end
 ---
 --- Prefers the renderer's own `inline_text` — the same string the classic inline
 --- row shows — so the quiet renderer never invents a second vocabulary for a
---- tool. The key fallback covers block tools, which have no inline text.
+--- tool. The key fallback covers block tools, which have no inline text. For
+--- `edit` / `write`, the path is shortened relative to `base` like the ledger.
 ---@param tool_name string
 ---@param tool_input? table tool call arguments
+---@param base? string session cwd used to shorten edit/write paths
 ---@return string? detail
-function M.tool_row_detail(tool_name, tool_input)
+function M.tool_row_detail(tool_name, tool_input, base)
     if type(tool_input) ~= "table" then
         return nil
+    end
+    if tool_name == "edit" or tool_name == "write" then
+        local path = tool_input.path
+        if type(path) ~= "string" or vim.trim(path) == "" then
+            path = tool_input.file_path
+        end
+        if type(path) == "string" and vim.trim(path) ~= "" then
+            local base_opt = (type(base) == "string" and base ~= "") and base or nil
+            return M.flatten_line(Path.display(path, { base = base_opt }))
+        end
     end
     local renderer = M.get_renderer(tool_name)
     if type(renderer.inline_text) == "function" then

@@ -248,7 +248,11 @@ describe("grouped render: runs", function()
         local failures = rows_with(h, Config.options.labels.tool_failure)
         assert.is_true(#failures >= 1, "failed call is pinned")
         local pinned_failure = table.concat(lines, "\n")
-        assert.is_truthy(pinned_failure:find("— ✗ rejects an expired token", 1, true), "first error line is pinned")
+        assert.is_truthy(
+            pinned_failure:find("— rejects an expired token", 1, true),
+            "first error line is pinned with a duplicate failure mark stripped"
+        )
+        assert.is_nil(pinned_failure:find("— ✗ rejects", 1, true), "no duplicate failure mark in the reason")
         local edit_rows = rows_with(h, "src/auth.ts  +")
         assert.are.equal(1, #edit_rows, "edit is pinned with its diffstat")
         assert.is_truthy(lines[edit_rows[1] + 1]:find("+4 -2", 1, true), "diffstat counts every replacement")

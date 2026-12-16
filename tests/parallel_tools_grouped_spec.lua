@@ -227,7 +227,9 @@ describe("grouped render: parallel tool calls", function()
             assert.is_true(h:toggle_run_block(), "run expands after the late end")
             assert.are.equal(1, #rows_with(h, "prose after collapsed run"), "prose survives expansion")
             assert.are.equal(1, #header_rows(h, "bash"), "member block restored once")
-            assert.are.equal(1, #rows_with(h, "late failure output"), "member output present after expansion")
+            -- The expanded failed block carries the output in its body and in
+            -- its grouped failure-reason footer.
+            assert.are.equal(2, #rows_with(h, "late failure output"), "member output present in body and footer")
 
             local new_summary_row = rows_with(h, "1 step · bash")[1]
             vim.api.nvim_win_set_cursor(win, { new_summary_row + 1, 0 })
@@ -263,7 +265,9 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(1, #h._runs, "late end does not open a second run")
             assert.are.equal(1, #rows_with(h, "prose after expanded run"), "prose rendered exactly once")
             assert.are.equal(1, #header_rows(h, "bash"), "member block stays rendered once")
-            assert.are.equal(1, #rows_with(h, "late expanded failure"), "late output lands in the expanded block")
+            -- The expanded failed block carries the output in its body and in
+            -- its grouped failure-reason footer.
+            assert.are.equal(2, #rows_with(h, "late expanded failure"), "late output lands in body and footer")
             assert.is_true(#rows_with(h, "1 failed") >= 1, "expanded summary shows the late failure")
             local prose_row = rows_with(h, "prose after expanded run")[1]
             assert.is_true(prose_row > h:_run_summary_row(run), "prose stays below the run")
@@ -276,7 +280,11 @@ describe("grouped render: parallel tool calls", function()
             vim.api.nvim_win_set_cursor(win, { rows_with(h, "1 step · bash")[1] + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run re-expands")
             assert.are.equal(1, #rows_with(h, "prose after expanded run"), "prose survives re-expand")
-            assert.are.equal(1, #rows_with(h, "late expanded failure"), "expanded output survives roundtrip")
+            assert.are.equal(
+                2,
+                #rows_with(h, "late expanded failure"),
+                "expanded output survives roundtrip in body and footer"
+            )
         end)
 
         it("keeps a user message after a sealed run intact when a late end arrives", function()
@@ -444,7 +452,9 @@ describe("grouped render: parallel tool calls", function()
 
             assert.is_true(h:_run_set_expanded(run, true), "run expands")
             assert.are.equal(2, #header_rows(h, "bash"), "both member blocks restored")
-            assert.are.equal(1, #rows_with(h, "ghost boom"), "ghost output visible inside its block")
+            -- The failed ghost block shows its result in the body and in the
+            -- grouped failure-reason footer.
+            assert.are.equal(2, #rows_with(h, "ghost boom"), "ghost output visible in body and footer")
 
             -- The still-running first tool ends after the ghost: same run, no
             -- duplicate block or footer.
@@ -605,7 +615,9 @@ describe("grouped render: parallel tool calls", function()
 
             local expanded_footers = rows_with(h1, Config.options.labels.tool_failure)
             assert.are.equal(2, #expanded_footers, "exactly one failure footer per aborted block")
-            assert.are.equal(2, #rows_with(h1, "aborted"), "each block carries the abort message exactly once")
+            -- Each expanded block now carries the abort message twice: once in
+            -- its body and once as the grouped failure footer's reason.
+            assert.are.equal(4, #rows_with(h1, "aborted"), "each block carries the abort message in body and footer")
             assert.is_true(expanded_footers[1] < headers[2], "first footer belongs to the first block")
             assert.is_true(expanded_footers[2] > headers[2], "second footer belongs to the second block")
 

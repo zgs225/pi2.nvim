@@ -134,7 +134,7 @@ local function failure_row(icon, name, detail, message)
         .. "  "
         .. detail
         .. " — "
-        .. message
+        .. Tools.strip_failure_mark(message)
 end
 
 --- The 3-file / 2-directory fixture's expected ledger rows.
