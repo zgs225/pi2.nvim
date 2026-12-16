@@ -1465,6 +1465,42 @@ local function format_run_duration(ms)
     return (text:gsub("%.0s$", "s"))
 end
 
+--- Wall-clock epoch milliseconds, with sub-second precision when libuv offers
+--- it (the session's persisted timestamps are epoch ms).
+---@return number
+local function wall_epoch_ms()
+    local uv = vim.uv
+    local gettimeofday = uv and uv.gettimeofday
+    if type(gettimeofday) == "function" then
+        local ok, sec, usec = pcall(gettimeofday)
+        if ok and type(sec) == "table" then
+            local tv = sec
+            if type(tv.sec) == "number" then
+                return tv.sec * 1000 + math.floor((tv.usec or 0) / 1000)
+            end
+        elseif ok and type(sec) == "number" then
+            return sec * 1000 + math.floor((type(usec) == "number" and usec or 0) / 1000)
+        end
+    end
+    return os.time() * 1000
+end
+
+--- Build one live-activity entry for an executing tool call. The live
+--- `on_tool_start` path and `revive_inflight_run` share this so their
+--- display names/details cannot drift apart.
+---@param tool_name string
+---@param tool_input? table
+---@param seq? integer
+---@return pi.HistoryRunActiveTool
+local function make_active_tool(tool_name, tool_input, seq)
+    return {
+        name = tool_name,
+        display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input)),
+        detail = Tools.tool_row_detail(tool_name, tool_input),
+        seq = seq or 0,
+    }
+end
+
 --- Live elapsed wall time of an open run, from its own monotonic start.
 ---
 --- `run.elapsed_ms` is only refreshed when a member ends, so it freezes while a
@@ -2665,6 +2701,101 @@ function History:_run_seal()
     self:_run_render_summary(run)
     self:_sync_spinner_timer()
     self._needs_breathing_line = true
+end
+
+--- Revive the tail grouped run as the live open run after a live view rebuild
+--- replayed an in-flight tool call (an assistant `toolCall` with no
+--- `toolResult` yet).
+---
+--- Replay renders every member as `replay = true` and seals the run at the turn
+--- boundary, which would leave the summary static (`▸ 1 step · tool`, no
+--- spinner, no activity row) while the backend is still executing the call.
+--- Reviving turns the last run back into the open live run only when it still
+--- has unfinished tool members, rebuilds its live activity map and continues
+--- the elapsed clock from the members' recorded start timestamps.
+---
+--- Historical / dormant replay never revives: in classic mode, with no run, when
+--- the last run has no unfinished tool member, when the run was already aborted
+--- (`run.aborted`, e.g. by a queued abort/error event landing before this runs),
+--- or when non-blank content follows that run (an open run must be the tail
+--- content), this returns false. An aborted run is never cleared or reopened.
+---@return boolean revived
+function History:revive_inflight_run()
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return false
+    end
+    if not self:_grouped() then
+        return false
+    end
+    local run = self._runs[#self._runs]
+    if not run then
+        return false
+    end
+    if run.aborted then
+        return false
+    end
+    if self._run == run and self:_run_is_live(run) then
+        return false
+    end
+    local unfinished = {} ---@type pi.HistoryRunMember[]
+    for _, member in ipairs(run.members) do
+        if member.type == "tool" and not member.finished and type(member.id) == "string" then
+            unfinished[#unfinished + 1] = member
+        end
+    end
+    if #unfinished == 0 then
+        return false
+    end
+    -- An open run is always the tail content: finishing later members or hiding
+    -- it sweeps through `_content_end_row()`, so never revive a run with
+    -- non-blank content after it. Blank trailing rows (the run's own footer/
+    -- breathing blank) are fine.
+    local end_row = self:_run_end_row(run)
+    if not end_row then
+        return false
+    end
+    local content_end = self:_content_end_row()
+    if content_end > end_row then
+        local trailing = vim.api.nvim_buf_get_lines(self._buf, end_row + 1, content_end + 1, false)
+        for _, line in ipairs(trailing) do
+            if vim.trim(line) ~= "" then
+                return false
+            end
+        end
+    end
+    self._run = run
+    run.sealed = false
+    run.replay = nil
+    run.active_thinking = nil
+    run.active_tools = {}
+    -- The epoch start may come from an earlier finished member of the same run
+    -- (`run.start_ms` records the earliest replay start), not only from the
+    -- still-unfinished members.
+    local earliest_started ---@type number?
+    if type(run.start_ms) == "number" then
+        earliest_started = run.start_ms
+    end
+    for _, member in ipairs(unfinished) do
+        run.active_tools[member.id] = make_active_tool(member.name or "tool", member.input, member.seq)
+        if type(member.started_at) == "number" then
+            earliest_started = earliest_started and math.min(earliest_started, member.started_at) or member.started_at
+        end
+    end
+    if earliest_started then
+        local elapsed_ms = math.max(0, wall_epoch_ms() - earliest_started)
+        run.elapsed_ms = elapsed_ms
+        run.t0 = vim.uv.hrtime() / 1e9 - elapsed_ms / 1000
+    else
+        run.elapsed_ms = 0
+        run.t0 = vim.uv.hrtime() / 1e9
+    end
+    self:_run_render_summary(run)
+    if run.hidden then
+        self:_run_refresh_pinned(run)
+    end
+    self:_sync_status_tools()
+    self:_sync_spinner_timer()
+    return true
 end
 
 --- Expand or collapse one run.
@@ -5511,12 +5642,7 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
                 -- strings the tool's own block shows, so the two never
                 -- disagree.
                 if not replay and type(tool_call_id) == "string" then
-                    run.active_tools[tool_call_id] = {
-                        name = tool_name,
-                        display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input)),
-                        detail = Tools.tool_row_detail(tool_name, tool_input),
-                        seq = seq,
-                    }
+                    run.active_tools[tool_call_id] = make_active_tool(tool_name, tool_input, seq)
                 end
                 if replay then
                     if run.replay then
@@ -5874,10 +6000,29 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
             end
             run.failed = failed
             if replay or run.replay then
+                -- A live end landing on a replay run (e.g. a rebuild whose run
+                -- could not be revived): fold the member's reported duration
+                -- and start timestamp into the run's span instead of leaving 0.
+                local end_bound = ended_at
+                if not replay and type(end_bound) ~= "number" and member and type(member.duration_ms) == "number" then
+                    if type(member.started_at) == "number" then
+                        end_bound = member.started_at + member.duration_ms
+                    end
+                end
                 if member and type(member.started_at) == "number" then
-                    self:_run_note_replay_timing(run, member.started_at, ended_at)
-                elseif type(ended_at) == "number" then
-                    self:_run_note_replay_timing(run, nil, ended_at)
+                    self:_run_note_replay_timing(run, member.started_at, end_bound)
+                elseif type(end_bound) == "number" then
+                    self:_run_note_replay_timing(run, nil, end_bound)
+                end
+                if
+                    not replay
+                    and run.replay
+                    and member
+                    and type(member.duration_ms) == "number"
+                    and (run.elapsed_ms or 0) == 0
+                then
+                    run.elapsed_ms = member.duration_ms
+                    self:_run_render_summary(run)
                 end
             elseif not run.aborted then
                 run.elapsed_ms = math.max(0, (vim.uv.hrtime() / 1e9 - (run.t0 or (vim.uv.hrtime() / 1e9))) * 1000)

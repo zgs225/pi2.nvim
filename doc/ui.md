@@ -324,7 +324,11 @@ Sealing the run — the turn end, a following user message, prose/system/error/c
 abort, or a breaker tool — removes the activity row and the summary spinner and restores the static
 summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
 Replayed/historical sessions never show it and their summary rows carry no thinking icon either;
-`assistant_render = "classic"` is unaffected. `<Tab>` keeps the activity row: it always sits below
+`assistant_render = "classic"` is unaffected. Reattaching a live view — switching to a sub-session
+view and back while a run is in flight — keeps the in-flight run live: the unfinished tail run is
+revived from the replayed transcript, so its spinner, activity row and elapsed clock continue and
+later live events land on that same run; replayed/historical sessions (resume from disk, detached
+preview) stay static. `<Tab>` keeps the activity row: it always sits below
 the summary row, collapsed or expanded. Because the activity row is virtual lines and the spinner is
 inline virtual text, the buffer holds the static summary — a yank or `:PiCopy` returns the source
 text and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
