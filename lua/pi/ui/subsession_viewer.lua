@@ -477,7 +477,9 @@ end
 ---@param history pi.ChatHistory
 ---@param messages table[]
 ---@param session_id string? id of the viewed session (task-record ownership)
-local function replay(history, messages, session_id)
+---@param opts? { live_tail?: boolean } `live_tail = true` (viewed live session only): revive an
+---        unfinished tail run as the live open run. Dormant/historical replay leaves it nil/false.
+local function replay(history, messages, session_id, opts)
     if not history or not history:buf() or not vim.api.nvim_buf_is_valid(history:buf()) then
         return
     end
@@ -643,6 +645,19 @@ local function replay(history, messages, session_id)
 
     if pending_agent_end then
         history:on_agent_end()
+    end
+
+    -- A live viewed session may have been captured mid-tool: keep its in-flight
+    -- run animating and let later live events land on it. Dormant replay stays
+    -- static (`opts.live_tail` is never passed on that path). Queued behind the
+    -- replay's scheduled render callbacks so the replayed run already exists.
+    if opts and opts.live_tail then
+        vim.schedule(function()
+            local buf = history:buf()
+            if buf and vim.api.nvim_buf_is_valid(buf) then
+                history:revive_inflight_run()
+            end
+        end)
     end
 
     set_replaying(history, false)
@@ -1373,6 +1388,12 @@ local function handle_live_event(session, msg)
         -- `pi.ui.chat.history`, so the concurrent rendering fixes apply here
         -- unchanged): every block is keyed by `toolCallId` and its footer lands
         -- in its own range whatever order the ends arrive in.
+        -- pi 1.1.0+ carries the tool's monotonic duration (ms) as a sibling of
+        -- `result` on the event; forward it on the result table so the viewer's
+        -- member/block records the duration like the manager path does.
+        if type(msg.durationMs) == "number" and type(msg.result) == "table" then
+            msg.result.durationMs = msg.durationMs
+        end
         history:on_tool_end(msg.toolName or "tool", msg.toolCallId, msg.result, msg.isError)
         if TodoToolUi.is_todo_tool(msg.toolName) then
             -- Coalesced: several overlapping todo calls end in one tick and the
@@ -1899,7 +1920,11 @@ function M.open(child_id, opts)
 
         local sent = session.rpc:send({ type = "get_messages" }, function(res)
             vim.schedule(function()
-                if not M.is_open() or (viewer_child_id ~= current_child and viewer_live_session ~= live_session) then
+                if
+                    viewer_history ~= history
+                    or not M.is_open()
+                    or (viewer_child_id ~= current_child and viewer_live_session ~= live_session)
+                then
                     return
                 end
                 if not res.success then
@@ -1933,16 +1958,42 @@ function M.open(child_id, opts)
                 end
                 viewer_status.model_ambiguity_suffix = resolve_model_ambiguity(viewer_status)
                 M.update_statusline()
-                replay(history, messages, viewed_session_id)
-                viewer_loading = false
-                local queue = viewer_event_queue or {}
-                viewer_event_queue = nil
-                for _, queued_msg in ipairs(queue) do
-                    if not M.is_open_for(current_child) and viewer_live_session ~= live_session then
-                        break
+                replay(history, messages, viewed_session_id, {
+                    live_tail = session ~= nil and session._detached_busy == true,
+                })
+                -- Flush queued live events one tick later, after replay's own
+                -- scheduled structural callbacks (on_tool_start / the
+                -- on_agent_end seal / revive_inflight_run) have landed. A queued
+                -- abort/error message_end flushed synchronously here would call
+                -- mark_pending_tools_errored() before the replayed run exists
+                -- and be dropped, leaving revive to reopen the run as live.
+                -- Keeping viewer_loading true until then queues events arriving
+                -- in this gap behind the existing ones (same order as manager's
+                -- reattach_view: revive first, then finish_view_rebuild).
+                vim.schedule(function()
+                    if
+                        viewer_history ~= history
+                        or not M.is_open()
+                        or (not M.is_open_for(current_child) and viewer_live_session ~= live_session)
+                    then
+                        -- Closed or replaced by a newer Viewer.open (which
+                        -- already reset loading/queue): do not touch the new
+                        -- viewer's state.
+                        return
                     end
-                    handle_live_event(session, queued_msg)
-                end
+                    viewer_loading = false
+                    local queue = viewer_event_queue or {}
+                    viewer_event_queue = nil
+                    for _, queued_msg in ipairs(queue) do
+                        if
+                            viewer_history ~= history
+                            or (not M.is_open_for(current_child) and viewer_live_session ~= live_session)
+                        then
+                            break
+                        end
+                        handle_live_event(session, queued_msg)
+                    end
+                end)
             end)
         end)
         if not sent then
@@ -1969,8 +2020,9 @@ end
 ---@param history pi.ChatHistory
 ---@param messages table[]
 ---@param session_id? string id of the viewed session (task-record ownership)
-function M._replay(history, messages, session_id)
-    replay(history, messages, session_id)
+---@param opts? { live_tail?: boolean } same as `replay`
+function M._replay(history, messages, session_id, opts)
+    replay(history, messages, session_id, opts)
 end
 
 ---@param path string

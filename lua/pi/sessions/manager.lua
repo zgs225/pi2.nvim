@@ -2681,7 +2681,11 @@ end
 --- Replay messages from get_messages response into chat.
 ---@param session pi.Session
 ---@param messages table[]
-local function replay_messages(session, messages)
+---@param opts? { live_tail?: boolean } `live_tail = true` (live view rebuild only): when the
+---        replayed transcript ends on an unfinished tool call, revive that tail run as the live open
+---        run so its spinner, activity row and elapsed clock survive the rebuild. Historical replay
+---        (resume from disk, detached preview) leaves this nil/false and stays static.
+local function replay_messages(session, messages, opts)
     session.chat:set_replaying(true)
     local pending_agent_end = false
     local tool_call_args = {} ---@type table<string, table>
@@ -2878,6 +2882,19 @@ local function replay_messages(session, messages)
     if pending_agent_end then
         session.chat:on_agent_end()
     end
+    -- A live view rebuild replayed a transcript captured mid-tool: the backend
+    -- is still executing that call, so revive the tail run instead of leaving it
+    -- sealed and static. Only `live_tail` callers (M.reattach_view) opt in. The
+    -- revive is queued behind the replay's own scheduled render callbacks (the
+    -- seal included), so the run exists and is sealed by the time it runs.
+    if opts and opts.live_tail and session.chat then
+        local chat = session.chat
+        vim.schedule(function()
+            if chat and session.chat == chat then
+                chat:revive_inflight_run()
+            end
+        end)
+    end
     -- The usage of an assistant message describes the prompt it answered, so
     -- after a compaction the retained tail's last usage is the PRE-compaction
     -- occupancy: the number the compaction just freed. pi applies the same rule
@@ -3031,7 +3048,7 @@ function M.reattach_view(session, callback)
 
             local messages = (res.data or {}).messages or {}
             show_startup_block(session, CommandsCache.list())
-            replay_messages(session, messages)
+            replay_messages(session, messages, { live_tail = session._detached_busy == true })
             M.refresh_state(session)
             vim.schedule(function()
                 finish_view_rebuild(session)

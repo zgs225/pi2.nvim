@@ -236,7 +236,7 @@ message of the same turn continues under it with no second label (see
 
   ```
   ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
-    ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+     󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
     󰏫 edit  src/auth.ts  +4 -2
   ```
 
@@ -249,22 +249,42 @@ message of the same turn continues under it with no second label (see
   clock, and is omitted when a legacy record carries no timing data. An aborted run also omits the
   duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`).
   A sub-millisecond span is never rendered as `0ms`, and expanded member tool blocks keep their own
-  `Took …` from recorded `durationMs`. Failed
-  calls and `edit` / `write` calls stay visible as one pinned row each under the summary, so nothing
-  actionable hides; a successful `read`, a passing `bash` and a thought get no row at all. `<Tab>` on
-  the summary row (or on a pinned row) expands the run into the original member blocks in emission
-  order — thinking one-liners and tool blocks with their own thresholds — and collapses it again;
-  `<Tab>` on a member row still toggles that member. Expanded member state (live updates and member
-  toggles) survives collapse → re-expand losslessly, and a late member end event never consumes or
-  deletes prose/user content rendered after the sealed run. While a run is collapsed its member
-  blocks are not rendered into the buffer (events update the run's state and the summary/pinned
-  rows only); the first `<Tab>` materializes them from the recorded member data, and a later
-  collapse captures the expanded view so the next expand restores it directly. `pi.toggle_history_blocks()` covers runs
-  too, and the copy key (`gy`) on a run copies the members' source text, not the summary line.
-  The summary row carries no thinking icon — a thinking block inside the run is counted by the
-  `N thought(s)` part. Colours: fold glyph in `PiToolBorder`, text in `PiToolHeader` (a live run's
-  spinner after the fold is `PiToolRunning`), pinned failures in `PiToolError`, pinned edit rows in
-  `PiToolHeader` / `PiToolCall` — no new groups.
+  `Took …` from recorded `durationMs`. Nothing actionable hides: failed calls stay visible as one
+  pinned row each (never merged or capped), followed by a per-file ledger of the files the run
+  changed successfully — one row per file with its verbs (`write, 2 edits`), workspace-relative
+  path and summed diffstat, optionally under a factored directory header, capped by
+  `assistant_files_max` (default `10`, `0` = every file) with a `⋯ +N more files` row. A failed
+  call row reads `   <icon> <tool>  <input summary> — <why>` (single ` — ` without a detail; the
+  failure glyph defaults to ``, configurable via `labels.tool_failure`); a duplicate leading
+  failure mark in the reason (`✗`, `✘`, `✕`, `×` or the configured label) is stripped,
+  `edit`/`write` details use the workspace-relative path, and an empty/non-text failure falls back
+  to its status (`error`/`rejected`/`aborted`). Every pinned row — failure rows, directory header,
+  file rows and the cap row — is width-fitted to one line within `max(20, history-width - 1)`
+  display columns: the directory path is middle-elided keeping its trailing `/`, a file row keeps
+  its icon/verbs head and right-hand diffstat while middle-eliding the path tail, and on a
+  failure row the reason has priority (middle-elided with one `…`) while a long input detail is
+  elided or dropped at narrow widths (below a 16-column / 30% share). A window resize re-fits
+  collapsed pinned rows automatically, preserving `<Tab>`/`gf`/copy state. A successful `read`, a
+  passing `bash` and a thought get no row at all; failed calls and no-op edits contribute nothing
+  to the ledger. `<Tab>` on the summary row (or on a pinned row) expands the run into the original
+  member blocks in emission order — thinking one-liners and tool blocks with their own thresholds
+  — and collapses it again; `<Tab>` on a member row still toggles that member. A failed member's
+  expanded block footer shows the same stripped reason as one width-fitted line
+  (`  <reason>`, or `  <status>` in classic mode and breaker tools), with the glyph in
+  `PiToolError`, reason in `PiToolCall` and line background in `PiToolBody`. Expanded member state
+  (live updates and member toggles) survives collapse → re-expand losslessly, and a late member
+  end event never consumes or deletes prose/user content rendered after the sealed run. While a
+  run is collapsed its member blocks are not rendered into the buffer (events update the run's
+  state and the summary/pinned rows only); the first `<Tab>` materializes them from the recorded
+  member data, and a later collapse captures the expanded view so the next expand restores it
+  directly. `pi.toggle_history_blocks()` covers runs too, and the copy key (`gy`) on a run copies
+  the members' source text, not the summary line. The summary row carries no thinking icon — a
+  thinking block inside the run is counted by the `N thought(s)` part. Colours: fold glyph in
+  `PiToolBorder`, text in `PiToolHeader` (a live run's spinner after the fold is `PiToolRunning`);
+  pinned failure rows are segmented — glyph `PiToolError`, icon/name `PiToolHeader`, gaps/` — `
+  `PiToolStatus`, detail/reason `PiToolCall` (never a whole-row error highlight); pinned file rows
+  use `PiToolHeader` / `PiToolCall`; the directory header and cap row use `PiToolStatus`; the
+  expanded footer uses `PiToolError` / `PiToolCall` on `PiToolBody` — no new groups.
 - `"classic"` — the flat waterfall: one label per assistant message, every thinking block and tool
   block on its own rows, nothing combined.
 
@@ -304,7 +324,11 @@ Sealing the run — the turn end, a following user message, prose/system/error/c
 abort, or a breaker tool — removes the activity row and the summary spinner and restores the static
 summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
 Replayed/historical sessions never show it and their summary rows carry no thinking icon either;
-`assistant_render = "classic"` is unaffected. `<Tab>` keeps the activity row: it always sits below
+`assistant_render = "classic"` is unaffected. Reattaching a live view — switching to a sub-session
+view and back while a run is in flight — keeps the in-flight run live: the unfinished tail run is
+revived from the replayed transcript, so its spinner, activity row and elapsed clock continue and
+later live events land on that same run; replayed/historical sessions (resume from disk, detached
+preview) stay static. `<Tab>` keeps the activity row: it always sits below
 the summary row, collapsed or expanded. Because the activity row is virtual lines and the spinner is
 inline virtual text, the buffer holds the static summary — a yank or `:PiCopy` returns the source
 text and the turn's undo/`changelist` is untouched. No new highlight groups: the summary row keeps
@@ -370,8 +394,8 @@ engine reports one.
   `todo_write`, `edit` and `write` — the checklist and the diff are the content — and the inline
   sub-agent tools.
 - **In a run** a tool call is normally a [run member](#assistant-runs): collapsed, it contributes to
-  the summary row (and a failed call or an `edit` / `write` also keeps a pinned row); expanded, it is
-  the block described above. While it executes, the run's live activity row names it with the same
+  the summary row (a failed call keeps a pinned failure row, and successful `edit` / `write` calls
+  aggregate into one ledger row per file); expanded, it is the block described above. While it executes, the run's live activity row names it with the same
   icon and detail (`󰆍 bash  git status --short --branch`) — see [Assistant runs](#assistant-runs).
   Concurrent calls are members of the same run in emission order; a
   late member end updates only that run's rows and never touches content after the sealed run. With
@@ -426,7 +450,7 @@ patching renderers:
 | `agent_response` | `󰚩` | Assistant text block |
 | `system_error` | `󱚟` | System notices |
 | `tool` | `󰻂` | Tool block fallback icon (common tools have their own) |
-| `tool_success` / `tool_failure` | `` / `` | Tool status |
+| `tool_success` / `tool_failure` | `` / `` | Tool status (failure mark also used in pinned failure rows and grouped failure footers) |
 | `steer_message` / `follow_up_message` | `󰾘` / `󱇼` | Queued steering / follow-up message |
 | `vision_pending` | `󰈈` | Image being described by the vision fallback |
 | `thinking` | `󰟶` | Thinking block header / live streaming-thought row |

@@ -220,6 +220,119 @@ describe("quiet render summary formatting", function()
             assert.is_nil(Tools.tool_row_detail("read", nil))
             assert.is_nil(Tools.tool_row_detail("bash", {}))
         end)
+
+        it("shortens edit/write paths relative to the session cwd", function()
+            local base = "/work/project"
+            assert.are.equal(
+                "apps/web/src/Foo.vue",
+                Tools.tool_row_detail("edit", { path = base .. "/apps/web/src/Foo.vue" }, base)
+            )
+            assert.are.equal("lua/pi/init.lua", Tools.tool_row_detail("write", { path = "lua/pi/init.lua" }, base))
+            assert.are.equal("a/b.txt", Tools.tool_row_detail("write", { file_path = base .. "/a/b.txt" }, base))
+            assert.are.equal(
+                "/opt/outside/File.lua",
+                Tools.tool_row_detail("edit", { path = "/opt/outside/File.lua" }, base),
+                "outside the workspace and home stays absolute"
+            )
+            assert.is_nil(Tools.tool_row_detail("edit", {}))
+            assert.is_nil(Tools.tool_row_detail("write", { path = "  " }))
+        end)
+    end)
+
+    describe("tool_error_line", function()
+        it("returns nil when the call did not fail or the result has no text", function()
+            assert.is_nil(Tools.tool_error_line("bash", result_text("error: boom"), false))
+            assert.is_nil(Tools.tool_error_line("bash", "error: boom", nil))
+            assert.is_nil(Tools.tool_error_line("bash", nil, true))
+            assert.is_nil(Tools.tool_error_line("bash", 42, true))
+            assert.is_nil(Tools.tool_error_line("bash", { content = {} }, true))
+            assert.is_nil(Tools.tool_error_line("bash", { content = { { type = "image" } } }, true))
+        end)
+
+        it("picks the first error-looking line without truncating it", function()
+            local line = Tools.tool_error_line(
+                "bash",
+                result_text("$ npm test\nbuilding…\nerror: cannot find module 'x'\nsee log"),
+                true
+            )
+            assert.are.equal("error: cannot find module 'x'", line)
+
+            local long = "error: " .. string.rep("y", 400)
+            local raw = Tools.tool_error_line("bash", result_text("banner\n" .. long .. "\nmore"), true)
+            assert.are.equal(long, raw, "the raw reason stays untruncated for the width fitter")
+            assert.is_nil(raw:find("…", 1, true), "no ellipsis is added before width fitting")
+        end)
+
+        it("flattens and falls back to the first non-empty line", function()
+            assert.are.equal(
+                "something odd happened",
+                Tools.tool_error_line("bash", result_text("\n\nsomething odd happened\nmore"), true)
+            )
+            assert.are.equal("fail here because", Tools.tool_error_line("bash", "fail here\t  because", true))
+            assert.are.equal(
+                "user denied the change",
+                Tools.tool_error_line("edit", result_text("[rejected] user denied the change"), true)
+            )
+            assert.is_nil(
+                Tools.tool_error_line("edit", result_text("[rejected]"), true),
+                "a status-only prefix leaves no reason text (the row falls back to status)"
+            )
+        end)
+
+        it("keeps a leading failure mark for strip_failure_mark to remove", function()
+            assert.are.equal(
+                "✗ oldText not found",
+                Tools.tool_error_line("edit", result_text("rejected\n✗ oldText not found"), true)
+            )
+        end)
+    end)
+
+    describe("strip_failure_mark", function()
+        it("strips the common failure marks and the configured label", function()
+            assert.are.equal("rejects an expired token", Tools.strip_failure_mark("✗ rejects an expired token"))
+            assert.are.equal("boom", Tools.strip_failure_mark("✘ boom"))
+            assert.are.equal("nope", Tools.strip_failure_mark("✕ nope"))
+            assert.are.equal("nope", Tools.strip_failure_mark("× nope"))
+            assert.are.equal("boom", Tools.strip_failure_mark("FAIL boom", "FAIL"))
+            local label = Config.options.labels.tool_failure
+            assert.are.equal("boom", Tools.strip_failure_mark(label .. " boom"), "default configured label")
+            assert.are.equal("twice", Tools.strip_failure_mark("✗ ✘ twice"), "repeated marks strip")
+            assert.are.equal("boom", Tools.strip_failure_mark("  ✗   boom  "))
+        end)
+
+        it("leaves marks inside the text and plain reasoning untouched", function()
+            assert.are.equal("boom ✗ later", Tools.strip_failure_mark("boom ✗ later"))
+            assert.are.equal("rejects an expired token", Tools.strip_failure_mark("rejects an expired token"))
+            assert.are.equal("", Tools.strip_failure_mark("✗"))
+            assert.are.equal("", Tools.strip_failure_mark(""))
+            assert.are.equal("", Tools.strip_failure_mark(nil))
+        end)
+    end)
+
+    describe("truncate_line", function()
+        it("returns the sanitized line unchanged when it fits or max_width is non-positive", function()
+            assert.are.equal("abc", Tools.truncate_line("abc", 10))
+            assert.are.equal("abc", Tools.truncate_line("abc", 3))
+            assert.are.equal("abc", Tools.truncate_line("abc", 0))
+            assert.are.equal("\27[31mred\27[0m", "\27[31mred\27[0m")
+            assert.are.equal("red", Tools.truncate_line("\27[31mred\27[0m", 10), "ANSI is stripped")
+        end)
+
+        it("middle-elides with the 40/60 head/tail split and a single ellipsis", function()
+            local out = Tools.truncate_line("abcdefghijklmnopqrstuvwxyz", 20)
+            assert.are.equal("abcdefg…opqrstuvwxyz", out)
+            assert.are.equal(20, vim.fn.strdisplaywidth(out))
+            local _, count = out:gsub("…", "")
+            assert.are.equal(1, count, "exactly one ellipsis")
+        end)
+
+        it("is UTF-8 safe for wide-character lines", function()
+            local line = string.rep("中", 10) -- 20 display columns
+            local out = Tools.truncate_line(line, 11)
+            assert.is_true(vim.fn.strdisplaywidth(out) <= 11, "fits the display budget")
+            assert.is_nil(out:find("\239\191\189", 1, true), "no replacement character")
+            assert.are.equal("…" .. string.rep("中", 5), out)
+        end)
     end)
 
     describe("edit / write diffs stay visible", function()

@@ -2054,6 +2054,13 @@ function Chat:set_replaying(replaying)
     end
 end
 
+--- Revive the tail grouped run as the live open run after a live view rebuild
+--- replayed an in-flight tool call. Returns true when a run was revived.
+---@return boolean
+function Chat:revive_inflight_run()
+    return self._history:revive_inflight_run()
+end
+
 ---@param timestamp? number
 ---@param start_time? number Session run clock; keeps elapsed continuous across view-switch restore.
 function Chat:on_agent_start(timestamp, start_time)

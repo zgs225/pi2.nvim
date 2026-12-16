@@ -242,13 +242,13 @@ first.  · 12s · 58 tok/s
   rather than separate runs:
 
   ```
-  ▸ 󰟶 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
-    ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+  ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+     󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
     󰏫 edit  src/auth.ts  +4 -2
   ```
 
-  Fold glyph in `PiToolBorder`, then the thinking label and the run's parts in
-  `PiToolHeader`: `N steps` (thinking blocks + tool calls), the tool breakdown in
+  Fold glyph in `PiToolBorder`, then the run's parts in `PiToolHeader`: `N steps`
+  (thinking blocks + tool calls), the tool breakdown in
   first-appearance order with repeats counted (`2 reads, grep`), the thought count
   (`1 thought` / `2 thoughts`), the run's own wall time (`320ms` / `1.2s`) and
   `N failed`. A live run measures monotonic wall time from its first member's start
@@ -264,10 +264,28 @@ first.  · 12s · 58 tok/s
   rows uniform. No new colours: the run row is a tool header that happens to count,
   not a fifth voice.
 - **What can be acted on is pinned.** Under the summary, one row per failed call
-  (`PiToolError`: the call, then the result's first actionable line) and per
-  `edit` / `write` (`PiToolHeader` name, `PiToolCall` path and `+N -M` diffstat) —
-  those are the rows a reader comes back for. A successful `read`, a passing
-  `bash` and a thought are worth no row at all.
+  (`  <labels.tool_failure> <icon> <tool>  <input summary> — <why>`, single
+  ` — ` without a detail; default failure glyph ``; a duplicate leading failure
+  mark `✗`/`✘`/`✕`/`×`/configured label is stripped from the reason; `edit` /
+  `write` details use the workspace-relative path; segmented highlight: glyph
+  `PiToolError`, icon/name `PiToolHeader`, gaps/` — ` `PiToolStatus`, detail and
+  reason `PiToolCall`) and a per-file ledger of successful `edit` / `write`
+  calls (one row per distinct file: `PiToolHeader` icon/verbs, `PiToolCall` path
+  and `+N -M` diffstat, optionally under a shared-directory header and capped by
+  `assistant_files_max` with a `⋯ +N more files` row, both `PiToolStatus`). All
+  pinned rows — failure rows, directory header, file rows and cap row — are
+  single-line width-fitted to `max(20, history-width - 1)` display columns:
+  paths middle-elide (directory header keeping its trailing `/`; file rows
+  keeping icon/verbs and the right-hand diffstat), the failure reason has
+  priority and middle-elides once while a long input detail is elided or dropped
+  at narrow widths (below a 16-column / 30% share), and a window resize re-fits
+  collapsed rows automatically without touching `<Tab>`, `gf` or copy state.
+  Those are the rows a reader comes back for. A successful `read`, a passing
+  `bash` and a thought are worth no row at all. When a failed member is expanded
+  its block footer carries the same stripped reason as one width-fitted line
+  (`   <reason>`, falling back to `error` / `rejected` / `aborted`; glyph
+  `PiToolError`, reason `PiToolCall`, line background `PiToolBody`); classic mode
+  and standalone breaker tools keep the old `   <status>` footer.
 - **`<Tab>` on the summary row or a pinned row swaps in the original member
   blocks** — thinking one-liners, tool blocks with their own thresholds — and
   swaps back to the pinned view byte for byte. On an expanded run, `<Tab>` on a
@@ -354,7 +372,9 @@ carried images shows a muted `PiMessageAttachments` line under its body.
 - Status and duration (`Took 1.2s`) render as header virtual text in
   `PiToolStatus` (Comment.fg, italic). On success the footer is a blank line —
   structure and breathing room, not a message; a failed tool puts its status on
-  the footer in `PiToolError`.
+  the footer in `PiToolError` (a failed member expanded inside a grouped run
+  shows the failure reason instead, segmented with `PiToolError` glyph and
+  `PiToolCall` reason on `PiToolBody`).
 
 ### 5.2 Body
 
@@ -369,10 +389,11 @@ carried images shows a muted `PiMessageAttachments` line under its body.
   (Comment.fg, italic). Thresholds are per renderer (`input_visible` /
   `output_visible`); `todo_write`, `edit` and `write` set `always_expanded` and
   never fold (§5.4).
-- Inside a collapsed run (§4.3) a block has no rows of its own: a failed call or an
-  `edit` / `write` contributes one pinned line, everything else contributes only to
-  the summary's counts. Expanding the run restores each block with the thresholds
-  above.
+- Inside a collapsed run (§4.3) a block has no rows of its own: failed calls keep
+  one pinned line each, successful `edit` / `write` calls aggregate into one
+  per-file ledger row, and everything else contributes only to the summary's
+  counts. Pinned rows are width-fitted to the history column and re-fit on
+  resize. Expanding the run restores each block with the thresholds above.
 - ANSI SGR in tool output is converted to real highlights (`PiAnsi*`) at priority
   300, above `PiToolOutput`/`PiBashOutput` (200) and treesitter. Escape bytes
   never reach the buffer.

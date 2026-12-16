@@ -946,7 +946,7 @@ Tool blocks print the paths they touch, and agent prose often references files. 
 pi.goto_file_under_cursor() -- returns true when a file was opened
 ```
 
-It recognizes a bare path (the tool body lines contain the path — shortened as described in [Path display](#path-display)), an `@path` mention with an optional `#L<line>`, a `path:line` suffix, and the full-output temp path in a bash truncation notice (`Output truncated. Full output: /tmp/…`), and jumps to the indicated line when present. Inside a tool block the real path comes from the tool call's own arguments, so it resolves even when the rendered line shows only a file name; relative paths are resolved against the session cwd first and then against Neovim's cwd. Lines that don't resolve to a real file are ignored. When the tab already has a real code window beside the chat — the split layout, `layout.side.full_tab = "never"`, or a tab where a file was already open — that window is reused; `winfixbuf`-pinned windows (π panels, the sessions list, anything you or another plugin pinned) are skipped, and otherwise the file opens in a new tab.
+It recognizes a bare path (the tool body lines contain the path — shortened as described in [Path display](#path-display)), an `@path` mention with an optional `#L<line>`, a `path:line` suffix, and the full-output temp path in a bash truncation notice (`Output truncated. Full output: /tmp/…`), and jumps to the indicated line when present. Inside a tool block the real path comes from the tool call's own arguments, so it resolves even when the rendered line shows only a file name; relative paths are resolved against the session cwd first and then against Neovim's cwd. Lines that don't resolve to a real file are ignored. In a collapsed grouped run, a pinned file row also carries its real path (even when the ledger shows only the shortened tail), so `gf` opens it; the directory header, the `⋯ +N more files` cap row and failure rows are not files and do nothing. When the tab already has a real code window beside the chat — the split layout, `layout.side.full_tab = "never"`, or a tab where a file was already open — that window is reused; `winfixbuf`-pinned windows (π panels, the sessions list, anything you or another plugin pinned) are skipped, and otherwise the file opens in a new tab.
 
 `gf` is bound to this on the history buffer by default, so once you move into the history (e.g. `<C-g>h`) you can just `gf` on a path to jump to it. The file tab is a normal tab: edit in it if you like, `:q` closes it, and `gt` / `gT` go back to the agent's tab, which keeps running while you were away.
 
@@ -974,7 +974,7 @@ By default π² draws a turn **quietly**: the assistant is labelled once, and a 
  󰚩 Jul 24, 21:41
 
 ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
-  ✗ 󰆍 bash  bun test tests/auth_spec.lua — ✗ rejects an expired token
+   󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
   󰏫 edit  src/auth.ts  +4 -2
 
 Both tests pass now. The middleware rejects expired refresh tokens with a 401.
@@ -1004,14 +1004,35 @@ The summary row itself is the fold glyph plus those parts (`▸ 4 steps · 2 bas
 - The spinner sits inline on the summary row after its fold glyph (`▸ ⠋ 4 steps…`) and advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers; the activity rows themselves carry no spinner. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
 - Rows are capped to the window width and shortened with `…` — a tool's detail from its head, the thinking preview from its tail — so a narrow window truncates where it still reads instead of clipping at the edge. The width budget uses `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or more cells wider than the window, and since virtual lines do not wrap its tail (elapsed time / ` (+N)`) may clip.
 
-Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and the summary spinner and restores the static summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row or a thinking icon on the summary row. The activity row is drawn as virtual lines and the spinner as inline virtual text, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
+Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and the summary spinner and restores the static summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row or a thinking icon on the summary row. Reattaching a live view (for example switching to a sub-session view and back while a run is in flight) rebuilds the chat from the transcript without losing the in-flight run: an unfinished tail run is revived from the replayed transcript, so its spinner, activity row and elapsed clock continue and the call's later end lands on that same run. The activity row is drawn as virtual lines and the spinner as inline virtual text, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
 
 ### Pinned rows
 
-What a reader can act on is never folded away. Each failed call and each `edit` / `write` keeps one row under the summary while the run is collapsed:
+What a reader can act on is never folded away. While the run is collapsed its inner rows are the failures first, then a per-file ledger of the files it changed, then a blank line:
 
-- A failed call reads `✗ <icon> <tool>  <input summary> — <why>`, where the reason is the result's first line that looks like a failure (`✗`, `fail`, `error`, `expected`, `received`, `not found`, `no such file`, `denied`) or, if none does, its first line — cut at 120 columns. A missing `edit` match or a failing test suite says what went wrong without opening anything.
-- An `edit` reads `<icon> edit  <path>  +4 -2`, the diffstat summed over every replacement; a `write` reads `<icon> write  <path>  +12 lines`.
+- A failed call keeps one row of its own, in call order: `  <failure-label> <icon> <tool>  <input summary> — <why>`, with the single ` — ` when there is no detail. The default failure label is `` (`labels.tool_failure` in your config); a leading duplicate failure mark in the reason (`✗`, `✘`, `✕`, `×` or the configured label) is stripped, so a result line `✗ rejects an expired token` renders as `rejects an expired token`. `edit` / `write` details use the workspace-relative path. The reason is the result's first line that looks like a failure (`✗`, `fail`, `error`, `expected`, `received`, `not found`, `no such file`, `denied`) or, if none does, its first line (target 120 display columns); a failed result with no text falls back to its status (`error`, `rejected` or `aborted`). Failure rows are never merged, never capped and never contribute to the ledger: a missing `edit` match or a failing test suite says what went wrong without opening anything and creates no file row. The row is highlighted in segments: failure glyph `PiToolError`, icon/name `PiToolHeader`, gaps and ` — ` `PiToolStatus`, detail and reason `PiToolCall`.
+- The ledger has one row per **distinct file** the run changed successfully, in first-appearance order, summing every `edit` and `write` to that file: `<icon> <verbs>  <path>  <stat>`. `verbs` uses the summary's vocabulary (`write, 2 edits`; the icon is the file's last contributing verb), and `stat` sums added and removed lines — a `write` counts its content lines as added, a file that was only written reads `+N lines`, and a file with any `edit` reads `+A -R` (or `+A` when nothing was removed). A failed call, a no-op `edit` and an empty `write` contribute nothing and create no row.
+- Paths are workspace-relative; a file under your home but outside the workspace shows as `~/…`, and one outside home stays absolute. When two or more files share a directory, the longest common directory is factored into one header row (`  󰉋 <dir>/`) and the file rows sit one level deeper, showing only the tail (`types.ts`, `descriptors/location.ts`).
+- **Every pinned row is one line fitted to the history column** within a display-column budget of `max(20, window-width - 1)` (measured with `strdisplaywidth`, UTF-8 safe): failure rows, the directory header, file rows and the cap row all stay on one buffer row instead of soft-wrapping. A long directory path is middle-elided preserving its trailing `/`; a file row keeps its icon/verbs head and right-hand diffstat intact while middle-eliding the path tail (so the file name stays visible). On a failure row the reason has priority and is middle-elided with a single `…`; the input detail is elided or, at narrow widths (below a 16-column detail share / 30% of the free space), dropped entirely so the reason keeps the row. A window resize (or showing the history in a newly sized window) re-fits collapsed pinned rows automatically without changing `<Tab>`, `gf` or copy state.
+- `assistant_files_max` (default `10`) caps the file rows; the rest collapse into one `  ⋯ +N more files` row (also width-fitted). `0` shows every file; failure rows are never capped.
+- `gf` on a file row opens that file — the row keeps the real path internally, so shortening or elision cannot break it. On the directory header, the cap row and failure rows `gf` does nothing: they are not files.
+
+When a failed call is expanded inside the run, its block footer shows the same failure reason as a single width-fitted line (`  <reason>`, reason stripped of a duplicate leading failure mark, falling back to `error` / `rejected` / `aborted`), with the failure glyph in `PiToolError`, the reason in `PiToolCall` and the block background in `PiToolBody`. `assistant_render = "classic"` (and standalone breaker tools such as `ask` / `todo_write`) keep the classic `  <status>` footer. `<Tab>` on any pinned row still expands the run; replay/resume, abort and the live activity row are unchanged. File rows use `PiToolHeader` / `PiToolCall`, and the directory header and cap row use `PiToolStatus` — no new groups.
+
+A run of 20 calls across 8 files collapses to:
+
+```
+▸ 20 steps · 8 writes, 12 edits · 614ms
+  󰉋 apps/web-antd/src/views/intelligent-qa/utils/qa-tool-renderers/
+    󰏫 write, 2 edits  types.ts  +80 -10
+    󰏫 write, 3 edits  format.ts  +358 -18
+    󰏫 write, 2 edits  phase.ts  +95 -9
+    󰏫 write, edit  descriptors/location-view.ts  +250 -5
+    󰏫 write, 2 edits  descriptors/location.ts  +161 -9
+    󰏫 write, edit  descriptors/index.ts  +3 -2
+    󰏫 write, edit  registry.ts  +108 -1
+    󰆓 write  index.ts  +3 lines
+```
 
 A successful `read`, a passing `bash` and a thought get no row at all: the summary already counts them.
 
@@ -1039,7 +1060,7 @@ Tool calls of one assistant message run concurrently by default and render as th
   lua/pi/init.lua:42: foo = 1
 ```
 
-Successful tool calls end silently (a blank breathing line); only errors print a status footer. The labels come from `labels.tool`, `labels.tool_failure` in your config. A spinner animates on the header row while the tool is running. On pi 1.1.0 and newer, a completed tool also shows how long it ran next to its status — `Took 1.2s`, or `Took 234ms` below one second; older pi versions (and legacy session records) carry no duration field and render exactly as before.
+Successful tool calls end silently (a blank breathing line); only errors print a footer. In classic mode (and for standalone breaker tools such as `ask` / `todo_write`) that footer is the status line `  <status>`; a failed member expanded inside a grouped run instead carries its failure reason (`  <reason>`, the same width-fitted reason as its pinned row, falling back to the status when there is no text). The labels come from `labels.tool`, `labels.tool_failure` in your config (the default failure label is ``). A spinner animates on the header row while the tool is running. On pi 1.1.0 and newer, a completed tool also shows how long it ran next to its status — `Took 1.2s`, or `Took 234ms` below one second; older pi versions (and legacy session records) carry no duration field and render exactly as before.
 
 ### Inline vs full blocks
 
