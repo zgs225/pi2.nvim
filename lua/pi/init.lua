@@ -997,11 +997,13 @@ function M.toggle_debug()
 end
 
 --- Show a session's stats dashboard (:PiSessionStats, `s` in the sessions
---- overview): identity, message counts, token usage (with cache split),
---- per-model cost breakdown (via get_entries, port of the TUI's
---- getUsageCostBreakdown), cache re-billed waste, extension-recorded usage
---- (custom entries, e.g. vision input-hook calls, in a separate Extensions
---- section), and context-window usage with a threshold-colored bar.
+--- overview): identity (display title from get_state's sessionName, falling
+--- back to the first user message and "(unnamed)"), message counts, token
+--- usage (with cache split), per-model cost breakdown (via get_entries, port
+--- of the TUI's getUsageCostBreakdown), cache re-billed waste,
+--- extension-recorded usage (custom entries, e.g. vision input-hook calls, in
+--- a separate Extensions section), and context-window usage with a
+--- threshold-colored bar.
 --- Silent no-op without an active session (or when the given session's
 --- process is not running); a failed get_entries degrades to the
 --- session-stats-only view.
@@ -1023,12 +1025,26 @@ function M.session_stats(session)
     local breakdown ---@type pi.StatsCostEntry[]?
     local cache_waste ---@type pi.StatsCacheWaste?
     local extension_usage ---@type pi.StatsExtensionUsage[]?
+    --- Backend sessionName from get_state, or nil when unset.
+    local session_name ---@type string?
+    --- First user message fallback from get_entries.
+    local first_message ---@type string?
+    --- True once get_state has answered (or could not be sent), so the dialog
+    --- never waits forever on a missing/failed title response.
+    local title_ready = false
 
     local function try_show()
-        if stats == nil or breakdown == nil or cache_waste == nil or extension_usage == nil then
+        if stats == nil or breakdown == nil or cache_waste == nil or extension_usage == nil or not title_ready then
             return
         end
-        local rendered = Stats.render_stats(stats, breakdown, cache_waste, extension_usage)
+        local title = session_name
+        if type(title) ~= "string" or title == "" then
+            title = first_message
+        end
+        if type(title) ~= "string" or title == "" then
+            title = "(unnamed)"
+        end
+        local rendered = Stats.render_stats(stats, breakdown, cache_waste, extension_usage, title)
         vim.schedule(function()
             Dialog.info({
                 title = "Pi Session Stats",
@@ -1036,6 +1052,21 @@ function M.session_stats(session)
                 highlights = rendered.highlights,
             })
         end)
+    end
+
+    -- The title lives in get_state (get_session_stats has no sessionName).
+    -- Failure or an unset name degrades to the first-message fallback.
+    local name_sent = session.rpc:send({ type = "get_state" }, function(res)
+        vim.schedule(function()
+            local data = res.success and res.data or nil
+            local name = type(data) == "table" and data.sessionName or nil
+            session_name = type(name) == "string" and name ~= "" and name or nil
+            title_ready = true
+            try_show()
+        end)
+    end)
+    if not name_sent then
+        title_ready = true
     end
 
     session.rpc:send({ type = "get_session_stats" }, function(res)
@@ -1055,6 +1086,7 @@ function M.session_stats(session)
             breakdown = Stats.get_usage_cost_breakdown(entries)
             cache_waste = Stats.compute_cache_waste(entries)
             extension_usage = Stats.get_extension_usage(entries)
+            first_message = Stats.first_user_message(entries)
             try_show()
         end)
     end)

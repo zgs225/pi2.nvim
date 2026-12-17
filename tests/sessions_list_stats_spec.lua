@@ -157,6 +157,7 @@ describe("session list stats key", function()
             assert.is_truthy(vim.tbl_contains(s.sent, "get_entries"))
 
             local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+            assert.is_truthy(text:find("Title stats session", 1, true), "session title shown")
             assert.is_truthy(text:find("ID    s1", 1, true), "session id shown")
             assert.is_truthy(text:find("Messages", 1, true), "messages section shown")
             assert.is_truthy(text:find("Cost", 1, true), "cost section shown")

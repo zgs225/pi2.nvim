@@ -756,12 +756,13 @@ Return shapes:
 
 ## Session stats (`:PiSessionStats`)
 
-`:PiSessionStats` opens a floating dashboard with the current session's numbers. The data comes from two RPC calls — `get_session_stats` (aggregates) and `get_entries` (the full entry list, used for the per-model cost breakdown) — so it works for any session state, including resumed ones.
+`:PiSessionStats` opens a floating dashboard with the current session's numbers. The data comes from three RPC calls — `get_session_stats` (aggregates), `get_entries` (the full entry list, used for the per-model cost breakdown) and `get_state` (the session display title, `sessionName`) — so it works for any session state, including resumed ones.
 
 Extension-side LLM calls that bypass the agent loop (the bundled vision extension's description calls) are reported through two channels. The `read`-tool path returns its usage on the tool result, which pi itself persists and counts — it lands in the Cost section as a `vision/<model>` row and it is part of the header total (pi's own footer and `/session` show it too). The Cost-section row also appends the image count (`vision/<model>  $0.011 ██████████ 100% · 1 image`), while the `Extensions` row shows the attached-images count. The attached-images path records a custom entry that pi never counts itself, so it appears below Cost in an `Extensions` section — `vision/<model>  $0.012 · 45.2k tokens · 3 calls · 5 images` — deliberately kept out of the header total so `Cost` stays exactly comparable to pi's `/session` panel. Sessions that predate this accounting simply have no such rows.
 
 ```
 ┌─ Pi Session Stats ────────────────────────────────┐
+│ Title Fix flaky tests                             │
 │ File  ~/.local/share/pi/sessions/abc123.jsonl     │
 │ ID    abc123                                      │
 │                                                   │
@@ -789,7 +790,7 @@ Extension-side LLM calls that bypass the agent loop (the bundled vision extensio
 
 Sections:
 
-- **Identity** — session file (truncated) and ID.
+- **Identity** — session display title (60 characters max; the backend `sessionName`, falling back to the first user message, then `(unnamed)`), session file (truncated) and ID.
 - **Messages** — user/assistant/tool call counts.
 - **Tokens** — input/output/total; when the provider reports cache activity, the prompt is split into `Cached` (with hit rate) and `Uncached` (including cache writes).
 - **Cost** — the total, plus a per-model breakdown: each assistant response is attributed to its actual `provider/responseModel` (so mid-session model switches show up), and tool results / compaction / branch summaries land in a shared `Tools/summaries` bucket. Bars are proportional to the total. When entries are unavailable (e.g. `get_entries` fails) the panel degrades to the aggregate view without the breakdown.
