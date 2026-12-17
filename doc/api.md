@@ -56,7 +56,7 @@ pi.tasks()                    -- toggle the background tasks panel (:PiTasks): t
                               -- background bash tasks reported by the bg-tasks
                               -- extension, with status and durations (see
                               -- doc/usage.md#background-tasks)
-pi.session_stats(session?)  -- show the stats dashboard for a session: identity, tokens, cost, cache
+pi.session_stats(session?)  -- show the stats dashboard for a session: identity (title, file, ID), tokens, cost, cache
                               -- waste, context: current tab's session by default; `s` in :PiSessions
                               -- shows the stats of the session under the cursor (:PiSessionStats)
 pi.diff_review(session?)      -- review the git diff of every file changed by a session (:PiDiff);

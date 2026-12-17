@@ -134,6 +134,40 @@ describe("stats.format_tokens", function()
     end)
 end)
 
+describe("stats.first_user_message", function()
+    it("extracts the first user message from string and text-part content", function()
+        local entries = {
+            entry("message", { message = { role = "assistant", content = "assistant text" } }),
+            entry("message", {
+                message = { role = "user", content = { { type = "text", text = "fix the tests\nplease" } } },
+            }),
+            entry("message", { message = { role = "user", content = "second" } }),
+        }
+        assert.are.equal("fix the tests please", Stats.first_user_message(entries))
+        assert.are.equal(
+            "plain text",
+            Stats.first_user_message({
+                entry("message", { message = { role = "user", content = "plain text" } }),
+            })
+        )
+    end)
+
+    it("returns nil when there is no non-empty user message", function()
+        assert.is_nil(Stats.first_user_message({}))
+        assert.is_nil(Stats.first_user_message({
+            entry("message", { message = { role = "user", content = { { type = "text", text = "   " } } } }),
+        }))
+    end)
+
+    it("truncates to 80 characters without splitting multibyte text", function()
+        local long = string.rep("中", 100)
+        local result = Stats.first_user_message({
+            entry("message", { message = { role = "user", content = long } }),
+        })
+        assert.are.equal(string.rep("中", 80), result)
+    end)
+end)
+
 describe("stats.get_usage_cost_breakdown", function()
     it("groups assistant messages by provider/responseModel", function()
         local entries = {
@@ -461,6 +495,44 @@ describe("stats.render_stats", function()
         assert.are.equal("  █████░░░░░░░░░░░  30.0%", lines[18])
     end)
 
+    it("renders the session title above the file and ID when given", function()
+        local rendered = Stats.render_stats(SAMPLE_STATS, SAMPLE_BREAKDOWN, {
+            missedTokens = 0,
+            missedCost = 0,
+            missCount = 0,
+        }, nil, "my session title")
+        assert.are.equal("  Title my session title", rendered.lines[1])
+        assert.are.equal("  File  /home/user/.local/share/pi/sessions/abc123.jsonl", rendered.lines[2])
+        assert.are.equal("  ID    abc123", rendered.lines[3])
+        assert.are.equal("Comment", rendered.highlights[1][1].hl)
+        assert.are.equal(0, rendered.highlights[1][1].start_col)
+        assert.are.equal(8, rendered.highlights[1][1].end_col)
+    end)
+
+    it("omits the title row when no title is given", function()
+        local rendered = Stats.render_stats(SAMPLE_STATS, SAMPLE_BREAKDOWN, {
+            missedTokens = 0,
+            missedCost = 0,
+            missCount = 0,
+        })
+        assert.are.equal("  File  /home/user/.local/share/pi/sessions/abc123.jsonl", rendered.lines[1])
+    end)
+
+    it("truncates a long title and flattens newlines", function()
+        local rendered = Stats.render_stats(SAMPLE_STATS, SAMPLE_BREAKDOWN, {
+            missedTokens = 0,
+            missedCost = 0,
+            missCount = 0,
+        }, nil, "line one\n" .. string.rep("x", 80))
+        assert.are.equal("  Title line one " .. string.rep("x", 50) .. "…", rendered.lines[1])
+        local cjk = Stats.render_stats(SAMPLE_STATS, SAMPLE_BREAKDOWN, {
+            missedTokens = 0,
+            missedCost = 0,
+            missCount = 0,
+        }, nil, string.rep("中", 70))
+        assert.are.equal("  Title " .. string.rep("中", 59) .. "…", cjk.lines[1])
+    end)
+
     it("highlights section headers, dims labels and colors bar fills", function()
         local rendered = Stats.render_stats(SAMPLE_STATS, SAMPLE_BREAKDOWN, {
             missedTokens = 0,
@@ -694,6 +766,9 @@ local function install_stub()
     responders.get_commands = function()
         return { type = "response", success = true, data = { commands = {} } }
     end
+    responders.get_state = function()
+        return { type = "response", success = true, data = { sessionName = "My Session" } }
+    end
     responders.get_session_stats = function()
         return { type = "response", success = true, data = SAMPLE_STATS }
     end
@@ -771,17 +846,71 @@ describe("session stats command", function()
             return #dialog_infos > 0
         end, "dialog was not rendered")
 
+        assert.is_not_nil(select(1, find_after(from, "get_state")))
         assert.is_not_nil(select(1, find_after(from, "get_session_stats")))
         assert.is_not_nil(select(1, find_after(from, "get_entries")))
 
         local opts = dialog_infos[1]
         assert.are.equal("Pi Session Stats", opts.title)
+        assert.is_not_nil(vim.tbl_contains(opts.lines, "  Title My Session"))
         assert.is_not_nil(vim.tbl_contains(opts.lines, "Cost  $0.450"))
         -- Breakdown rows come from the get_entries fixture: 0.03 of 0.45 = 7%.
         assert.is_not_nil(
             vim.tbl_contains(opts.lines, "  deepseek/deepseek-chat  $0.030 █░░░░░░░░░ 7%")
         )
         assert.is_not_nil(opts.highlights)
+    end)
+
+    it("falls back to the first user message when the backend has no session name", function()
+        responders.get_state = function()
+            return { type = "response", success = true, data = {} }
+        end
+        responders.get_entries = function()
+            return {
+                type = "response",
+                success = true,
+                data = {
+                    leafId = nil,
+                    entries = {
+                        entry("message", {
+                            message = { role = "user", content = { { type = "text", text = "hello title" } } },
+                        }),
+                    },
+                },
+            }
+        end
+        local session = Sessions.get_or_create()
+        assert.is_not_nil(session)
+        wait_or_fail(function()
+            return #sent > 0
+        end, "initial get_commands was not sent")
+
+        Pi.session_stats()
+        wait_or_fail(function()
+            return #dialog_infos > 0
+        end, "dialog was not rendered")
+
+        assert.is_not_nil(vim.tbl_contains(dialog_infos[1].lines, "  Title hello title"))
+    end)
+
+    it("still opens the dialog with (unnamed) when get_state fails", function()
+        responders.get_state = function()
+            return { type = "response", success = false, error = "boom" }
+        end
+        local session = Sessions.get_or_create()
+        assert.is_not_nil(session)
+        wait_or_fail(function()
+            return #sent > 0
+        end, "initial get_commands was not sent")
+
+        Pi.session_stats()
+        wait_or_fail(function()
+            return #dialog_infos > 0
+        end, "dialog was not rendered")
+
+        local opts = dialog_infos[1]
+        assert.is_not_nil(vim.tbl_contains(opts.lines, "  Title (unnamed)"))
+        assert.are.equal(0, #notes)
     end)
 
     it("degrades to a stats-only view when get_entries fails", function()

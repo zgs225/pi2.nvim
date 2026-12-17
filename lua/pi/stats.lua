@@ -326,6 +326,8 @@ local CONTEXT_ERROR = 90
 local MAX_KEY_WIDTH = 36
 --- Longest session file path shown before truncation.
 local MAX_PATH_WIDTH = 48
+--- Longest session title shown before truncation (characters, not bytes).
+local MAX_TITLE_CHARS = 60
 
 local BAR_FILLED = "█"
 local BAR_EMPTY = "░"
@@ -354,6 +356,57 @@ local function truncate(text, width)
     return text:sub(1, width - #ELLIPSIS) .. ELLIPSIS
 end
 
+--- Truncate a string to a maximum character count, adding an ellipsis. Uses
+--- vim.strcharpart so a multibyte title is never split mid-character.
+---@param text string
+---@param max_chars integer
+---@return string
+local function truncate_chars(text, max_chars)
+    if vim.fn.strchars(text) <= max_chars then
+        return text
+    end
+    if max_chars <= #ELLIPSIS then
+        return ELLIPSIS
+    end
+    return vim.fn.strcharpart(text, 0, max_chars - 1) .. ELLIPSIS
+end
+
+--- First user message text from the session's entry list, flattened to one
+--- line and truncated to the same shape as the sessions list's fallback name
+--- (pi.sessions.history.parse): used as the display title when the backend has
+--- no sessionName set yet.
+---@param entries table[] SessionEntry list from the RPC get_entries response
+---@return string?
+function M.first_user_message(entries)
+    for _, entry in ipairs(entries or {}) do
+        local msg = entry.type == "message" and entry.message or nil
+        if type(msg) == "table" and msg.role == "user" then
+            local content = msg.content
+            local text
+            if type(content) == "string" then
+                text = content
+            elseif type(content) == "table" then
+                for _, part in ipairs(content) do
+                    if type(part) == "table" and part.type == "text" then
+                        text = part.text or ""
+                        break
+                    end
+                end
+            end
+            if type(text) == "string" then
+                text = text:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+                if vim.fn.strchars(text) > 80 then
+                    text = vim.fn.strcharpart(text, 0, 80)
+                end
+                if text ~= "" then
+                    return text
+                end
+            end
+        end
+    end
+    return nil
+end
+
 --- Build the :PiSessionStats dashboard: lines plus per-line highlight ranges
 --- (row -> { start_col, end_col, hl }[], 0-based columns, end exclusive).
 --- Rows are 0-based so they map directly onto the buffer for
@@ -362,8 +415,9 @@ end
 ---@param breakdown pi.StatsCostEntry[] cost breakdown (empty when unavailable)
 ---@param cache_waste pi.StatsCacheWaste cache waste totals (all zeros when unavailable)
 ---@param extension_usage? pi.StatsExtensionUsage[] extension-recorded usage (nil/empty = no section)
+---@param title? string session display title (omitted when nil/empty)
 ---@return pi.StatsRender
-function M.render_stats(stats, breakdown, cache_waste, extension_usage)
+function M.render_stats(stats, breakdown, cache_waste, extension_usage, title)
     local lines = {}
     local highlights = {}
     extension_usage = extension_usage or {}
@@ -389,6 +443,12 @@ function M.render_stats(stats, breakdown, cache_waste, extension_usage)
     end
 
     -- Identity
+    if type(title) == "string" and title ~= "" then
+        local flat = title:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if flat ~= "" then
+            label_value("Title ", truncate_chars(flat, MAX_TITLE_CHARS))
+        end
+    end
     if stats.sessionFile then
         label_value("File  ", truncate(stats.sessionFile, MAX_PATH_WIDTH))
     end
