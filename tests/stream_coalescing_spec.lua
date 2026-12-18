@@ -83,7 +83,7 @@ describe("stream coalescing", function()
         end, 5)
         local text = text_of(buf)
         assert.is_true(text:find("chunk%-1 ", 1) ~= nil, "first chunk present")
-        assert.is_true(text:find("chunk%-200 ", 1) ~= nil, "last chunk present")
+        assert.is_true(text:find("chunk%-200", 1) ~= nil, "last chunk present")
         -- in-order: chunk-7 must appear before chunk-42
         local a = text:find("chunk%-7 ")
         local b = text:find("chunk%-42 ")

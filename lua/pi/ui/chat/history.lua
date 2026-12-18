@@ -19,6 +19,7 @@
 ---@field _spinner_index integer
 ---@field _spinner_timer uv.uv_timer_t?
 ---@field _agent_text_chunks string[]?
+---@field _prose_tail? string
 ---@field _first_delta boolean
 ---@field _agent_start_time number?
 ---@field _show_thinking boolean
@@ -2125,6 +2126,7 @@ end
 ---@param opts? { replay?: boolean }
 ---@return pi.HistoryRun
 function History:_run_open(opts)
+    self:_drop_prose_tail()
     local open = self._run
     if open and not open.sealed then
         return open
@@ -3083,6 +3085,11 @@ function History:_text_follows_block_tail()
     return self:_text_follows_block_tail_at(self:_content_end_row())
 end
 
+--- Discard any withheld trailing whitespace from the current assistant stream.
+function History:_drop_prose_tail()
+    self._prose_tail = nil
+end
+
 ---@param delta string
 ---@param row integer? insertion row (nil = append at the buffer end)
 function History:_render_stream_text(delta, row)
@@ -3095,6 +3102,29 @@ function History:_render_stream_text(delta, row)
         if delta == "" then
             return
         end
+    end
+    -- Hold the trailing ASCII whitespace of streamed prose until the next
+    -- visible characters arrive. Inside a message it becomes the paragraph
+    -- break before the next text; at a turn or structural boundary it is
+    -- discarded, so assistant text trimmed like the TUI's content.text.trim()
+    -- never leaves extra blank rows before a following tool/group block.
+    local work = (self._prose_tail or "") .. delta
+    local cut = #work
+    while cut > 0 do
+        local ch = work:sub(cut, cut)
+        if ch ~= " " and ch ~= "\t" and ch ~= "\r" and ch ~= "\n" and ch ~= "\f" and ch ~= "\v" then
+            break
+        end
+        cut = cut - 1
+    end
+    local body = work:sub(1, cut)
+    local tail = work:sub(cut + 1)
+    self._prose_tail = (tail ~= "" and tail) or nil
+    if body == "" then
+        if self._agent_text_chunks then
+            self._agent_text_chunks[#self._agent_text_chunks + 1] = delta
+        end
+        return
     end
     -- Grouped render: prose ends the run in front of it.
     local sealed_run
@@ -3111,18 +3141,17 @@ function History:_render_stream_text(delta, row)
     -- blocks the hint can still be true when the adjacent row is already plain
     -- text (or a row the block no longer owns), and splicing a newline into
     -- text would show as a stray blank. Both conditions must hold.
+    local breathes = false
     if self._needs_breathing_line then
         self._needs_breathing_line = false
         local check_row = row and (row - 1) or self:_content_end_row()
         if self:_text_follows_block_tail_at(check_row) then
-            delta = "\n" .. delta
+            body = "\n" .. body
+            breathes = true
         end
     end
     if self._agent_text_chunks then
-        self._agent_text_chunks[#self._agent_text_chunks + 1] = delta
-    end
-    if delta == "" then
-        return
+        self._agent_text_chunks[#self._agent_text_chunks + 1] = (breathes and "\n" or "") .. delta
     end
     local grouped = self:_grouped()
     local append = row == nil or row >= self:_content_end_row() + 1
@@ -3131,15 +3160,15 @@ function History:_render_stream_text(delta, row)
         anchor = append and vim.api.nvim_buf_line_count(self._buf) or row
     end
     if append then
-        self:_append_text(delta)
+        self:_append_text(body)
     elseif row then
-        self:_insert_stream_text_at(row, delta)
+        self:_insert_stream_text_at(row, body)
     end
     if grouped and anchor then
         -- Grouped mode: a label-less segment opens at its first content row.
         -- A delta that starts with a newline lands on the row below the anchor
         -- (append: the pre-append line count); otherwise it joins the line above.
-        local landing = delta:sub(1, 1) == "\n" and anchor or math.max(0, anchor - 1)
+        local landing = body:sub(1, 1) == "\n" and anchor or math.max(0, anchor - 1)
         self:_open_agent_segment(landing)
         if not self._agent_text_start_row then
             self._agent_text_start_row = landing
@@ -4175,6 +4204,7 @@ function History:add_user_message(msg, timestamp, image_count, queue_type)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
@@ -4462,6 +4492,7 @@ function History:on_agent_start(timestamp)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land stragglers from the previous turn in order
+        self:_drop_prose_tail()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
@@ -4570,6 +4601,7 @@ function History:on_agent_end(done_verb, opts)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land the final streamed text before turn close
+        self:_drop_prose_tail()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
@@ -4701,6 +4733,7 @@ function History:on_error(error_message, opts)
             return
         end
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         -- Grouped render: an error/system block ends the open run.
         if self:_grouped() then
             self:_run_seal()
@@ -5364,6 +5397,7 @@ function History:append_compaction_summary(summary, tokens_before, meta)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         self:_append_compaction_summary(summary, tokens_before, meta)
     end)
 end
@@ -5453,6 +5487,7 @@ function History:on_system_error(error_message, opts)
             return
         end
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         local timestamp = now_ms()
         if self:_grouped() then
             self:_run_seal()
@@ -5507,6 +5542,7 @@ function History:append_custom_block(block)
             return
         end
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         if self:_grouped() then
             self:_run_seal()
         end
@@ -5554,6 +5590,7 @@ function History:append_system_note(chunks)
             return
         end
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         if not chunks or #chunks == 0 then
             return
         end
@@ -5604,6 +5641,7 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before the block
+        self:_drop_prose_tail()
         if type(tool_call_id) == "string" then
             self._tool_start_pending[tool_call_id] = nil
         end
@@ -5717,6 +5755,7 @@ end
 ---@param seq integer emission sequence of this block
 ---@param defer_tools_sync? boolean skip the busy-model update until the caller finishes a synthesized end
 function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, defer_tools_sync)
+    self:_drop_prose_tail()
     self:_begin_conversation_content()
     self._needs_separator = false
     self._needs_breathing_line = false
@@ -7081,6 +7120,7 @@ function History:on_bash_start(id, command, exclude_from_context)
         -- Land pending text before the block. Queued output survives: it
         -- drains after the block exists (below), while the flag is still set.
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             self._bash_start_pending[id] = nil
             return
@@ -7441,6 +7481,7 @@ function History:on_thinking_start(opts)
         end
         -- Land pending text before anchoring the block relative to the last line.
         self:_pop_text_batch()
+        self:_drop_prose_tail()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             self._pending_thinking[gen] = nil
             return
@@ -8115,6 +8156,7 @@ function History:clear()
     self._runs = {}
     self._active_thinking_run = nil
     self._agent_text_chunks = nil
+    self._prose_tail = nil
     self._current_turn_first_agent_response_extmark_id = nil
     self._current_turn_last_agent_response_extmark_id = nil
     self._turn_anchors = {}
