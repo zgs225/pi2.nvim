@@ -8,6 +8,9 @@
 --- buffer that inherited pi's options via a multi-option fingerprint, and
 --- reset them to the captured defaults. Windows showing any pi buffer
 --- (filetype "pi-*") are exempt: the pi panels configure their own options.
+--- Floating windows are also exempt from the full reset because plugins (such
+--- as Telescope) manage their own window options and winhighlight; only
+--- leaked Pi* winhighlight entries inherited from a pi float are stripped.
 
 local M = {}
 
@@ -60,6 +63,42 @@ local function has_pi_fingerprint(win)
         and not vim.wo[win].cursorline
 end
 
+--- Whether a window is a floating window.
+---@param win integer
+---@return boolean
+local function is_floating_win(win)
+    local ok, cfg = pcall(vim.api.nvim_win_get_config, win)
+    return ok and type(cfg) == "table" and (cfg.relative or "") ~= ""
+end
+
+--- Strip pi-owned highlight mappings (`*:Pi<Upper>...`) from a `winhighlight`
+--- string while preserving any non-pi mappings (such as Telescope's
+--- `Normal:TelescopePromptNormal` or `style = "minimal"`'s `EndOfBuffer:`).
+---@param winhl string
+---@return string cleaned
+---@return boolean changed
+local function strip_pi_winhighlight(winhl)
+    if winhl == "" then
+        return winhl, false
+    end
+    local kept = {}
+    local changed = false
+    for _, entry in ipairs(vim.split(winhl, ",", { plain = true, trimempty = true })) do
+        if entry:match(":Pi%u") then
+            changed = true
+        else
+            kept[#kept + 1] = entry
+        end
+    end
+    if not changed then
+        return winhl, false
+    end
+    if #kept == 0 then
+        return user_defaults.winhighlight or "", true
+    end
+    return table.concat(kept, ","), true
+end
+
 --- Capture user defaults and set up the BufEnter autocmd. Must be called
 --- once during plugin setup, before any pi windows are opened.
 function M.setup()
@@ -74,6 +113,13 @@ function M.setup()
             end
             local win = vim.api.nvim_get_current_win()
             if not has_pi_fingerprint(win) then
+                return
+            end
+            if is_floating_win(win) then
+                local cleaned, changed = strip_pi_winhighlight(vim.wo[win].winhighlight)
+                if changed then
+                    pcall(vim.api.nvim_set_option_value, "winhighlight", cleaned, { win = win })
+                end
                 return
             end
             for name, default in pairs(user_defaults) do

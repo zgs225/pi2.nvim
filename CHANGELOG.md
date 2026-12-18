@@ -6,6 +6,9 @@
 
 - **FIXED:** extension injection order in `lua/pi/cli.lua` — on pi v1.10 a `before_agent_start` handler that returns `{ systemPrompt }` (vision, todo, subagent/subagent-child) causes pi to discard later handlers' structured `systemPromptOptions` modifications, so with the previous order the `search-tools` / `parallel-tools` guidelines never reached the model request. Structured prompt-modification extensions (`search-tools`, `parallel-tools`, `progress-updates`) are now injected before the force-`systemPrompt` extensions (`vision`, `todo`, `subagent`/`subagent-child`) while keeping `bg-tasks` ahead of `search-tools`; `tests/progress_updates_prompt_spec.lua` pins the ordering and `make e2e-progress-updates` asserts every production prompt rule reaches the wire.
 
+- **FIXED:** window-option isolation (`lua/pi/ui/winfix.lua`) no longer resets floating windows to global editor defaults on `BufEnter` when opened from a `pi` window (which wiped `winhighlight` on Telescope's prompt window and caused it to fall back to `NormalFloat`'s background). Floating windows now skip the full option reset and only strip leaked `Pi*` mappings from `winhighlight`, preserving plugin-defined highlights and `style = "minimal"` mappings. Covered by `tests/winfix_spec.lua`.
+
+
 - **FIXED:** pre-execution diff review (`lua/pi/ui/diff.lua`) left the reviewed file's buffer behind after closing when the plugin itself opened it (for example, temporary files in `/tmp` written by the agent). Teardown (`accept`, `reject`, timeout, and manual `:tabclose`) now deletes `before_buf` only when it did not exist before the review opened, is unmodified, and is no longer displayed in any window; pre-existing buffers (active, hidden, or unloaded) are never deleted and have their prior `buflisted` and loaded state restored when no window displays them. Covered by `tests/diff_close_spec.lua`.
 
 ## 2026-12-17
