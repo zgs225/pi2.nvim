@@ -458,11 +458,21 @@ function M.open(payload, callback, opts)
     local review = { prev_diffopt = prev_diffopt, last_diffopt = vim.go.diffopt, prev_tab = prev_tab }
     active_review = review
 
+    ---@type table<integer, { listed: boolean, loaded: boolean }>
+    local existing_bufs = {}
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        existing_bufs[b] = {
+            listed = vim.bo[b].buflisted,
+            loaded = vim.api.nvim_buf_is_loaded(b),
+        }
+    end
+
     -- Open the real file directly rather than leaving an unnamed tabnew buffer behind.
     vim.cmd("tabedit " .. vim.fn.fnameescape(path))
     local review_tab = vim.api.nvim_get_current_tabpage()
     local left_win = vim.api.nvim_get_current_win()
     local before_buf = vim.api.nvim_win_get_buf(left_win)
+    local prev_before_state = existing_bufs[before_buf]
     local ft = vim.bo[before_buf].filetype
     local prev_modifiable = vim.bo[before_buf].modifiable
     local prev_readonly = vim.bo[before_buf].readonly
@@ -1313,6 +1323,27 @@ function M.open(payload, callback, opts)
         end
     end
 
+    local function cleanup_before_buf()
+        if not vim.api.nvim_buf_is_valid(before_buf) then
+            return
+        end
+        if #vim.fn.win_findbuf(before_buf) > 0 then
+            return
+        end
+        if prev_before_state == nil then
+            if not vim.bo[before_buf].modified then
+                pcall(vim.api.nvim_buf_delete, before_buf, { force = true })
+            end
+            return
+        end
+        if not prev_before_state.listed then
+            vim.bo[before_buf].buflisted = false
+        end
+        if not prev_before_state.loaded and not vim.bo[before_buf].modified then
+            pcall(vim.api.nvim_buf_delete, before_buf, { unload = true })
+        end
+    end
+
     local function close_review_tab()
         local current_before = vim.api.nvim_get_current_tabpage()
         local was_on_review = current_before == review_tab
@@ -1342,6 +1373,7 @@ function M.open(payload, callback, opts)
         if vim.api.nvim_tabpage_is_valid(restore_tab) and vim.api.nvim_get_current_tabpage() ~= restore_tab then
             vim.api.nvim_set_current_tabpage(restore_tab)
         end
+        cleanup_before_buf()
         local session = require("pi.sessions.manager").get()
         if session then
             session.chat:ensure_shown_and_focus_prompt()
@@ -1361,6 +1393,7 @@ function M.open(payload, callback, opts)
                 if vim.api.nvim_buf_is_valid(after_buf) then
                     pcall(vim.api.nvim_buf_delete, after_buf, { force = true })
                 end
+                cleanup_before_buf()
             end)
             if responded then
                 return

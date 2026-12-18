@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-18
+
+- **FIXED:** pre-execution diff review (`lua/pi/ui/diff.lua`) left the reviewed file's buffer behind after closing when the plugin itself opened it (for example, temporary files in `/tmp` written by the agent). Teardown (`accept`, `reject`, timeout, and manual `:tabclose`) now deletes `before_buf` only when it did not exist before the review opened, is unmodified, and is no longer displayed in any window; pre-existing buffers (active, hidden, or unloaded) are never deleted and have their prior `buflisted` and loaded state restored when no window displays them. Covered by `tests/diff_close_spec.lua`.
+
 ## 2026-12-17
 
 - **ADDED:** `:PiSessionStats` / `s` in `:PiSessions` now shows the session's display title as the first Identity row (`Title …`). The stats payload has no title field, so the dashboard sends one extra `get_state` request in parallel with `get_session_stats` + `get_entries` and takes its `sessionName`; when that is unset or the request fails it falls back to the first user message from the entries (flattened, 80 characters, the same fallback the sessions list uses) and then `(unnamed)`, so the dialog never blocks on a missing title. Long titles are truncated to 60 characters without splitting multibyte text; `render_stats`'s new optional `title` parameter omits the row when nil, keeping existing callers unchanged. Covered by `tests/stats_spec.lua` and `tests/sessions_list_stats_spec.lua`; see [Usage → Session stats](doc/usage.md#session-stats-pisessionstats) and [Sessions → Sessions overview](doc/sessions.md#sessions-overview-pisessions).
