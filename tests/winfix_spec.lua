@@ -186,6 +186,110 @@ describe("pi.ui.winfix pi-filetype exemption", function()
         assert.equals("nvic", wo(win, "concealcursor"), "pi panel window must keep concealcursor")
         assert.is_true(wo(win, "winfixbuf"), "pi panel window must keep winfixbuf")
     end)
+
+    it("preserves third-party floating window winhighlight and options when opened from a pi window", function()
+        local pi_win = open_panel(Ft.prompt)
+        vim.api.nvim_set_current_win(pi_win)
+
+        -- Mirror plenary.popup / Telescope: open a float while focused in a pi
+        -- window, set its winhighlight, then enter it before filetype is set.
+        local float_buf = vim.api.nvim_create_buf(false, true)
+        panel_bufs[#panel_bufs + 1] = float_buf
+        local float_win = vim.api.nvim_open_win(float_buf, false, {
+            relative = "editor",
+            row = 1,
+            col = 1,
+            width = 30,
+            height = 3,
+        })
+        local expected_hl = "Normal:TelescopePromptNormal,EndOfBuffer:TelescopePromptNormal"
+        vim.wo[float_win].winhighlight = expected_hl
+        vim.api.nvim_set_current_win(float_win)
+
+        assert.equals(expected_hl, wo(float_win, "winhighlight"), "Telescope prompt winhighlight must not be cleared")
+        assert.is_false(wo(float_win, "number"), "floating window must not have global number forced on")
+    end)
+
+    it("strips leaked Pi* winhighlight on a third-party float without clobbering other options", function()
+        local pi_win = open_panel(Ft.prompt)
+        vim.wo[pi_win].winhighlight = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiChatPromptFloatTitle"
+        vim.api.nvim_set_current_win(pi_win)
+
+        local plain_buf = vim.api.nvim_create_buf(false, true)
+        panel_bufs[#panel_bufs + 1] = plain_buf
+        local plain_win = vim.api.nvim_open_win(plain_buf, false, {
+            relative = "editor",
+            row = 1,
+            col = 1,
+            width = 30,
+            height = 3,
+        })
+        assert.is_truthy(
+            wo(plain_win, "winhighlight"):match(":Pi%u"),
+            "plain float starts with leaked Pi* winhighlight"
+        )
+        vim.api.nvim_set_current_win(plain_win)
+
+        assert.equals("", wo(plain_win, "winhighlight"), "leaked Pi* winhighlight must be cleared on plain float")
+        assert.is_false(wo(plain_win, "number"), "plain float must keep nonumber")
+
+        -- With style = "minimal", Neovim appends EndOfBuffer: to inherited winhighlight.
+        vim.api.nvim_set_current_win(pi_win)
+        local minimal_buf = vim.api.nvim_create_buf(false, true)
+        panel_bufs[#panel_bufs + 1] = minimal_buf
+        local minimal_win = vim.api.nvim_open_win(minimal_buf, false, {
+            relative = "editor",
+            row = 5,
+            col = 1,
+            width = 30,
+            height = 3,
+            style = "minimal",
+        })
+        vim.api.nvim_set_current_win(minimal_win)
+
+        local minimal_hl = wo(minimal_win, "winhighlight")
+        assert.is_nil(minimal_hl:match(":Pi%u"), "leaked Pi* entries must be stripped from minimal float")
+        assert.is_truthy(minimal_hl:match("EndOfBuffer:"), "style=minimal EndOfBuffer mapping must be preserved")
+        assert.is_false(wo(minimal_win, "number"), "minimal float must keep nonumber")
+
+        -- A float that appends its own mapping keeps it while leaked Pi* entries are stripped.
+        vim.api.nvim_set_current_win(pi_win)
+        local custom_buf = vim.api.nvim_create_buf(false, true)
+        panel_bufs[#panel_bufs + 1] = custom_buf
+        local custom_win = vim.api.nvim_open_win(custom_buf, false, {
+            relative = "editor",
+            row = 9,
+            col = 1,
+            width = 30,
+            height = 3,
+        })
+        vim.wo[custom_win].winhighlight = vim.wo[custom_win].winhighlight .. ",Normal:CustomFloat"
+        vim.api.nvim_set_current_win(custom_win)
+
+        assert.equals("Normal:CustomFloat", wo(custom_win, "winhighlight"), "non-Pi highlight must be preserved")
+    end)
+
+    it("keeps Pi* winhighlight on pi's own floating panels", function()
+        local pi_win = open_panel(Ft.prompt)
+        local pi_hl = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiChatPromptFloatTitle"
+        vim.wo[pi_win].winhighlight = pi_hl
+        vim.api.nvim_set_current_win(pi_win)
+
+        local float_buf = vim.api.nvim_create_buf(false, true)
+        vim.bo[float_buf].filetype = Ft.dialog
+        panel_bufs[#panel_bufs + 1] = float_buf
+        local float_win = vim.api.nvim_open_win(float_buf, false, {
+            relative = "editor",
+            row = 1,
+            col = 1,
+            width = 30,
+            height = 3,
+        })
+        vim.wo[float_win].winhighlight = pi_hl
+        vim.api.nvim_set_current_win(float_win)
+
+        assert.equals(pi_hl, wo(float_win, "winhighlight"), "pi-* floating panel must keep its Pi* winhighlight")
+    end)
 end)
 
 -- Runs after the last test (describes execute synchronously at load).
