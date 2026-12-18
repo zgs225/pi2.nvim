@@ -971,6 +971,8 @@ require("pi").setup({
 
 By default π² draws a turn **quietly**: the assistant is labelled once, and a stretch of thinking and tool calls between two answers is folded into one row you can open. The option is `assistant_render` (`"grouped"` by default); `"classic"` brings back the flat waterfall, one label per assistant message and every thinking block and tool call on its own rows.
 
+A long stretch of tool calls therefore collapses into one giant group. The bundled progress-update extension keeps the model oriented during it: its system guideline asks for a one-sentence progress update at natural phase boundaries, and when 5 tool calls pass, or 120 seconds pass with at least 2 tool calls, without user-visible assistant text it injects a transient reminder at the tail of the request (at most 3 consecutive times, never persisted, not shown in the chat). Because prose ends the current run, those visible updates land between groups instead of inside one. There is no config option for it — the thresholds are fixed. See [Extensions → Bundled progress-update extension](extensions.md#bundled-progress-update-extension-extensionsprogress-updatests).
+
 ```
  󰚩 Jul 24, 21:41
 

@@ -349,6 +349,55 @@ M.check = function()
         end
     end
 
+    -- ── Bundled progress-update extension ──────────────────────────────
+    -- Parent sessions only, unconditional, no config. A missing file or an
+    -- old pi are the only user-diagnosable failures: L2 reminders would stay
+    -- silent and long runs would stay one collapsed group until the final
+    -- answer; nothing crashes.
+    local progress_path = Cli.progress_updates_extension_path()
+    if vim.uv.fs_stat(progress_path) then
+        vim.health.ok("bundled progress-update extension found")
+    else
+        vim.health.warn("bundled progress-update extension not found at " .. progress_path, {
+            "Reinstall pi2.nvim",
+            "Without it long tool-call runs stay one collapsed group until the final answer",
+        })
+    end
+
+    local progress_min = Compat.progress_updates_min_supported
+    if not pi_version then
+        vim.health.warn(
+            "Could not verify pi version against the progress-update requirement (pi >= " .. progress_min .. ")"
+        )
+    else
+        local cmp_progress = Compat.compare_versions(pi_version, progress_min)
+        if cmp_progress == nil then
+            vim.health.warn(
+                "Could not compare pi version `"
+                    .. pi_version
+                    .. "` against the progress-update minimum `"
+                    .. progress_min
+                    .. "`"
+            )
+        elseif cmp_progress < 0 then
+            vim.health.warn(
+                "pi version `" .. pi_version .. "` is older than the progress-update minimum `" .. progress_min .. "`",
+                {
+                    "Upgrade pi to " .. progress_min .. "+ so transient progress reminders fire",
+                    "With an older pi the context_with_system hook never fires (no crash); the static guideline still applies when supported",
+                }
+            )
+        else
+            vim.health.ok(
+                "pi version `"
+                    .. pi_version
+                    .. "` satisfies the progress-update requirement (pi >= "
+                    .. progress_min
+                    .. ")"
+            )
+        end
+    end
+
     -- ── Bundled compaction extension ───────────────────────────────────
     -- L1 (bounded file lists), L2 (opt-in structured checkpoint summaries),
     -- L3 (post-compaction state snapshot), L4 (opt-in tool-result pruning).

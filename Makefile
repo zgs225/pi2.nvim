@@ -46,6 +46,7 @@
 #   make e2e-compaction — real-pi e2e: the bundled compaction cleaner bounds the file lists pi writes (needs pi; fake provider, no account)
 #   make e2e-search-tools — real-pi e2e: the bundled search-tools extension rewrites the bash snippet/description and adds grep/find/ls guidelines (needs pi + ripgrep + fd; fake provider, no account; local-only, not CI)
 #   make e2e-parallel-tools — real-pi e2e: two bash calls in ONE assistant message really overlap on the wire (plus an interleaved-streaming scenario), and the plugin keeps their blocks in emission order (needs pi; fake provider, no account)
+#   make e2e-progress-updates — real-pi e2e: recorded fake-provider wire proves every production prompt rule reaches the model, the L1 system prompt stays byte-constant, the L2 5-call trigger/reset/consecutive cap fire (the 120 s time trigger is unit-tested), the real todo extension's synthetic [todo] note is ignored, context_with_system keeps mid-conversation system patches and prefix intact, and reminders are never persisted (needs pi; fake provider, no account)
 #   make e2e-subagent-failure — real-pi e2e: a failed child run reaches the parent as a failed item (needs pi; not CI)
 #   make e2e-subagent-worktree — real-pi e2e: a spawn item's assigned worktree is the child's real cwd (needs pi; not CI)
 #   make test-ts — TypeScript pure-logic unit tests for `extensions/*.ts`
@@ -132,7 +133,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke bench bench-render format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools
+.PHONY: test test-ts title-eval smoke bench bench-render format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools e2e-progress-updates
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -142,7 +143,7 @@ test:
 # TS pure-logic unit tests (node:test, Node 22.6+ native type stripping).
 # Hermetic: no pi process, no provider, no network.
 test-ts:
-	$(NODE_BIN) --test extensions/title-core.test.ts
+	$(NODE_BIN) --test extensions/title-core.test.ts extensions/progress-updates-core.test.ts
 
 # Offline title-quality eval gate: samples real sessions, regenerates titles with
 # the CURRENT prompt/basis code, and compares 6 metrics against the audited
@@ -181,9 +182,10 @@ e2e:
 	printf 'e2e: all %d script(s) passed\n' "$$total"
 
 # Real end-to-end against `pi --mode rpc` (scripts/e2e/). None of these are part
-# of `make test`. The twelve background-task suites plus the compaction and
-# parallel-tools suites — all driving a scripted FAKE provider — run in CI
-# (.github/workflows/e2e.yml); the ones that need a real provider stay manual.
+# of `make test`. The twelve background-task suites plus the compaction,
+# parallel-tools and progress-updates suites — all driving a scripted FAKE
+# provider — run in CI (.github/workflows/e2e.yml); the ones that need a real
+# provider stay manual.
 # See .agents/skills/develop/references/testing.md.
 e2e-reaper:
 	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/reaper.lua
@@ -308,6 +310,19 @@ e2e-search-tools:
 # runs in CI.
 e2e-parallel-tools:
 	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/parallel_tools.lua
+
+# Real-pi e2e for the bundled progress-update extension, recorded from the fake
+# provider wire: every prompt rule in the production argv reaches the model, the
+# L1 system prompt stays byte-constant across turns, the L2 5-call trigger /
+# visible-text reset / 3-consecutive-nudge cap fire (the 120 s time trigger is
+# unit-tested in extensions/progress-updates-core.test.ts), the real todo
+# extension's synthetic [todo] note is ignored while reminders still fire,
+# `context_with_system` preserves mid-conversation system patches and the cache
+# prefix, and injected reminders never persist to the session JSONL. Uses a
+# local fake provider, so it needs the pi binary but no account/quota —
+# runs in CI.
+e2e-progress-updates:
+	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/progress_updates.lua
 
 # Real-pi e2e for a failed child run (quota/auth/network error) surfacing as a
 # failed batch item with the provider reason instead of an empty `ok`. Uses a

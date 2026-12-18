@@ -6,6 +6,7 @@
 ---@field scoped_models_min_supported string minimum pi version for the bundled model-scope bridge extension (extensions/scoped-models.ts)
 ---@field bg_tasks_min_supported string minimum pi version for the bundled background bash tasks extension (extensions/bg-tasks.ts)
 ---@field compaction_min_supported string minimum pi version for the bundled compaction extension (extensions/compaction.ts)
+---@field progress_updates_min_supported string minimum pi version for the bundled progress-update extension (extensions/progress-updates.ts)
 local M = {
     -- Keep these in sync with release validation notes.
     min_supported = "0.65.2",
@@ -49,6 +50,11 @@ local M = {
     -- floor the extension fails to load and pi logs the error — compaction
     -- keeps pi's stock behaviour, no crash.
     compaction_min_supported = "1.6.0",
+    -- The progress-update extension's L2 transient reminders register
+    -- `context_with_system`, added in pi 0.87.0. Below the floor that event
+    -- never fires (no crash) and long runs stay one collapsed group until the
+    -- final answer; L1 still applies when `systemPromptOptions` exists.
+    progress_updates_min_supported = "0.87.0",
 }
 
 ---@param version string

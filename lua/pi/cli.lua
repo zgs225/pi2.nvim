@@ -341,6 +341,13 @@ function M.parallel_tools_extension_path()
     return plugin_root() .. "/extensions/parallel-tools.ts"
 end
 
+--- Absolute path to the bundled progress-update extension (L1 system
+--- guideline + L2 transient tail reminder, parent sessions only).
+---@return string
+function M.progress_updates_extension_path()
+    return plugin_root() .. "/extensions/progress-updates.ts"
+end
+
 --- The two tools that make every `codemode` / `deferred` exposure tool reachable
 --- (see pi's docs/mcp.md, "Control tool exposure").
 ---@type string[]
@@ -432,11 +439,69 @@ function M.command(opts)
             cmd[#cmd + 1] = ext
         end
     end
+    -- Extension ORDER matters on pi v1.10: once any `before_agent_start`
+    -- handler returns `{ systemPrompt }` (a whole-prompt replacement —
+    -- vision, todo, subagent/child), pi drops later handlers' structured
+    -- `systemPromptOptions` modifications, so their prompt guidelines never
+    -- reach the model. Every extension that mutates the prompt structurally
+    -- (search-tools, parallel-tools, progress-updates) must therefore be
+    -- injected BEFORE the force-systemPrompt extensions below.
+    --
+    -- Inject the background bash tasks extension unconditionally (like
+    -- title.ts): the foreground bash path delegates byte-for-byte to the
+    -- built-in definition, so the override is inert until the model passes
+    -- run_in_background or the user prefixes an interactive `!` command with
+    -- `&`. Below pi 0.85.1 the extension may fail to load (exports used are
+    -- verified on 0.85.1) — pi logs the load error and the session continues
+    -- with stock bash; see :checkhealth pi. Kept ahead of search-tools: the
+    -- search-tools e2e pins the production argv order (bg-tasks then
+    -- search-tools).
+    local bg_ext = M.bg_tasks_extension_path()
+    if vim.fn.filereadable(bg_ext) == 1 then
+        cmd[#cmd + 1] = "--extension"
+        cmd[#cmd + 1] = bg_ext
+    end
+    -- Inject the bundled search-tools extension: search discipline in the
+    -- system prompt, and a bash description that stops advertising grep/find.
+    -- Structured prompt change: ahead of the force-systemPrompt extensions.
+    local search_tools = Config.options.search_tools or {}
+    if search_tools.enabled ~= false then
+        local st_ext = M.search_tools_extension_path()
+        if vim.fn.filereadable(st_ext) == 1 then
+            cmd[#cmd + 1] = "--extension"
+            cmd[#cmd + 1] = st_ext
+        end
+    end
+    -- Inject the parallel-tool guidance extension unconditionally into every
+    -- RPC process (parent and sub-session child). It adds one byte-constant
+    -- promptGuidelines bullet so the model batches independent read-only calls
+    -- in one assistant message while keeping dependent/mutating calls serial.
+    -- Structural prompt change: ahead of the force-systemPrompt extensions.
+    local parallel_ext = M.parallel_tools_extension_path()
+    if vim.fn.filereadable(parallel_ext) == 1 then
+        cmd[#cmd + 1] = "--extension"
+        cmd[#cmd + 1] = parallel_ext
+    end
+    -- Inject the progress-update extension into parent sessions only: a
+    -- sub-session reports back to its parent, not to the user, so
+    -- `opts.subagent ~= false` gates it (same parent-only rule as ask.ts).
+    -- Like ask.ts, there is deliberately no Config switch: the extension has
+    -- fixed constants and no runtime file/env config. Structural prompt
+    -- change (L1 `promptGuidelines`): ahead of the force-systemPrompt
+    -- extensions.
+    if opts.subagent ~= false then
+        local progress_ext = M.progress_updates_extension_path()
+        if vim.fn.filereadable(progress_ext) == 1 then
+            cmd[#cmd + 1] = "--extension"
+            cmd[#cmd + 1] = progress_ext
+        end
+    end
     -- Inject the vision fallback extension unconditionally (like tree.ts):
     -- it is a no-op unless a vision model is configured. The model reference
     -- travels via a runtime file the extension re-reads on every input event
     -- (PI_NVIM_VISION_FILE, see rpc.lua), so live setup() calls apply without
-    -- respawning the RPC process.
+    -- respawning the RPC process. Force-systemPrompt extension: after the
+    -- structured-modification extensions above.
     local ext = M.vision_extension_path()
     if vim.fn.filereadable(ext) == 1 then
         cmd[#cmd + 1] = "--extension"
@@ -467,7 +532,8 @@ function M.command(opts)
     -- respawning the RPC process. Injected for BOTH parent and child
     -- processes (no branching on opts.subagent): sub-sessions benefit from
     -- todo tracking too, and unlike the subagent tool there is no nesting
-    -- risk (DESIGN-todo.md D4).
+    -- risk (DESIGN-todo.md D4). Force-systemPrompt extension: after the
+    -- structured-modification extensions above.
     local todo = Config.options.todo or {}
     if todo.enabled ~= false then
         local todo_ext = M.todo_extension_path()
@@ -493,22 +559,11 @@ function M.command(opts)
             cmd[#cmd + 1] = ask_ext
         end
     end
-    -- Inject the background bash tasks extension unconditionally (like
-    -- title.ts): the foreground bash path delegates byte-for-byte to the
-    -- built-in definition, so the override is inert until the model passes
-    -- run_in_background or the user prefixes an interactive `!` command with
-    -- `&`. Below pi 0.85.1 the extension may fail to load (exports used are
-    -- verified on 0.85.1) — pi logs the load error and the session continues
-    -- with stock bash; see :checkhealth pi.
-    local bg_ext = M.bg_tasks_extension_path()
-    if vim.fn.filereadable(bg_ext) == 1 then
-        cmd[#cmd + 1] = "--extension"
-        cmd[#cmd + 1] = bg_ext
-    end
     -- Inject the sub-agent extension tree: parents get subagent.ts (orchestration
     -- tools + system-prompt note), children get subagent-child.ts (worker
     -- system-prompt note only — no tools, no nesting). subagent.enabled = false
-    -- injects neither.
+    -- injects neither. Force-systemPrompt extension: after the
+    -- structured-modification extensions above.
     local subagent = Config.options.subagent or {}
     if subagent.enabled ~= false then
         local sub_ext = opts.subagent ~= false and M.subagent_extension_path() or M.subagent_child_extension_path()
@@ -530,25 +585,6 @@ function M.command(opts)
             cmd[#cmd + 1] = "--extension"
             cmd[#cmd + 1] = compaction_ext
         end
-    end
-    -- Inject the bundled search-tools extension: search discipline in the
-    -- system prompt, and a bash description that stops advertising grep/find.
-    local search_tools = Config.options.search_tools or {}
-    if search_tools.enabled ~= false then
-        local st_ext = M.search_tools_extension_path()
-        if vim.fn.filereadable(st_ext) == 1 then
-            cmd[#cmd + 1] = "--extension"
-            cmd[#cmd + 1] = st_ext
-        end
-    end
-    -- Inject the parallel-tool guidance extension unconditionally into every
-    -- RPC process (parent and sub-session child). It adds one byte-constant
-    -- promptGuidelines bullet so the model batches independent read-only calls
-    -- in one assistant message while keeping dependent/mutating calls serial.
-    local parallel_ext = M.parallel_tools_extension_path()
-    if vim.fn.filereadable(parallel_ext) == 1 then
-        cmd[#cmd + 1] = "--extension"
-        cmd[#cmd + 1] = parallel_ext
     end
 
     -- A child tool allowlist replaces the whole tool selection on the pi side,

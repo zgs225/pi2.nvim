@@ -103,7 +103,7 @@ Hand this to your coding agent:
 - **Isolate** — `:PiNewTab worktree=<name>` gives a conversation its own git checkout, with `pi.worktree_apply` / `worktree_ship` / `worktree_remove` for the git side. → [Worktrees](doc/worktrees.md)
 - **Stay in flow** — blocking requests land in an attention queue instead of stealing focus, a finished turn notifies you, queued steer and follow-up messages are labelled, and buffers the agent edits reload in place. The same attention and run state reaches your terminal tab — idle, working, done, blocked or failed — through OSC 7501, so you can watch it from outside Neovim. → [Attention](doc/attention.md), [Terminal status](doc/attention.md#terminal-status-osc-7501)
 - **Let the model ask you** — the `ask` tool poses up to four multiple-choice questions in a vim-keyed float, so a decision only you can make comes back as an answer. → [The ask tool](doc/ask.md)
-- **Extend the engine** — TypeScript extensions, eleven of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance). → [Extensions](doc/extensions.md)
+- **Extend the engine** — TypeScript extensions, twelve of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance, progress-update guidance). → [Extensions](doc/extensions.md)
 
 ## Screenshots
 
@@ -181,7 +181,7 @@ Provider credentials, the model catalogue and `enabledModels` live on the engine
 ## Requirements
 
 - **Neovim 0.10+**
-- **`pi` CLI in `$PATH`** — **0.65.2+** overall. Per-feature floors: the [vision fallback](doc/usage.md#vision-fallback) needs **0.81.0+**, [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, deleting a queued message **1.1.0+**
+- **`pi` CLI in `$PATH`** — **0.65.2+** overall. Per-feature floors: the [vision fallback](doc/usage.md#vision-fallback) needs **0.81.0+**, [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, [progress-update reminders](doc/extensions.md#bundled-progress-update-extension-extensionsprogress-updatests) **0.87.0+**, deleting a queued message **1.1.0+**
 - **[`render-markdown.nvim`](https://github.com/MeanderingProgrammer/render-markdown.nvim)** — required by the default renderer (`render.engine = "render-markdown"`); `render.engine = "builtin"` is the treesitter fallback
 - Optional: `nvim-treesitter`'s `markdown` parser for nicer history highlighting, [`img-clip.nvim`](https://github.com/HakonHarnes/img-clip.nvim) for `:PiPasteImage`, `blink.cmp` for completion in the prompt buffer
 
