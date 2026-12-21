@@ -427,6 +427,24 @@ local function format_meta(loop, now_ms)
             parts[#parts + 1] = "tz=" .. tz
         end
     end
+    if loop.self_paced == true then
+        parts[#parts + 1] = "pace=auto"
+    end
+    if type(loop.last_delay_ms) == "number" then
+        parts[#parts + 1] = "last_delay=" .. format_duration(loop.last_delay_ms)
+    end
+    if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+        local delay_source = sanitize_text(loop.last_delay_source)
+        if delay_source ~= "" then
+            parts[#parts + 1] = "delay_source=" .. delay_source
+        end
+    end
+    if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+        local delay_reason = sanitize_text(loop.last_delay_reason)
+        if delay_reason ~= "" then
+            parts[#parts + 1] = "reason=" .. delay_reason
+        end
+    end
     local source = prompt_source_of(loop)
     if source ~= "" then
         parts[#parts + 1] = "source=" .. source
@@ -883,6 +901,27 @@ local function preview_content(loop, now_ms)
     local until_marker = type(loop.until_marker) == "string" and sanitize_text(loop.until_marker) or ""
     if until_marker ~= "" then
         add("until", until_marker)
+    end
+    if loop.self_paced == true then
+        add("pace", "auto")
+    end
+    if type(loop.last_delay_ms) == "number" then
+        add("last delay", format_duration(loop.last_delay_ms))
+    end
+    if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+        local delay_source = sanitize_text(loop.last_delay_source)
+        if delay_source ~= "" then
+            add("delay source", delay_source)
+        end
+    end
+    if type(loop.last_paced_at) == "number" then
+        add("last paced", format_duration(math.max(0, now_ms - loop.last_paced_at)) .. " ago")
+    end
+    if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+        local delay_reason = sanitize_text(loop.last_delay_reason)
+        if delay_reason ~= "" then
+            add("delay reason", delay_reason)
+        end
     end
     local iterations = tonumber(loop.iterations) or 0
     local max = tonumber(loop.max_iterations)

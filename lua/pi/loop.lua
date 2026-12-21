@@ -12,6 +12,8 @@ local uv = vim.uv or vim.loop
 
 local MIN_INTERVAL_MS = 60000
 local DEFAULT_INTERVAL_MS = 600000
+local DEFAULT_SELF_PACED_MIN_MS = 60000
+local DEFAULT_SELF_PACED_MAX_MS = 3600000
 local MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000
 local MAX_ACTIVE_LOOPS = 50
 local DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
@@ -48,6 +50,8 @@ local MANAGEMENT_COMMANDS = {
 ---@field prompt_path? string
 ---@field prompt_truncated? boolean
 ---@field interval_ms? integer Interval loops only (nil for cron/at loops)
+---@field pace "fixed"|"auto" Pacing mode (default fixed)
+---@field self_paced boolean True when pace is "auto"
 ---@field cron? string Canonical 5-field cron expression for cron/at loops
 ---@field tz? string Effective IANA timezone for cron loops (nil = local timezone)
 ---@field next_wall_ms? integer Next scheduled wall-clock occurrence (epoch ms)
@@ -62,6 +66,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_settled_at? integer
 ---@field consecutive_failures integer
 ---@field until_marker? string
+---@field last_delay_ms? integer Last self-paced delay in milliseconds
+---@field last_delay_reason? string Reason reported with the last marker delay
+---@field last_paced_at? integer Monotonic ms when the last self-paced delay was recorded
+---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
 
 ---@class pi.LoopSummary
 ---@field total integer
@@ -77,6 +85,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field prompt_path? string
 ---@field prompt_truncated? boolean
 ---@field interval_ms? integer
+---@field pace "fixed"|"auto"
 ---@field cron? string
 ---@field tz? string
 ---@field next_wall_ms? integer
@@ -91,6 +100,11 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_settled_at? integer
 ---@field consecutive_failures integer
 ---@field until_marker? string
+---@field last_delay_ms? integer
+---@field last_delay_reason? string
+---@field last_paced_at? integer
+---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
+---@field _self_paced_warn_source? "marker"|"clamp"|"fallback"
 ---@field _seq integer
 ---@field pending_extra boolean
 ---@field pending_extra_at? integer
@@ -155,6 +169,15 @@ local arm_timer = nil
 
 ---@type fun(state: pi.LoopSessionState, session: pi.Session, loop: pi.LoopInternal, kind: "scheduled"|"extra", now: integer)|nil
 local start_loop = nil
+
+---@type fun(kind: "info"|"warn"|"error", message: string)
+local notify
+
+---@type fun(value: any): boolean
+local is_finite_num
+
+---@type fun(ms: integer): string
+local format_duration
 
 ---@return integer
 local function default_now_ms()
@@ -232,9 +255,178 @@ local function max_consecutive_failures()
     return DEFAULT_MAX_CONSECUTIVE_FAILURES
 end
 
+---@param value any
+---@return boolean
+local function is_positive_integer(value)
+    return is_finite_num(value) and value > 0 and value == math.floor(value)
+end
+
+---@return { min_ms: integer, max_ms: integer }
+local function self_paced_bounds()
+    local cfg = loop_config().self_paced
+    local min_ms = DEFAULT_SELF_PACED_MIN_MS
+    local max_ms = DEFAULT_SELF_PACED_MAX_MS
+    if type(cfg) == "table" then
+        if is_positive_integer(cfg.min_interval_ms) then
+            min_ms = math.floor(cfg.min_interval_ms)
+        end
+        if is_positive_integer(cfg.max_interval_ms) then
+            max_ms = math.floor(cfg.max_interval_ms)
+        end
+    end
+    if min_ms > max_ms then
+        return { min_ms = DEFAULT_SELF_PACED_MIN_MS, max_ms = DEFAULT_SELF_PACED_MAX_MS }
+    end
+    return { min_ms = min_ms, max_ms = max_ms }
+end
+
+---@return table?
+local function get_marker()
+    local ok, Marker = pcall(require, "pi.loop_marker")
+    if
+        ok
+        and type(Marker) == "table"
+        and type(Marker.parse) == "function"
+        and type(Marker.resolve_delay) == "function"
+    then
+        return Marker
+    end
+    return nil
+end
+
+---@param requested_ms integer|nil
+---@param loop pi.LoopInternal
+---@param bounds { min_ms: integer, max_ms: integer }
+---@return integer, "marker"|"clamp"|"fallback"
+local function resolve_self_paced_delay(requested_ms, loop, bounds)
+    local fallback_ms = loop.interval_ms or default_interval_ms()
+    local Marker = get_marker()
+    if Marker then
+        return Marker.resolve_delay(requested_ms, fallback_ms, bounds.min_ms, bounds.max_ms)
+    end
+    local delay = requested_ms or fallback_ms
+    local source = requested_ms and "marker" or "fallback"
+    if delay < bounds.min_ms then
+        delay = bounds.min_ms
+        if source == "marker" then
+            source = "clamp"
+        end
+    elseif delay > bounds.max_ms then
+        delay = bounds.max_ms
+        if source == "marker" then
+            source = "clamp"
+        end
+    end
+    return delay, source
+end
+
+---@param loop pi.LoopInternal
+---@param info table
+---@return table|nil, string|nil
+local function parse_self_paced_marker(loop, info)
+    if loop.pace ~= "auto" then
+        return nil, nil
+    end
+    local text = info.final_text
+    if type(text) ~= "string" then
+        return nil, "missing"
+    end
+    local Marker = get_marker()
+    if not Marker then
+        return nil, "unavailable"
+    end
+    local ok, parsed, err = pcall(Marker.parse, text)
+    if not ok then
+        return nil, "invalid"
+    end
+    if not parsed then
+        return nil, err or "invalid"
+    end
+    return parsed, nil
+end
+
+---@param loop pi.LoopInternal
+---@param info table
+---@param now integer
+---@return boolean removed
+local function finish_self_paced_extra(loop, info, now)
+    local parsed = parse_self_paced_marker(loop, info)
+    if parsed and parsed.action == "stop" then
+        return true
+    end
+    local bounds = self_paced_bounds()
+    local requested = nil
+    local reason = nil
+    if parsed and parsed.action == "delay" then
+        requested = parsed.delay_ms
+        reason = parsed.reason
+    end
+    local delay = resolve_self_paced_delay(requested, loop, bounds)
+    loop.last_delay_ms = delay
+    loop.last_delay_reason = reason
+    loop.last_paced_at = now
+    loop.last_delay_source = "extra"
+    return false
+end
+
+---@param loop pi.LoopInternal
+---@param info table
+---@param now integer
+---@return "stop"|"scheduled"
+local function apply_self_paced_schedule(loop, info, now)
+    local parsed, parse_err = parse_self_paced_marker(loop, info)
+    if parsed and parsed.action == "stop" then
+        return "stop"
+    end
+    local bounds = self_paced_bounds()
+    local requested = nil
+    local reason = nil
+    if parsed and parsed.action == "delay" then
+        requested = parsed.delay_ms
+        reason = parsed.reason
+    end
+    local delay, source = resolve_self_paced_delay(requested, loop, bounds)
+    loop.last_delay_ms = delay
+    loop.last_delay_reason = reason
+    loop.last_paced_at = now
+    loop.last_delay_source = source
+    local previous_warn = loop._self_paced_warn_source
+    if source == "marker" then
+        loop._self_paced_warn_source = nil
+    elseif source == "fallback" then
+        if previous_warn ~= "fallback" then
+            local detail = parse_err or "marker invalid"
+            notify(
+                "warn",
+                string.format(
+                    "Loop %s: self-paced marker %s; fallback delay %s (%dms)",
+                    loop.id,
+                    tostring(detail),
+                    format_duration(delay),
+                    delay
+                )
+            )
+        end
+        loop._self_paced_warn_source = "fallback"
+    elseif source == "clamp" then
+        if previous_warn ~= "clamp" then
+            notify(
+                "warn",
+                string.format("Loop %s: self-paced delay clamped to %s (%dms)", loop.id, format_duration(delay), delay)
+            )
+        end
+        loop._self_paced_warn_source = "clamp"
+    end
+    loop.next_due_at = now + delay
+    loop.next_wall_ms = nil
+    loop._next_local = nil
+    loop._next_jitter_ms = nil
+    return "scheduled"
+end
+
 ---@param kind "info"|"warn"|"error"
 ---@param message string
-local function notify(kind, message)
+notify = function(kind, message)
     local ok, Notify = pcall(require, "pi.notify")
     if ok and type(Notify) == "table" and type(Notify[kind]) == "function" then
         pcall(Notify[kind], message)
@@ -250,7 +442,7 @@ end
 
 ---@param value any
 ---@return boolean
-local function is_finite_num(value)
+is_finite_num = function(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
@@ -544,7 +736,21 @@ local function snapshot(loop)
         last_settled_at = loop.last_settled_at,
         consecutive_failures = loop.consecutive_failures,
         until_marker = loop.until_marker,
+        pace = loop.pace or "fixed",
+        self_paced = loop.pace == "auto",
     }
+    if loop.last_delay_ms ~= nil then
+        result.last_delay_ms = loop.last_delay_ms
+    end
+    if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+        result.last_delay_reason = loop.last_delay_reason
+    end
+    if loop.last_paced_at ~= nil then
+        result.last_paced_at = loop.last_paced_at
+    end
+    if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+        result.last_delay_source = loop.last_delay_source
+    end
     if loop.cron ~= nil then
         result.cron = loop.cron
         if type(loop.tz) == "string" and loop.tz ~= "" then
@@ -1030,6 +1236,7 @@ local function build_persist_record(Store, state, session, m0, w0)
             expires_at = to_wall(loop.expires_at),
             iterations = loop.iterations,
             consecutive_failures = loop.consecutive_failures or 0,
+            pace = loop.pace == "auto" and "auto" or "fixed",
         }
         if is_cron then
             item.cron = loop.cron
@@ -1038,6 +1245,18 @@ local function build_persist_record(Store, state, session, m0, w0)
             end
         else
             item.interval_ms = loop.interval_ms
+        end
+        if loop.last_delay_ms ~= nil then
+            item.last_delay_ms = loop.last_delay_ms
+        end
+        if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+            item.last_delay_reason = loop.last_delay_reason
+        end
+        if loop.last_paced_at ~= nil then
+            item.last_paced_at = to_wall(loop.last_paced_at)
+        end
+        if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+            item.last_delay_source = loop.last_delay_source
         end
         if type(loop.prompt_path) == "string" and loop.prompt_path ~= "" then
             item.prompt_path = loop.prompt_path
@@ -1291,7 +1510,17 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         end
     end
     local prompt_truncated = raw.prompt_truncated == true or nil
+    local pace = "fixed"
+    if raw.pace ~= nil then
+        if raw.pace ~= "fixed" and raw.pace ~= "auto" then
+            return nil
+        end
+        pace = raw.pace
+    end
     local is_cron = raw.cron ~= nil
+    if pace == "auto" and (is_cron or raw.at ~= nil) then
+        return nil
+    end
     local interval_ms = nil
     local cron_expr = nil
     local cron_tz = nil
@@ -1391,6 +1620,37 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
     local last_settled_at = nil
     if raw.last_settled_at ~= nil then
         last_settled_at = restore_wall_to_mono(Store, raw.last_settled_at, m1, w1)
+    end
+    local last_delay_ms = nil
+    if raw.last_delay_ms ~= nil then
+        if not is_positive_integer(raw.last_delay_ms) then
+            return nil
+        end
+        last_delay_ms = math.floor(raw.last_delay_ms)
+    end
+    local last_delay_reason = nil
+    if raw.last_delay_reason ~= nil then
+        if type(raw.last_delay_reason) ~= "string" then
+            return nil
+        end
+        if raw.last_delay_reason ~= "" then
+            last_delay_reason = raw.last_delay_reason
+        end
+    end
+    local last_paced_at = nil
+    if raw.last_paced_at ~= nil then
+        last_paced_at = restore_wall_to_mono(Store, raw.last_paced_at, m1, w1)
+        if last_paced_at == nil then
+            return nil
+        end
+    end
+    local last_delay_source = nil
+    if raw.last_delay_source ~= nil then
+        local source = raw.last_delay_source
+        if source ~= "marker" and source ~= "clamp" and source ~= "fallback" and source ~= "extra" then
+            return nil
+        end
+        last_delay_source = source
     end
     local next_due_at = nil
     local paused_reason = nil
@@ -1503,6 +1763,7 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         prompt_path = prompt_path,
         prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
+        pace = pace,
         created_at = created_at,
         expires_at = expires_at,
         max_iterations = max_iterations,
@@ -1512,8 +1773,13 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         paused_reason = paused_reason,
         last_started_at = last_started_at,
         last_settled_at = last_settled_at,
+        last_delay_ms = last_delay_ms,
+        last_delay_reason = last_delay_reason,
+        last_paced_at = last_paced_at,
+        last_delay_source = last_delay_source,
         consecutive_failures = consecutive_failures,
         until_marker = until_marker,
+        _self_paced_warn_source = nil,
         _seq = 0,
         pending_extra = false,
         pending_extra_at = nil,
@@ -1902,7 +2168,22 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         notify("warn", "Loop " .. loop.id .. " expired")
         return
     end
+    if loop.pace == "auto" and kind == "extra" then
+        if finish_self_paced_extra(loop, info, now) then
+            remove_loop_internal(state, loop)
+            notify("info", "Loop " .. loop.id .. " finished (self-paced next=stop)")
+            return
+        end
+    end
     local resumed_due = loop.state == "waiting" and loop.next_due_at ~= nil and loop.next_due_at <= now
+    if loop.pace == "auto" and kind ~= "extra" and (was_paused or loop.state == "paused" or resumed_due) then
+        local parsed = parse_self_paced_marker(loop, info)
+        if parsed and parsed.action == "stop" then
+            remove_loop_internal(state, loop)
+            notify("info", "Loop " .. loop.id .. " finished (self-paced next=stop)")
+            return
+        end
+    end
     if was_paused then
         loop.state = "paused"
         loop.paused_reason = restore_reason or "paused by user"
@@ -1918,6 +2199,11 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         loop.paused_reason = nil
         if kind == "extra" then
             restore_extra_schedule(state, loop, preserve, preserve_wall, now)
+        elseif loop.pace == "auto" then
+            if apply_self_paced_schedule(loop, info, now) == "stop" then
+                remove_loop_internal(state, loop)
+                notify("info", "Loop " .. loop.id .. " finished (self-paced next=stop)")
+            end
         else
             schedule_waiting_after_round(state, loop, now)
         end
@@ -2085,8 +2371,11 @@ start_loop = function(state, session, loop, kind, now)
         end
         return
     end
-    local ok, sent =
-        pcall(chat.submit_loop_prompt, chat, loop.prompt, { loop_id = loop_id, iteration = iteration }, on_response)
+    local ok, sent = pcall(chat.submit_loop_prompt, chat, loop.prompt, {
+        loop_id = loop_id,
+        iteration = iteration,
+        self_paced = (loop.pace == "auto"),
+    }, on_response)
     if not ok then
         local ar = state.active_run
         if ar and ar.token == token and ar.loop_id == loop_id then
@@ -2248,7 +2537,7 @@ end
 
 ---@param ms integer
 ---@return string
-local function format_duration(ms)
+format_duration = function(ms)
     if ms % 86400000 == 0 then
         return string.format("%dd", ms / 86400000)
     end
@@ -2318,6 +2607,21 @@ local function loop_line(loop)
     else
         schedule_text = "every " .. format_duration(loop.interval_ms)
     end
+    if loop.self_paced == true or loop.pace == "auto" then
+        schedule_text = schedule_text .. " pace=auto"
+    end
+    if type(loop.last_delay_ms) == "number" then
+        schedule_text = schedule_text .. " last_delay_ms=" .. tostring(loop.last_delay_ms)
+    end
+    if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+        schedule_text = schedule_text .. " last_delay_source=" .. loop.last_delay_source
+    end
+    if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+        schedule_text = schedule_text .. " last_delay_reason=" .. loop.last_delay_reason:gsub("[\r\n]+", " ")
+    end
+    if type(loop.last_paced_at) == "number" then
+        schedule_text = schedule_text .. " last_paced_at=" .. tostring(loop.last_paced_at)
+    end
     return string.format(
         "%s [%s] %d%s source=%s %s %s",
         loop.id,
@@ -2347,6 +2651,9 @@ local function loop_status_text(loop)
     else
         parts[#parts + 1] = "interval=" .. format_duration(loop.interval_ms)
     end
+    if loop.self_paced == true or loop.pace == "auto" then
+        parts[#parts + 1] = "pace=auto"
+    end
     parts[#parts + 1] = "source=" .. prompt_source_of(loop)
     parts[#parts + 1] = "prompt=" .. truncate_text(loop.prompt, 120)
     if loop.next_due_at then
@@ -2363,6 +2670,18 @@ local function loop_status_text(loop)
     end
     if type(loop.until_marker) == "string" and loop.until_marker ~= "" then
         parts[#parts + 1] = "until=" .. loop.until_marker
+    end
+    if type(loop.last_delay_ms) == "number" then
+        parts[#parts + 1] = "last_delay_ms=" .. tostring(loop.last_delay_ms)
+    end
+    if type(loop.last_delay_source) == "string" and loop.last_delay_source ~= "" then
+        parts[#parts + 1] = "last_delay_source=" .. loop.last_delay_source
+    end
+    if type(loop.last_delay_reason) == "string" and loop.last_delay_reason ~= "" then
+        parts[#parts + 1] = "last_delay_reason=" .. loop.last_delay_reason:gsub("[\r\n]+", " ")
+    end
+    if type(loop.last_paced_at) == "number" then
+        parts[#parts + 1] = "last_paced_at=" .. tostring(loop.last_paced_at)
     end
     return table.concat(parts, " ")
 end
@@ -2493,17 +2812,19 @@ function M.parse_start_args(text)
     local cron_expr = nil
     local at_expr = nil
     local tz_value = nil
+    local pace_value = nil
     local has_max = false
     local has_for = false
     local has_until = false
     local has_cron = false
     local has_at = false
     local has_tz = false
+    local has_pace = false
     local pos = skip_ws_at(trimmed, 1)
     if pos <= n then
         local word = trimmed:sub(pos):match("^%S+") or ""
         local is_option = false
-        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=" }) do
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=" }) do
             if word:sub(1, #prefix) == prefix then
                 is_option = true
                 break
@@ -2528,7 +2849,7 @@ function M.parse_start_args(text)
             break
         end
         local key = nil
-        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=" }) do
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=" }) do
             if trimmed:sub(pos, pos + #prefix - 1) == prefix then
                 key = prefix
                 break
@@ -2536,123 +2857,149 @@ function M.parse_start_args(text)
         end
         if not key then
             local word = trimmed:sub(pos):match("^%S+") or ""
-            if interval_ms ~= nil and looks_duration_token(word) then
-                return nil, "duplicate interval option"
-            end
-            break
-        end
-        local name = key:sub(1, -2)
-        local value_start = pos + #key
-        local value = nil
-        local next_pos = value_start
-        if name == "cron" or name == "at" or name == "tz" then
-            local ch = value_start <= n and trimmed:sub(value_start, value_start) or ""
-            if ch == '"' or ch == "'" then
-                local close = trimmed:find(ch, value_start + 1, true)
-                if not close then
-                    return nil, "unterminated quote in " .. key .. " value"
+            if looks_duration_token(word) then
+                if interval_ms ~= nil then
+                    return nil, "duplicate interval option"
                 end
-                value = trimmed:sub(value_start + 1, close - 1)
-                local after = close + 1
-                if after <= n and not trimmed:sub(after, after):match("%s") then
-                    return nil, "unexpected characters after quoted " .. name .. " value"
+                local ms, err = parse_duration_token(word)
+                if not ms then
+                    return nil, err
                 end
-                next_pos = after
+                if ms < MIN_INTERVAL_MS then
+                    warnings[#warnings + 1] = string.format("interval %s is below the 1m minimum; clamping to 1m", word)
+                    ms = MIN_INTERVAL_MS
+                end
+                interval_ms = ms
+                pos = pos + #word
+            else
+                break
             end
-        end
-        if value == nil then
-            local rest = value_start <= n and trimmed:sub(value_start) or ""
-            local word = rest:match("^%S+") or ""
-            value = word
-            next_pos = value_start + #word
-        end
-        pos = next_pos
-        if name == "max" then
-            if has_max then
-                return nil, "duplicate max= option"
+        else
+            local name = key:sub(1, -2)
+            local value_start = pos + #key
+            local value = nil
+            local next_pos = value_start
+            if name == "cron" or name == "at" or name == "tz" or name == "pace" then
+                local ch = value_start <= n and trimmed:sub(value_start, value_start) or ""
+                if ch == '"' or ch == "'" then
+                    local close = trimmed:find(ch, value_start + 1, true)
+                    if not close then
+                        return nil, "unterminated quote in " .. key .. " value"
+                    end
+                    value = trimmed:sub(value_start + 1, close - 1)
+                    local after = close + 1
+                    if after <= n and not trimmed:sub(after, after):match("%s") then
+                        return nil, "unexpected characters after quoted " .. name .. " value"
+                    end
+                    next_pos = after
+                end
             end
-            has_max = true
-            if value == "" or not value:match("^%d+$") then
-                return nil, "max must be a positive integer"
+            if value == nil then
+                local rest = value_start <= n and trimmed:sub(value_start) or ""
+                local word = rest:match("^%S+") or ""
+                value = word
+                next_pos = value_start + #word
             end
-            local parsed = tonumber(value)
-            if not parsed or parsed ~= parsed or parsed <= 0 or parsed == math.huge then
-                return nil, "max must be a positive integer"
+            pos = next_pos
+            if name == "max" then
+                if has_max then
+                    return nil, "duplicate max= option"
+                end
+                has_max = true
+                if value == "" or not value:match("^%d+$") then
+                    return nil, "max must be a positive integer"
+                end
+                local parsed = tonumber(value)
+                if not parsed or parsed ~= parsed or parsed <= 0 or parsed == math.huge then
+                    return nil, "max must be a positive integer"
+                end
+                max_iterations = math.floor(parsed)
+            elseif name == "for" then
+                if has_for then
+                    return nil, "duplicate for= option"
+                end
+                has_for = true
+                if value == "" then
+                    return nil, "for= requires a duration"
+                end
+                local ms, err = parse_duration_token(value)
+                if not ms then
+                    return nil, "invalid for= duration: " .. (err or value)
+                end
+                if ms > MAX_TTL_MS then
+                    return nil, "for= duration cannot exceed 30 days"
+                end
+                expires_in_ms = ms
+            elseif name == "until" then
+                if has_until then
+                    return nil, "duplicate until= option"
+                end
+                has_until = true
+                if value == "" then
+                    return nil, "until= requires completion text"
+                end
+                until_marker = value
+            elseif name == "cron" then
+                if has_cron then
+                    return nil, "duplicate cron= option"
+                end
+                has_cron = true
+                if has_at then
+                    return nil, "cron= and at= cannot be combined"
+                end
+                local Cron = get_cron()
+                if not Cron or type(Cron.normalize) ~= "function" then
+                    return nil, "pi.cron unavailable"
+                end
+                local canonical, err = Cron.normalize(value)
+                if not canonical then
+                    return nil, "invalid cron= expression: " .. tostring(err or value)
+                end
+                cron_expr = canonical
+            elseif name == "at" then
+                if has_at then
+                    return nil, "duplicate at= option"
+                end
+                has_at = true
+                if has_cron then
+                    return nil, "cron= and at= cannot be combined"
+                end
+                local Cron = get_cron()
+                if not Cron or type(Cron.parse_at) ~= "function" then
+                    return nil, "pi.cron unavailable"
+                end
+                local canonical, err = Cron.parse_at(value)
+                if not canonical then
+                    return nil, "invalid at= time: " .. tostring(err or value)
+                end
+                at_expr = canonical
+            elseif name == "tz" then
+                if has_tz then
+                    return nil, "duplicate tz= option"
+                end
+                has_tz = true
+                if value == "" then
+                    return nil, "tz= requires a timezone"
+                end
+                tz_value = value
+            elseif name == "pace" then
+                if has_pace then
+                    return nil, "duplicate pace= option"
+                end
+                has_pace = true
+                if value ~= "auto" and value ~= "fixed" then
+                    return nil, "pace must be auto or fixed"
+                end
+                pace_value = value
             end
-            max_iterations = math.floor(parsed)
-        elseif name == "for" then
-            if has_for then
-                return nil, "duplicate for= option"
-            end
-            has_for = true
-            if value == "" then
-                return nil, "for= requires a duration"
-            end
-            local ms, err = parse_duration_token(value)
-            if not ms then
-                return nil, "invalid for= duration: " .. (err or value)
-            end
-            if ms > MAX_TTL_MS then
-                return nil, "for= duration cannot exceed 30 days"
-            end
-            expires_in_ms = ms
-        elseif name == "until" then
-            if has_until then
-                return nil, "duplicate until= option"
-            end
-            has_until = true
-            if value == "" then
-                return nil, "until= requires completion text"
-            end
-            until_marker = value
-        elseif name == "cron" then
-            if has_cron then
-                return nil, "duplicate cron= option"
-            end
-            has_cron = true
-            if has_at then
-                return nil, "cron= and at= cannot be combined"
-            end
-            local Cron = get_cron()
-            if not Cron or type(Cron.normalize) ~= "function" then
-                return nil, "pi.cron unavailable"
-            end
-            local canonical, err = Cron.normalize(value)
-            if not canonical then
-                return nil, "invalid cron= expression: " .. tostring(err or value)
-            end
-            cron_expr = canonical
-        elseif name == "at" then
-            if has_at then
-                return nil, "duplicate at= option"
-            end
-            has_at = true
-            if has_cron then
-                return nil, "cron= and at= cannot be combined"
-            end
-            local Cron = get_cron()
-            if not Cron or type(Cron.parse_at) ~= "function" then
-                return nil, "pi.cron unavailable"
-            end
-            local canonical, err = Cron.parse_at(value)
-            if not canonical then
-                return nil, "invalid at= time: " .. tostring(err or value)
-            end
-            at_expr = canonical
-        elseif name == "tz" then
-            if has_tz then
-                return nil, "duplicate tz= option"
-            end
-            has_tz = true
-            if value == "" then
-                return nil, "tz= requires a timezone"
-            end
-            tz_value = value
         end
     end
     local is_cron = cron_expr ~= nil or at_expr ~= nil
     if is_cron and interval_ms ~= nil then
         return nil, "cron/at cannot be combined with an interval duration"
+    end
+    if pace_value == "auto" and is_cron then
+        return nil, "pace=auto cannot be combined with cron=/at="
     end
     if tz_value ~= nil and not is_cron then
         return nil, "tz= requires cron= or at="
@@ -2674,6 +3021,9 @@ function M.parse_start_args(text)
     end
     if until_marker ~= nil then
         opts.until_marker = until_marker
+    end
+    if pace_value ~= nil then
+        opts.pace = pace_value
     end
     if pos <= n then
         local prompt = trimmed:sub(pos)
@@ -2712,8 +3062,18 @@ function M.start(session, opts)
         end
         prompt_source = "literal"
     end
+    local pace = "fixed"
+    if opts.pace ~= nil then
+        if type(opts.pace) ~= "string" or (opts.pace ~= "fixed" and opts.pace ~= "auto") then
+            return nil, "pace must be auto or fixed"
+        end
+        pace = opts.pace
+    end
     local has_cron = opts.cron ~= nil
     local has_at = opts.at ~= nil
+    if pace == "auto" and (has_cron or has_at) then
+        return nil, "pace=auto cannot be combined with cron or at"
+    end
     local cron_expr = nil
     local cron_tz = nil
     if has_cron or has_at then
@@ -2903,6 +3263,7 @@ function M.start(session, opts)
         prompt_path = prompt_path,
         prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
+        pace = pace,
         cron = cron_expr,
         tz = cron_tz,
         next_wall_ms = cron_target,
@@ -2917,6 +3278,7 @@ function M.start(session, opts)
         last_settled_at = nil,
         consecutive_failures = 0,
         until_marker = until_marker,
+        _self_paced_warn_source = nil,
         _seq = state.next_seq,
         pending_extra = false,
         pending_extra_at = nil,
@@ -3243,6 +3605,7 @@ function M.handle_slash(session, text)
         max_iterations = opts.max_iterations,
         expires_in_ms = opts.expires_in_ms,
         until_marker = opts.until_marker,
+        pace = opts.pace,
     })
     if not loop then
         notify("error", start_err or "failed to start loop")
@@ -3262,7 +3625,7 @@ function M.run_command(session, args)
     if trimmed == "" then
         notify(
             "error",
-            "Usage: :PiLoop start [interval] [cron=|at=] [tz=] [max=] [for=] [until=] [prompt] | list | status [id] | pause|resume|run|stop [id]"
+            "Usage: :PiLoop start [interval] [cron=|at=] [tz=] [max=] [for=] [until=] [pace=auto|fixed] [prompt] | list | status [id] | pause|resume|run|stop [id]"
         )
         return false
     end
@@ -3291,6 +3654,7 @@ function M.run_command(session, args)
             max_iterations = opts.max_iterations,
             expires_in_ms = opts.expires_in_ms,
             until_marker = opts.until_marker,
+            pace = opts.pace,
         })
         if not loop then
             notify("error", start_err or "failed to start loop")
