@@ -265,6 +265,22 @@ describe("completion popup items", function()
                 },
             }, blink("@lua/"))
         end)
+
+        it("renders the built-in /loop command as a Keyword item", function()
+            with_commands({})
+            assert.same({
+                {
+                    label = "/loop",
+                    kind = Kinds.Keyword,
+                    insertText = "/loop",
+                    filterText = "/loop",
+                    textEdit = text_edit_for("/l", "/", "/loop"),
+                    sortText = "0loop",
+                    score_offset = 0,
+                    labelDetails = { description = "Repeat a prompt on an interval" },
+                },
+            }, blink("/l"))
+        end)
     end)
 
     describe("fuzzy item ordering", function()
@@ -396,6 +412,35 @@ describe("completion popup items", function()
                     kind = "m",
                 },
             }, Omnifunc.completefunc(0, "@lua/"))
+        end)
+
+        it("returns the built-in /loop command for a prompt line of /l", function()
+            with_commands({})
+            local orig_buf = vim.api.nvim_get_current_buf()
+            local buf = vim.api.nvim_create_buf(false, true)
+            vim.api.nvim_set_current_buf(buf)
+            vim.bo[buf].filetype = "pi-chat-prompt"
+            vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "/l" })
+            vim.api.nvim_win_set_cursor(0, { 1, 1 })
+            local ok, items = pcall(function()
+                assert.are.equal(0, Omnifunc.completefunc(1, ""))
+                return Omnifunc.completefunc(0, "/l")
+            end)
+            pcall(vim.api.nvim_buf_delete, buf, { force = true })
+            if vim.api.nvim_buf_is_valid(orig_buf) then
+                vim.api.nvim_set_current_buf(orig_buf)
+            end
+            if not ok then
+                error(items)
+            end
+            assert.same({
+                {
+                    word = "/loop",
+                    kind = "c",
+                    menu = "[Pi]",
+                    info = "local: Repeat a prompt on an interval",
+                },
+            }, items)
         end)
     end)
 

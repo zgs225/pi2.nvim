@@ -46,6 +46,7 @@
 ---@field _turn_rate? pi.TurnRate Generation-speed meter of the current run (see `pi.turn_rate`), reset on every `agent_start`.
 ---@field _last_stop_reason? string Stop reason of the last assistant turn (`message_end`), reset on `agent_start`. The sub-session settle path reads it as the file-less fallback for a failed run.
 ---@field _last_error_message? string `errorMessage` of that turn when `_last_stop_reason` is `"error"`.
+---@field _last_assistant_text? string Visible text of the last assistant message (`message_end`), reset on `agent_start`; empty string when the turn produced no text. Passed to the loop core on settle for `until_marker`.
 ---@field session_file? string Backend-reported session file path (from get_state responses). Lets the resume picker detect "still open in another tab" without extra RPC round-trips.
 ---@field startup_announcements table<string, pi.StartupAnnouncement> Extension startup data (keys ending with `:startup`) shown in the system preamble. Process-level: persists across session switches.
 ---@field system_errors pi.SystemErrorEntry[]
@@ -653,6 +654,68 @@ local function reset_todo_state(session)
     end
 end
 
+--- Clear a session's timed loops when the loop module is already loaded.
+--- Loop support is lazy (it loads on /loop, :PiLoop or pi.loop_*), so session
+--- teardown paths must never require it: sessions without loops pay nothing.
+--- Idempotent; the loop core owns timer shutdown and UI sync.
+---@param session pi.Session?
+local function clear_loop_state(session)
+    if type(session) ~= "table" then
+        return
+    end
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.clear_session) ~= "function" then
+        return
+    end
+    local ok, err = pcall(Loop.clear_session, session)
+    if not ok then
+        Notify.warn("loop cleanup failed: " .. tostring(err))
+    end
+end
+
+--- Hand an authoritative settle to the loop core when it is already loaded.
+--- Deferred one tick so a loop core that starts the next due round from this
+--- callback does not re-enter event routing.
+---@param session pi.Session
+---@param info { aborted?: boolean, error?: boolean, error_message?: string, final_text?: string }
+local function notify_loop_settled(session, info)
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.on_session_settled) ~= "function" then
+        return
+    end
+    vim.schedule(function()
+        local current = package.loaded["pi.loop"]
+        if type(current) ~= "table" or type(current.on_session_settled) ~= "function" then
+            return
+        end
+        local ok, err = pcall(current.on_session_settled, session, info)
+        if not ok then
+            Notify.warn("loop settle handling failed: " .. tostring(err))
+        end
+    end)
+end
+
+--- Tell the loop core that a session-level busy state (compaction/retry)
+--- ended, when it is already loaded. Deferred one tick so a loop core that
+--- starts a due round from this callback does not re-enter event routing.
+---@param session pi.Session
+local function notify_loop_idle(session)
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.on_session_idle) ~= "function" then
+        return
+    end
+    vim.schedule(function()
+        local current = package.loaded["pi.loop"]
+        if type(current) ~= "table" or type(current.on_session_idle) ~= "function" then
+            return
+        end
+        local ok, err = pcall(current.on_session_idle, session)
+        if not ok then
+            Notify.warn("loop idle handling failed: " .. tostring(err))
+        end
+    end)
+end
+
 --- Bind a tab's chat UI to a session process. Detaches any prior bindings on
 --- either side without stopping RPC processes.
 ---@param session pi.Session
@@ -727,6 +790,7 @@ local function detach_tab(tab)
             if not (session.rpc and session.rpc:is_running()) then
                 Attention.clear_session(session)
             end
+            clear_loop_state(session)
             session.attached_tab = nil
             session.tab = nil
             session.chat = nil
@@ -1680,6 +1744,7 @@ function M.handle_event(session, msg)
         -- A new run supersedes the previous turn's outcome.
         session._last_stop_reason = nil
         session._last_error_message = nil
+        session._last_assistant_text = nil
         session._detached_retrying = false
         require("pi.terminal_status").on_run_start(session)
         -- A retry / post-compaction start begins a fresh speed measurement: the
@@ -1722,6 +1787,14 @@ function M.handle_event(session, msg)
         end
         if chat then
             chat:set_status(nil)
+        end
+        if package.loaded["pi.loop"] then
+            notify_loop_settled(session, {
+                aborted = msg.aborted == true or session._last_stop_reason == "aborted",
+                error = session._last_stop_reason == "error",
+                error_message = session._last_error_message,
+                final_text = session._last_assistant_text,
+            })
         end
     elseif t == "message_update" then
         local event = msg.assistantMessageEvent
@@ -1862,6 +1935,7 @@ function M.handle_event(session, msg)
         warn_budget_once(session, push_budget(session))
         warn_thrash(session)
         notify_terminal_status()
+        notify_loop_idle(session)
     elseif t == "auto_retry_start" then
         session._detached_retrying = true
         mark_run_start(session)
@@ -1892,6 +1966,7 @@ function M.handle_event(session, msg)
             end
         end
         notify_terminal_status()
+        notify_loop_idle(session)
     elseif t == "summarization_retry_scheduled" then
         -- Transient error while generating a compaction or branch summary.
         -- Compaction retries are already covered by the ongoing compaction
@@ -2021,6 +2096,7 @@ function M.handle_event(session, msg)
         end
         -- The session object is gone from the registry; drop its todo state.
         prune_todo_state(session)
+        clear_loop_state(session)
         -- The process (and its cwd) is gone: hand the worktree back. The
         -- once-only guard makes this a no-op when close_session()/stop()
         -- already released it before the async exit dispatch arrived.
@@ -2074,6 +2150,26 @@ function M.handle_event(session, msg)
                     and message.errorMessage ~= ""
                     and message.errorMessage
                 or nil
+            -- Capture visible assistant text only (text string/blocks; never
+            -- thinking or toolCall) so a loop's until_marker can inspect the
+            -- final answer on settle. Always assign, even when empty, so text
+            -- from an earlier turn cannot linger.
+            local content = message.content
+            local text = ""
+            if type(content) == "string" then
+                text = content
+            elseif type(content) == "table" then
+                local parts = {}
+                for _, block in ipairs(content) do
+                    if type(block) == "table" and block.type == "text" and type(block.text) == "string" then
+                        parts[#parts + 1] = block.text
+                    elseif type(block) == "string" then
+                        parts[#parts + 1] = block
+                    end
+                end
+                text = table.concat(parts, "\n")
+            end
+            session._last_assistant_text = text
         end
         if type(message) == "table" and message.stopReason == "error" then
             require("pi.ui.sessions").mark_error(session)
@@ -2145,6 +2241,7 @@ finish_compaction_rebuild = function(session, flush_queue, will_retry)
         for _, queued_msg in ipairs(queued) do
             M.handle_event(session, queued_msg)
         end
+        notify_loop_idle(session)
         return
     end
     chat:set_compacting(false)
@@ -2164,6 +2261,7 @@ finish_compaction_rebuild = function(session, flush_queue, will_retry)
         end
         M.handle_event(session, queued_msg)
     end
+    notify_loop_idle(session)
 end
 
 ---@param session pi.Session
@@ -2413,6 +2511,7 @@ function M.close_session(session)
         remove_session_tasks(session.id)
     end
     Attention.clear_session(session)
+    clear_loop_state(session)
     -- Process first, worktree second: the backend's cwd must be gone before
     -- the directory is (see release_session_worktree's once-only guard, which
     -- also absorbs the later _process_exit dispatch).
@@ -2580,6 +2679,7 @@ function M.stop()
     end
 
     Attention.clear_session(session)
+    clear_loop_state(session)
     -- Same ordering/once-only contract as close_session: the process stops
     -- first, then its worktree is handed off for cleanup.
     session.rpc:stop()
@@ -2633,6 +2733,7 @@ local function start_new_session(session)
                 require("pi.ui.sessions").clear_flags(session)
                 require("pi.ui.sessions").request_refresh()
                 reset_todo_state(session)
+                clear_loop_state(session)
                 session.startup_announcements = {}
                 session.system_errors = {}
                 session.changed_files = {}
@@ -2976,6 +3077,9 @@ end
 --- backend moved the leaf and the active branch's context changed.
 ---@param session pi.Session
 function M.reload_messages(session)
+    -- A reload replaces the active conversation (fork / clone / tree branch):
+    -- timed loops belong to the old conversation epoch, so drop them.
+    clear_loop_state(session)
     vim.schedule(function()
         session.changed_files = {}
         session._pending_file_change_args = nil
@@ -3162,6 +3266,11 @@ function load_session(session, session_path, opts, callback)
         require("pi.ui.sessions").clear_flags(session)
         require("pi.ui.sessions").request_refresh()
         reset_todo_state(session)
+        if opts.rebind_parent_context ~= false then
+            -- A resume replaces the conversation file in place; view switches
+            -- (rebind_parent_context = false) keep the viewed session's loops.
+            clear_loop_state(session)
+        end
         -- The resumed session's model was restored from its session file by
         -- core; adopt it as this tab's pin.
         refresh_state_and_pin(session)
@@ -3308,17 +3417,37 @@ end
 ---@param session pi.Session
 ---@return boolean active
 ---@return string? what "working"|"compacting"|"retrying"
-local function run_in_flight(session)
+function M.is_run_in_flight(session)
+    if type(session) ~= "table" then
+        return false, nil
+    end
     local chat = session.chat
     if chat then
-        if chat.is_compacting and chat:is_compacting() then
+        if type(chat.is_compacting) == "function" then
+            if chat:is_compacting() then
+                return true, "compacting"
+            end
+        elseif session._detached_compacting then
             return true, "compacting"
         end
-        if chat.is_retrying and chat:is_retrying() then
+        if type(chat.is_retrying) == "function" then
+            if chat:is_retrying() then
+                return true, "retrying"
+            end
+        elseif session._detached_retrying then
             return true, "retrying"
         end
-        if chat.is_streaming and chat:is_streaming() then
-            return true, "working"
+        if type(chat.is_streaming) == "function" then
+            if chat:is_streaming() then
+                return true, "working"
+            end
+        end
+    else
+        if session._detached_compacting then
+            return true, "compacting"
+        end
+        if session._detached_retrying then
+            return true, "retrying"
         end
     end
     if session._detached_busy then
@@ -3356,7 +3485,7 @@ local function open_resume_target(session_path, opts, new_tab, resume)
         do_open_resume_target(session_path, opts, new_tab, resume)
         return
     end
-    local active, what = run_in_flight(current)
+    local active, what = M.is_run_in_flight(current)
     if not active then
         do_open_resume_target(session_path, opts, new_tab, resume)
         return
@@ -4562,6 +4691,7 @@ function M.setup_autocmds()
         callback = function()
             for _, session in pairs(registry) do
                 Attention.clear_session(session)
+                clear_loop_state(session)
                 session.rpc:stop()
             end
         end,

@@ -101,7 +101,10 @@ describe("pi.ui.chat unified UI toggle", function()
         assert.is_nil(Todo.win(tab))
         assert.is_nil(Compactions.win(tab), "compactions panel closed with the UI")
         assert.is_false(chat:ui_visible())
-        assert.same({ sessions = true, tasks = true, todo = false, compactions = true }, chat._hidden_panels)
+        assert.same(
+            { sessions = true, tasks = true, todo = false, compactions = true, loops = false },
+            chat._hidden_panels
+        )
         assert.are.equal(1, #vim.api.nvim_tabpage_list_wins(0), "only the editor window is left")
 
         chat:show_ui()

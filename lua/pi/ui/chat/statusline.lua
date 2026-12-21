@@ -40,6 +40,7 @@
 ---@field abort_hint string? Transient "press <Esc> again to abort" hint
 ---@field aborted_notice string? Transient "Aborted" confirmation
 ---@field queue_count integer Number of pending (steer/follow-up) queue entries
+---@field loop_summary pi.LoopSummary? Timed-loop summary for the loop statusline component (`nil` = no loops)
 ---@field compaction_budget pi.CompactionBudget? Distance to pi's automatic compaction threshold (nil = unknown). Shape: `{ window, reserve, keep, threshold, pathological, enabled, invalid? }` — only threshold/enabled/pathological/invalid change the countdown
 
 ---@class pi.StatusLine
@@ -387,6 +388,35 @@ function builtin.queue(state)
     return tostring(state.queue_count), "PiPendingQueueLabel"
 end
 
+--- Timed-loop summary: `↻ 2 active · running`, `↻ 2 active · 1 paused`,
+--- or `⏸ 2 paused` when every loop is paused. Hidden without loops.
+function builtin.loop(state)
+    local summary = state.loop_summary
+    if type(summary) ~= "table" then
+        return nil
+    end
+    local total = tonumber(summary.total) or 0
+    if total <= 0 then
+        return nil
+    end
+    local running = tonumber(summary.running) or 0
+    local waiting = tonumber(summary.waiting) or 0
+    local paused = tonumber(summary.paused) or 0
+    if running > 0 then
+        local glyph = tostring(Config.options.labels.loop_message or "")
+        return glyph .. " " .. tostring(total) .. " active · running", "PiLoopStatus"
+    end
+    if waiting > 0 then
+        local glyph = tostring(Config.options.labels.loop_message or "")
+        local text = glyph .. " " .. tostring(total) .. " active"
+        if paused > 0 then
+            text = text .. " · " .. tostring(paused) .. " paused"
+        end
+        return text, "PiLoopStatus"
+    end
+    return "⏸ " .. tostring(total) .. " paused", "PiLoopStatusPaused"
+end
+
 --- off / minimal / low / medium / high / xhigh / max
 function builtin.thinking(state)
     if not state.model_reasoning or not state.thinking_level or state.thinking_level == "" then
@@ -418,6 +448,7 @@ local function new_state()
         abort_hint = nil,
         aborted_notice = nil,
         queue_count = 0,
+        loop_summary = nil,
         compaction_budget = nil,
     }
 end
@@ -598,6 +629,35 @@ end
 ---@param count integer
 function StatusLine:set_queue_count(count)
     self._state.queue_count = count
+    self:render()
+end
+
+--- Whether two loop summaries carry the same displayed fields.
+---@param a pi.LoopSummary?
+---@param b pi.LoopSummary?
+---@return boolean
+local function loop_summary_equal(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    return a.total == b.total
+        and a.waiting == b.waiting
+        and a.running == b.running
+        and a.paused == b.paused
+        and a.next_due_at == b.next_due_at
+end
+
+--- Set or clear the timed-loop summary shown by the loop component.
+---@param summary pi.LoopSummary?
+function StatusLine:set_loop_summary(summary)
+    if loop_summary_equal(self._state.loop_summary, summary) then
+        self._state.loop_summary = summary
+        return
+    end
+    self._state.loop_summary = summary
     self:render()
 end
 

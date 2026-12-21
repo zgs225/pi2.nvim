@@ -361,16 +361,27 @@ end
 
 --- Two-pass command matching: prefix matches then fuzzy matches.
 --- Skills are also matched by their short name (after "skill:").
+--- Local commands are included alongside backend commands, with duplicate
+--- names deduped in favor of the backend command.
 --- Calls make_item(cmd, is_fuzzy) for each result.
 ---@param prefix string typed text after /
 ---@param make_item fun(cmd: pi.SlashCommand, is_fuzzy: boolean): table
 ---@return table[]
 function M.complete_commands(prefix, make_item)
     local commands = CommandsCache.list()
+    local local_commands = CommandsCache.local_list()
     if prefix == "" then
         local items = {}
+        local seen = {}
         for _, cmd in ipairs(commands) do
+            seen[cmd.name] = true
             items[#items + 1] = make_item(cmd, false)
+        end
+        for _, cmd in ipairs(local_commands) do
+            if not seen[cmd.name] then
+                seen[cmd.name] = true
+                items[#items + 1] = make_item(cmd, false)
+            end
         end
         return items
     end
@@ -378,6 +389,7 @@ function M.complete_commands(prefix, make_item)
     local lprefix = prefix:lower()
     local items = {}
     local seen = {}
+    local backend_names = {}
 
     --- Check if lprefix is a prefix of name.
     ---@param name string already lowercased
@@ -396,6 +408,7 @@ function M.complete_commands(prefix, make_item)
 
     -- Pass 1: prefix matches on full name or skill short name
     for _, cmd in ipairs(commands) do
+        backend_names[cmd.name] = true
         local lname = cmd.name:lower()
         local short = skill_short(cmd)
         if is_prefix(lname) or (short and is_prefix(short)) then
@@ -403,10 +416,29 @@ function M.complete_commands(prefix, make_item)
             items[#items + 1] = make_item(cmd, false)
         end
     end
+    for _, cmd in ipairs(local_commands) do
+        if not seen[cmd.name] and not backend_names[cmd.name] then
+            local lname = cmd.name:lower()
+            local short = skill_short(cmd)
+            if is_prefix(lname) or (short and is_prefix(short)) then
+                seen[cmd.name] = true
+                items[#items + 1] = make_item(cmd, false)
+            end
+        end
+    end
 
     -- Pass 2: fuzzy matches on full name or skill short name
     for _, cmd in ipairs(commands) do
         if not seen[cmd.name] then
+            local lname = cmd.name:lower()
+            local short = skill_short(cmd)
+            if fuzzy_match_lower(lprefix, lname) or (short and fuzzy_match_lower(lprefix, short)) then
+                items[#items + 1] = make_item(cmd, true)
+            end
+        end
+    end
+    for _, cmd in ipairs(local_commands) do
+        if not seen[cmd.name] and not backend_names[cmd.name] then
             local lname = cmd.name:lower()
             local short = skill_short(cmd)
             if fuzzy_match_lower(lprefix, lname) or (short and fuzzy_match_lower(lprefix, short)) then

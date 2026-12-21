@@ -1,0 +1,2080 @@
+--- Session-scoped timed loops (core state machine, scheduling and parsing).
+---
+--- Pure Lua module: no top-level UI/manager requires, no persistence, no LLM
+--- tools and no backend extension. All state is kept per session object in a
+--- module-local registry; returned loop tables are snapshots/copies.
+
+local M = {}
+
+local uv = vim.uv or vim.loop
+
+local MIN_INTERVAL_MS = 60000
+local DEFAULT_INTERVAL_MS = 600000
+local MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000
+local MAX_ACTIVE_LOOPS = 50
+local DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+local BUSY_FALLBACK_MS = 30000
+
+local UNIT_MS = {
+    s = 1000,
+    m = 60000,
+    h = 3600000,
+    d = 86400000,
+}
+
+local LOCAL_COMMANDS = {
+    ["/loop"] = true,
+    ["/new"] = true,
+    ["/tree"] = true,
+    ["/fork"] = true,
+    ["/clone"] = true,
+}
+
+local MANAGEMENT_COMMANDS = {
+    list = true,
+    status = true,
+    pause = true,
+    resume = true,
+    run = true,
+    stop = true,
+}
+
+---@class pi.Loop
+---@field id string 8-char lowercase hex, unique among active loops in a session
+---@field prompt string
+---@field interval_ms integer
+---@field created_at integer
+---@field expires_at integer
+---@field max_iterations? integer
+---@field iterations integer
+---@field state "waiting"|"running"|"paused"
+---@field next_due_at? integer
+---@field paused_reason? string
+---@field last_started_at? integer
+---@field last_settled_at? integer
+---@field consecutive_failures integer
+---@field until_marker? string
+
+---@class pi.LoopSummary
+---@field total integer
+---@field waiting integer
+---@field running integer
+---@field paused integer
+---@field next_due_at? integer Earliest waiting due time
+
+---@class pi.LoopInternal
+---@field id string
+---@field prompt string
+---@field interval_ms integer
+---@field created_at integer
+---@field expires_at integer
+---@field max_iterations? integer
+---@field iterations integer
+---@field state "waiting"|"running"|"paused"
+---@field next_due_at? integer
+---@field paused_reason? string
+---@field last_started_at? integer
+---@field last_settled_at? integer
+---@field consecutive_failures integer
+---@field until_marker? string
+---@field _seq integer
+---@field pending_extra boolean
+---@field pending_extra_at? integer
+
+---@class pi.LoopActiveRun
+---@field loop_id string
+---@field token integer
+---@field kind "scheduled"|"extra"
+---@field preserve_due_at? integer
+---@field was_paused boolean
+---@field restore_paused_reason? string
+
+---@class pi.LoopSessionState
+---@field session pi.Session
+---@field loops table<string, pi.LoopInternal>
+---@field next_seq integer
+---@field next_token integer
+---@field timer? uv.uv_timer_t
+---@field active_run? pi.LoopActiveRun
+---@field running_loop_id? string
+---@field dirty boolean
+---@field processing boolean
+---@field process_pending boolean
+---@field epoch integer
+---@field _invalid? boolean
+
+---@type table<pi.Session, pi.LoopSessionState>
+local sessions = {}
+
+---@type fun(session: pi.Session)[]
+local listeners = {}
+
+---@type { fn?: fun(): integer|nil }
+local clock = { fn = nil }
+
+---@type fun(state: pi.LoopSessionState, session: pi.Session, now: integer)|nil
+local process_session = nil
+
+---@type fun(state: pi.LoopSessionState, session: pi.Session, now: integer)|nil
+local commit = nil
+
+---@type fun(state: pi.LoopSessionState, now: integer)|nil
+local arm_timer = nil
+
+---@type fun(state: pi.LoopSessionState, session: pi.Session, loop: pi.LoopInternal, kind: "scheduled"|"extra", now: integer)|nil
+local start_loop = nil
+
+---@return integer
+local function default_now_ms()
+    return math.floor(uv.hrtime() / 1e6)
+end
+
+---@return integer
+local function current_ms()
+    if clock.fn then
+        local value = clock.fn()
+        if type(value) == "number" then
+            return math.floor(value)
+        end
+    end
+    return default_now_ms()
+end
+
+---@return table
+local function loop_config()
+    local ok, Config = pcall(require, "pi.config")
+    if ok and type(Config) == "table" and type(Config.options) == "table" then
+        local cfg = Config.options.loop
+        if type(cfg) == "table" then
+            return cfg
+        end
+    end
+    return {}
+end
+
+---@return integer
+local function default_interval_ms()
+    local value = loop_config().default_interval_ms
+    if type(value) == "number" and value == value and value > 0 and value < math.huge then
+        local ms = math.floor(value)
+        if ms < MIN_INTERVAL_MS then
+            return MIN_INTERVAL_MS
+        end
+        return ms
+    end
+    return DEFAULT_INTERVAL_MS
+end
+
+---@return integer
+local function max_consecutive_failures()
+    local value = loop_config().max_consecutive_failures
+    if type(value) == "number" and value == value and value >= 1 and value < math.huge then
+        return math.floor(value)
+    end
+    return DEFAULT_MAX_CONSECUTIVE_FAILURES
+end
+
+---@param kind "info"|"warn"|"error"
+---@param message string
+local function notify(kind, message)
+    local ok, Notify = pcall(require, "pi.notify")
+    if ok and type(Notify) == "table" and type(Notify[kind]) == "function" then
+        pcall(Notify[kind], message)
+        return
+    end
+    local levels = {
+        info = vim.log.levels.INFO,
+        warn = vim.log.levels.WARN,
+        error = vim.log.levels.ERROR,
+    }
+    pcall(vim.notify, message, levels[kind] or vim.log.levels.INFO)
+end
+
+---@param loop pi.LoopInternal
+---@return pi.Loop
+local function snapshot(loop)
+    return {
+        id = loop.id,
+        prompt = loop.prompt,
+        interval_ms = loop.interval_ms,
+        created_at = loop.created_at,
+        expires_at = loop.expires_at,
+        max_iterations = loop.max_iterations,
+        iterations = loop.iterations,
+        state = loop.state,
+        next_due_at = loop.next_due_at,
+        paused_reason = loop.paused_reason,
+        last_started_at = loop.last_started_at,
+        last_settled_at = loop.last_settled_at,
+        consecutive_failures = loop.consecutive_failures,
+        until_marker = loop.until_marker,
+    }
+end
+
+---@param session pi.Session
+---@return pi.LoopSessionState?
+local function get_state(session)
+    return sessions[session]
+end
+
+---@param session pi.Session
+---@return pi.LoopSessionState
+local function create_state(session)
+    local state = {
+        session = session,
+        loops = {},
+        next_seq = 0,
+        next_token = 0,
+        timer = nil,
+        active_run = nil,
+        running_loop_id = nil,
+        dirty = false,
+        processing = false,
+        process_pending = false,
+        epoch = 0,
+    }
+    sessions[session] = state
+    return state
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+local function remove_loop_internal(state, loop)
+    if state.loops[loop.id] == loop then
+        state.loops[loop.id] = nil
+        state.dirty = true
+    end
+    if state.running_loop_id == loop.id then
+        local ar = state.active_run
+        if not (ar and ar.loop_id == loop.id) then
+            state.running_loop_id = nil
+        end
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param id string|nil
+---@return pi.LoopInternal|nil, string|nil
+local function resolve_loop(state, id)
+    if not state or next(state.loops) == nil then
+        return nil, "no loops"
+    end
+    if id == nil then
+        local count, only = 0, nil
+        for _, loop in pairs(state.loops) do
+            count = count + 1
+            only = loop
+            if count > 1 then
+                break
+            end
+        end
+        if count == 0 then
+            return nil, "no loops"
+        end
+        if count > 1 then
+            return nil, "multiple loops; specify an id"
+        end
+        return only, nil
+    end
+    if type(id) ~= "string" or id == "" then
+        return nil, "invalid loop id"
+    end
+    local exact = state.loops[id]
+    if exact then
+        return exact, nil
+    end
+    ---@type pi.LoopInternal[]
+    local matches = {}
+    for loop_id, loop in pairs(state.loops) do
+        if loop_id:sub(1, #id) == id then
+            matches[#matches + 1] = loop
+        end
+    end
+    if #matches == 1 then
+        return matches[1], nil
+    end
+    if #matches > 1 then
+        return nil, "ambiguous loop id '" .. id .. "'"
+    end
+    return nil, "no loop with id '" .. id .. "'"
+end
+
+---@param session pi.Session
+---@param id? string
+---@return pi.LoopInternal|nil, pi.LoopSessionState|nil, string|nil
+local function resolve_with_state(session, id)
+    local state = get_state(session)
+    if not state then
+        return nil, nil, "no loops"
+    end
+    local loop, err = resolve_loop(state, id)
+    if not loop then
+        return nil, state, err
+    end
+    return loop, state, nil
+end
+
+---@param state pi.LoopSessionState
+---@return pi.LoopInternal[]
+local function sorted_loops(state)
+    local arr = {}
+    for _, loop in pairs(state.loops) do
+        arr[#arr + 1] = loop
+    end
+    table.sort(arr, function(a, b)
+        local rank_a = a.state == "running" and 1 or (a.state == "waiting" and 2 or 3)
+        local rank_b = b.state == "running" and 1 or (b.state == "waiting" and 2 or 3)
+        if rank_a ~= rank_b then
+            return rank_a < rank_b
+        end
+        if a.state == "waiting" then
+            local due_a = a.next_due_at or math.huge
+            local due_b = b.next_due_at or math.huge
+            if due_a ~= due_b then
+                return due_a < due_b
+            end
+        end
+        return a._seq < b._seq
+    end)
+    return arr
+end
+
+---@param token string
+---@return boolean
+local function looks_duration_token(token)
+    if type(token) ~= "string" then
+        return false
+    end
+    if token:match("^[%-+]?%d+%.?%d*[%a]$") then
+        return true
+    end
+    if token:match("^[%-+]?%.%d+[%a]$") then
+        return true
+    end
+    return false
+end
+
+---@param token string
+---@return integer|nil, string|nil
+local function parse_duration_token(token)
+    if type(token) ~= "string" then
+        return nil, "invalid duration"
+    end
+    local text = vim.trim(token)
+    if text == "" then
+        return nil, "invalid duration"
+    end
+    if text:sub(1, 1) == "-" or text:sub(1, 1) == "+" then
+        return nil, "duration must be positive"
+    end
+    local unit = text:sub(-1)
+    local factor = UNIT_MS[unit]
+    if not factor then
+        return nil, "invalid duration unit (use s/m/h/d)"
+    end
+    local number_text = text:sub(1, -2)
+    if not (number_text:match("^%d+%.?%d*$") or number_text:match("^%.%d+$")) then
+        return nil, "invalid duration '" .. text .. "'"
+    end
+    local value = tonumber(number_text)
+    if not value or value ~= value or value <= 0 or value == math.huge then
+        return nil, "duration must be positive"
+    end
+    local ms = math.floor(value * factor + 0.5)
+    if ms < 1 then
+        return nil, "duration is too small"
+    end
+    return ms, nil
+end
+
+---@param prompt any
+---@return string|nil
+local function validate_prompt(prompt)
+    if type(prompt) ~= "string" then
+        return "prompt is required"
+    end
+    local trimmed = vim.trim(prompt)
+    if trimmed == "" then
+        return "prompt is required"
+    end
+    local first = trimmed:match("^(%S+)")
+    if first and LOCAL_COMMANDS[first] then
+        return "prompt cannot start with local command '" .. first .. "'"
+    end
+    return nil
+end
+
+---@param value any
+---@param label string
+---@return integer|nil, string|nil
+local function validate_positive_ms(value, label)
+    if type(value) ~= "number" or value ~= value or value <= 0 or value == math.huge then
+        return nil, label .. " must be a positive number of milliseconds"
+    end
+    local ms = math.floor(value)
+    if ms < 1 then
+        return nil, label .. " is too small"
+    end
+    return ms, nil
+end
+
+---@param value any
+---@return integer|nil, string|nil
+local function validate_max_iterations(value)
+    if type(value) ~= "number" or value ~= value or value == math.huge or value ~= math.floor(value) then
+        return nil, "max_iterations must be a positive integer"
+    end
+    if value <= 0 then
+        return nil, "max_iterations must be a positive integer"
+    end
+    return math.floor(value), nil
+end
+
+---@param session any
+---@return boolean
+local function is_idle(session)
+    if session == nil then
+        return false
+    end
+    local rpc = session.rpc
+    if not rpc or type(rpc.is_running) ~= "function" then
+        return false
+    end
+    local ok, running = pcall(rpc.is_running, rpc)
+    if not ok or not running then
+        return false
+    end
+    local Manager = package.loaded["pi.sessions.manager"]
+    if type(Manager) == "table" and type(Manager.is_run_in_flight) == "function" then
+        local probe_ok, active = pcall(Manager.is_run_in_flight, session)
+        if probe_ok then
+            return not active
+        end
+    end
+    if session._detached_busy or session._detached_compacting or session._detached_retrying then
+        return false
+    end
+    local chat = session.chat
+    if chat then
+        local probes = { "is_streaming", "is_compacting", "is_retrying" }
+        for _, name in ipairs(probes) do
+            if type(chat[name]) == "function" then
+                local probe_ok, busy = pcall(chat[name], chat)
+                if not probe_ok or busy then
+                    return false
+                end
+            end
+        end
+    end
+    return true
+end
+
+---@param state pi.LoopSessionState
+---@return boolean
+local function has_active_loops(state)
+    for _, loop in pairs(state.loops) do
+        if loop.state == "waiting" or loop.state == "running" then
+            return true
+        end
+    end
+    return false
+end
+
+---@param state pi.LoopSessionState
+local function stop_and_close_timer(state)
+    local timer = state.timer
+    if not timer then
+        return
+    end
+    state.timer = nil
+    pcall(timer.stop, timer)
+    local ok, closing = pcall(timer.is_closing, timer)
+    if not ok or not closing then
+        pcall(timer.close, timer)
+    end
+end
+
+---@param state pi.LoopSessionState
+local function ensure_timer_policy(state)
+    if not has_active_loops(state) then
+        stop_and_close_timer(state)
+        return
+    end
+    if not state.timer then
+        local ok, timer = pcall(uv.new_timer)
+        if not ok then
+            notify("error", "Loop timer creation failed: " .. tostring(timer))
+        elseif not timer then
+            notify("error", "Loop timer creation failed: uv.new_timer returned nil")
+        else
+            state.timer = timer
+        end
+    end
+end
+
+--- Process one session from a timer callback, guarded against stale handles.
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param epoch integer
+local function tick_state(state, session, epoch)
+    if not state or state._invalid or sessions[session] ~= state or state.epoch ~= epoch then
+        return
+    end
+    local now = current_ms()
+    if process_session then
+        process_session(state, session, now)
+    end
+    if commit then
+        commit(state, session, now)
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param now integer
+arm_timer = function(state, now)
+    if not state or state._invalid then
+        return
+    end
+    state.epoch = (state.epoch or 0) + 1
+    local epoch = state.epoch
+    local session = state.session
+    ensure_timer_policy(state)
+    local timer = state.timer
+    if not timer then
+        return
+    end
+    pcall(timer.stop, timer)
+    if state.active_run then
+        return
+    end
+    local earliest = nil
+    local earliest_kind = nil
+    ---@param value integer|nil
+    ---@param kind "due"|"expiry"
+    local function consider(value, kind)
+        if value == nil then
+            return
+        end
+        if earliest == nil or value < earliest or (value == earliest and kind == "expiry") then
+            earliest = value
+            earliest_kind = kind
+        end
+    end
+    for _, loop in pairs(state.loops) do
+        local due = nil
+        if loop.state == "waiting" then
+            due = loop.next_due_at
+            if loop.pending_extra then
+                local extra_due = loop.pending_extra_at or now
+                if due == nil or extra_due < due then
+                    due = extra_due
+                end
+            end
+        elseif loop.state == "paused" and loop.pending_extra then
+            due = loop.pending_extra_at or now
+        end
+        consider(due, "due")
+        if loop.state ~= "running" then
+            consider(loop.expires_at, "expiry")
+        end
+    end
+    if earliest == nil then
+        return
+    end
+    local delay = earliest - now
+    if delay <= 0 then
+        if earliest_kind == "expiry" then
+            delay = 1
+        else
+            delay = BUSY_FALLBACK_MS
+        end
+    end
+    if delay < 1 then
+        delay = 1
+    end
+    local ok, err = pcall(timer.start, timer, delay, 0, function()
+        vim.schedule(function()
+            tick_state(state, session, epoch)
+        end)
+    end)
+    if not ok then
+        notify("error", "Loop timer start failed: " .. tostring(err))
+        stop_and_close_timer(state)
+    end
+end
+
+commit = function(state, session, now)
+    if not state or state._invalid then
+        return
+    end
+    local dirty = state.dirty
+    if not state.active_run and next(state.loops) == nil then
+        state.dirty = false
+        state._invalid = true
+        state.epoch = (state.epoch or 0) + 1
+        stop_and_close_timer(state)
+        if sessions[session] == state then
+            sessions[session] = nil
+        end
+        if dirty then
+            M._sync_ui(session)
+        end
+        return
+    end
+    arm_timer(state, now or current_ms())
+    if dirty then
+        state.dirty = false
+        M._sync_ui(session)
+    end
+end
+
+---@param loop pi.LoopInternal
+---@param now integer
+---@return boolean
+local function can_run_more(loop, now)
+    if now >= loop.expires_at then
+        return false
+    end
+    if loop.max_iterations and loop.iterations >= loop.max_iterations then
+        return false
+    end
+    return true
+end
+
+---@param state pi.LoopSessionState
+---@param now integer
+local function expire_loops(state, now)
+    local entries = {}
+    for id, loop in pairs(state.loops) do
+        local active = state.active_run and state.active_run.loop_id == id
+        if not active and loop.state ~= "running" then
+            if now >= loop.expires_at then
+                entries[#entries + 1] = { loop = loop, reason = "expired" }
+            elseif loop.max_iterations and loop.iterations >= loop.max_iterations then
+                entries[#entries + 1] = { loop = loop, reason = "max" }
+            end
+        end
+    end
+    table.sort(entries, function(a, b)
+        return a.loop._seq < b.loop._seq
+    end)
+    for _, entry in ipairs(entries) do
+        local loop = entry.loop
+        if state.loops[loop.id] == loop then
+            remove_loop_internal(state, loop)
+            if entry.reason == "expired" then
+                notify("warn", "Loop " .. loop.id .. " expired")
+            else
+                notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
+            end
+        end
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param now integer
+---@return table[]
+local function collect_due(state, now)
+    local candidates = {}
+    for _, loop in pairs(state.loops) do
+        if loop.state ~= "running" then
+            local due = nil
+            if loop.state == "waiting" then
+                due = loop.next_due_at
+                if loop.pending_extra then
+                    local extra_due = loop.pending_extra_at or now
+                    if due == nil or extra_due < due then
+                        due = extra_due
+                    end
+                end
+            elseif loop.state == "paused" and loop.pending_extra then
+                due = loop.pending_extra_at or now
+            end
+            if due ~= nil and due <= now then
+                candidates[#candidates + 1] = { loop = loop, due = due }
+            end
+        end
+    end
+    table.sort(candidates, function(a, b)
+        if a.due ~= b.due then
+            return a.due < b.due
+        end
+        return a.loop._seq < b.loop._seq
+    end)
+    return candidates
+end
+
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param loop pi.LoopInternal
+---@param ar pi.LoopActiveRun|nil
+---@param now integer
+local function complete_success(state, session, loop, ar, now)
+    local kind = ar and ar.kind or "scheduled"
+    local preserve = ar and ar.preserve_due_at or nil
+    local was_paused = ar and ar.was_paused or false
+    local restore_reason = ar and ar.restore_paused_reason or nil
+    state.active_run = nil
+    state.running_loop_id = nil
+    state.dirty = true
+    loop.last_settled_at = now
+    loop.consecutive_failures = 0
+    if loop.max_iterations and loop.iterations >= loop.max_iterations then
+        remove_loop_internal(state, loop)
+        notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
+        return
+    end
+    if now >= loop.expires_at then
+        remove_loop_internal(state, loop)
+        notify("warn", "Loop " .. loop.id .. " expired")
+        return
+    end
+    local resumed_due = loop.state == "waiting" and loop.next_due_at ~= nil and loop.next_due_at <= now
+    if was_paused then
+        loop.state = "paused"
+        loop.paused_reason = restore_reason or "paused by user"
+        loop.next_due_at = nil
+    elseif loop.state == "paused" then
+        loop.paused_reason = loop.paused_reason or "paused by user"
+        loop.next_due_at = nil
+    elseif resumed_due then
+        loop.state = "waiting"
+        loop.paused_reason = nil
+    else
+        loop.state = "waiting"
+        loop.paused_reason = nil
+        if kind == "extra" then
+            if preserve ~= nil then
+                loop.next_due_at = preserve
+            else
+                loop.next_due_at = now + loop.interval_ms
+            end
+        else
+            loop.next_due_at = now + loop.interval_ms
+        end
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param loop pi.LoopInternal
+---@param ar pi.LoopActiveRun
+---@param info table
+---@param now integer
+local function finish_settled_run(state, session, loop, ar, info, now)
+    local kind = ar.kind
+    local preserve = ar.preserve_due_at
+    local was_paused = ar.was_paused
+    local restore_reason = ar.restore_paused_reason
+    state.active_run = nil
+    state.running_loop_id = nil
+    state.dirty = true
+    loop.last_settled_at = now
+    local aborted = info.aborted == true
+    local is_error = info.error == true
+    if aborted then
+        loop.consecutive_failures = 0
+        loop.state = "paused"
+        loop.paused_reason = "aborted by user"
+        loop.next_due_at = nil
+        loop.pending_extra = false
+        loop.pending_extra_at = nil
+        notify("warn", "Loop " .. loop.id .. " paused: aborted by user")
+        return
+    end
+    if is_error then
+        loop.consecutive_failures = loop.consecutive_failures + 1
+        local max_failures = max_consecutive_failures()
+        local reason = "consecutive failures"
+        if type(info.error_message) == "string" and info.error_message ~= "" then
+            reason = info.error_message
+        end
+        if loop.consecutive_failures >= max_failures then
+            loop.state = "paused"
+            loop.paused_reason = reason
+            loop.next_due_at = nil
+            loop.pending_extra = false
+            loop.pending_extra_at = nil
+            notify(
+                "error",
+                string.format(
+                    "Loop %s paused after %d consecutive failures: %s",
+                    loop.id,
+                    loop.consecutive_failures,
+                    reason
+                )
+            )
+            return
+        end
+        local resumed_due = loop.state == "waiting" and loop.next_due_at ~= nil and loop.next_due_at <= now
+        if was_paused then
+            loop.state = "paused"
+            loop.paused_reason = restore_reason or "paused by user"
+            loop.next_due_at = nil
+        elseif loop.state == "paused" then
+            loop.paused_reason = loop.paused_reason or "paused by user"
+            loop.next_due_at = nil
+        elseif resumed_due then
+            loop.state = "waiting"
+            loop.paused_reason = nil
+        else
+            loop.state = "waiting"
+            loop.paused_reason = nil
+            if kind == "extra" and preserve ~= nil then
+                loop.next_due_at = preserve
+            else
+                loop.next_due_at = now + loop.interval_ms
+            end
+        end
+        notify(
+            "warn",
+            string.format(
+                "Loop %s iteration failed (%d/%d): %s",
+                loop.id,
+                loop.consecutive_failures,
+                max_failures,
+                reason
+            )
+        )
+        return
+    end
+    loop.consecutive_failures = 0
+    if
+        type(loop.until_marker) == "string"
+        and loop.until_marker ~= ""
+        and type(info.final_text) == "string"
+        and string.find(info.final_text, loop.until_marker, 1, true)
+    then
+        remove_loop_internal(state, loop)
+        notify("info", "Loop " .. loop.id .. " finished (completion condition met)")
+        return
+    end
+    if loop.max_iterations and loop.iterations >= loop.max_iterations then
+        remove_loop_internal(state, loop)
+        notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
+        return
+    end
+    if now >= loop.expires_at then
+        remove_loop_internal(state, loop)
+        notify("warn", "Loop " .. loop.id .. " expired")
+        return
+    end
+    local resumed_due = loop.state == "waiting" and loop.next_due_at ~= nil and loop.next_due_at <= now
+    if was_paused then
+        loop.state = "paused"
+        loop.paused_reason = restore_reason or "paused by user"
+        loop.next_due_at = nil
+    elseif loop.state == "paused" then
+        loop.paused_reason = loop.paused_reason or "paused by user"
+        loop.next_due_at = nil
+    elseif resumed_due then
+        loop.state = "waiting"
+        loop.paused_reason = nil
+    else
+        loop.state = "waiting"
+        loop.paused_reason = nil
+        if kind == "extra" and preserve ~= nil then
+            loop.next_due_at = preserve
+        else
+            loop.next_due_at = now + loop.interval_ms
+        end
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param now integer
+local function after_run_transition(state, session, now)
+    if not state or state._invalid then
+        return
+    end
+    if state.processing then
+        state.process_pending = true
+        return
+    end
+    if process_session then
+        process_session(state, session, now)
+    end
+    if commit then
+        commit(state, session, now)
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+---@param reason string
+---@param now integer
+local function fail_start(state, loop, reason, now)
+    state.active_run = nil
+    state.running_loop_id = nil
+    state.dirty = true
+    loop.consecutive_failures = loop.consecutive_failures + 1
+    loop.state = "paused"
+    loop.paused_reason = reason
+    loop.next_due_at = nil
+    loop.pending_extra = false
+    loop.pending_extra_at = nil
+    notify("error", "Loop " .. loop.id .. " paused: " .. reason)
+end
+
+start_loop = function(state, session, loop, kind, now)
+    if not state or state._invalid or not loop or state.loops[loop.id] ~= loop then
+        return
+    end
+    if not can_run_more(loop, now) then
+        if now >= loop.expires_at then
+            remove_loop_internal(state, loop)
+            notify("warn", "Loop " .. loop.id .. " expired")
+        else
+            remove_loop_internal(state, loop)
+            notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
+        end
+        return
+    end
+    state.next_token = state.next_token + 1
+    local token = state.next_token
+    local preserve_due = loop.next_due_at
+    local was_paused = loop.state == "paused"
+    local restore_reason = loop.paused_reason
+    if kind == "extra" then
+        loop.pending_extra = false
+        loop.pending_extra_at = nil
+    end
+    loop.state = "running"
+    loop.iterations = loop.iterations + 1
+    loop.last_started_at = now
+    loop.paused_reason = nil
+    if kind ~= "extra" then
+        loop.next_due_at = nil
+    end
+    state.running_loop_id = loop.id
+    state.active_run = {
+        loop_id = loop.id,
+        token = token,
+        kind = kind,
+        preserve_due_at = kind == "extra" and preserve_due or nil,
+        was_paused = kind == "extra" and was_paused or false,
+        restore_paused_reason = kind == "extra" and was_paused and restore_reason or nil,
+    }
+    state.dirty = true
+    local loop_id = loop.id
+    local iteration = loop.iterations
+
+    ---@param res any
+    local function on_response(res)
+        if state._invalid then
+            return
+        end
+        local ar = state.active_run
+        if not ar or ar.token ~= token or ar.loop_id ~= loop_id then
+            return
+        end
+        local now2 = current_ms()
+        local current = state.loops[loop_id]
+        if not current then
+            local release = false
+            if type(res) == "table" then
+                if res.success == false then
+                    release = true
+                elseif res.success == true and type(res.data) == "table" and res.data.disposition == "handled" then
+                    release = true
+                end
+            end
+            if release then
+                state.active_run = nil
+                state.running_loop_id = nil
+                state.dirty = true
+                after_run_transition(state, session, now2)
+            end
+            return
+        end
+        if type(res) ~= "table" then
+            fail_start(state, current, "invalid prompt response", now2)
+            after_run_transition(state, session, now2)
+            return
+        end
+        if res.success == false then
+            local reason = res.error
+            if type(reason) ~= "string" or reason == "" then
+                reason = res.message
+            end
+            if type(reason) ~= "string" or reason == "" then
+                reason = "prompt failed"
+            end
+            fail_start(state, current, reason, now2)
+            after_run_transition(state, session, now2)
+            return
+        end
+        if res.success == true and type(res.data) == "table" and res.data.disposition == "handled" then
+            complete_success(state, session, current, ar, now2)
+            after_run_transition(state, session, now2)
+            return
+        end
+    end
+
+    local chat = session.chat
+    if not chat or type(chat.submit_loop_prompt) ~= "function" then
+        local fail_reason = "session chat cannot submit loop prompts"
+        local ar = state.active_run
+        if ar and ar.token == token and ar.loop_id == loop_id then
+            fail_start(state, loop, fail_reason, current_ms())
+            after_run_transition(state, session, current_ms())
+        end
+        return
+    end
+    local ok, sent =
+        pcall(chat.submit_loop_prompt, chat, loop.prompt, { loop_id = loop_id, iteration = iteration }, on_response)
+    if not ok then
+        local ar = state.active_run
+        if ar and ar.token == token and ar.loop_id == loop_id then
+            fail_start(state, loop, "submit_loop_prompt failed: " .. tostring(sent), current_ms())
+            after_run_transition(state, session, current_ms())
+        end
+        return
+    end
+    if sent == false then
+        local ar = state.active_run
+        if ar and ar.token == token and ar.loop_id == loop_id then
+            fail_start(state, loop, "failed to submit loop prompt", current_ms())
+            after_run_transition(state, session, current_ms())
+        end
+    end
+end
+
+process_session = function(state, session, now)
+    if not state or state._invalid then
+        return
+    end
+    if state.processing then
+        state.process_pending = true
+        return
+    end
+    state.processing = true
+    state.process_pending = false
+    local guard = 0
+    while guard < 1000 do
+        guard = guard + 1
+        if state._invalid then
+            break
+        end
+        expire_loops(state, now)
+        if state.active_run then
+            break
+        end
+        if not is_idle(session) then
+            break
+        end
+        local due = collect_due(state, now)
+        if #due == 0 then
+            break
+        end
+        local candidate = due[1].loop
+        local kind = candidate.pending_extra and "extra" or "scheduled"
+        start_loop(state, session, candidate, kind, now)
+        if state.active_run then
+            break
+        end
+    end
+    state.processing = false
+    state.process_pending = false
+end
+
+---@param state pi.LoopSessionState
+---@return string
+local function generate_id(state)
+    for _ = 1, 200 do
+        local parts = {}
+        for i = 1, 8 do
+            parts[i] = string.format("%x", math.random(0, 15))
+        end
+        local id = table.concat(parts)
+        if not state.loops[id] then
+            return id
+        end
+    end
+    local seed = state.next_seq + 1
+    for attempt = 0, 1000 do
+        local id = string.format("%08x", (seed + attempt) % 4294967296)
+        if not state.loops[id] then
+            return id
+        end
+    end
+    error("pi.loop: unable to allocate a unique loop id")
+end
+
+---@param ms integer
+---@return string
+local function format_duration(ms)
+    if ms % 86400000 == 0 then
+        return string.format("%dd", ms / 86400000)
+    end
+    if ms % 3600000 == 0 then
+        return string.format("%dh", ms / 3600000)
+    end
+    if ms % 60000 == 0 then
+        return string.format("%dm", ms / 60000)
+    end
+    return string.format("%.1fs", ms / 1000)
+end
+
+--- Length in bytes of the UTF-8 character starting at byte `b`.
+---@param b integer
+---@return integer
+local function utf8_char_len(b)
+    if b < 0x80 then
+        return 1
+    elseif b < 0xe0 then
+        return 2
+    elseif b < 0xf0 then
+        return 3
+    end
+    return 4
+end
+
+--- Truncate `text` to at most `max_width` display columns, appending `…`.
+---@param text string
+---@param max_width integer
+---@return string
+local function truncate_text(text, max_width)
+    if vim.fn.strdisplaywidth(text) <= max_width then
+        return text
+    end
+    if max_width <= 1 then
+        return "…"
+    end
+    local target = max_width - 1
+    local acc, end_byte, i, n = 0, 0, 1, #text
+    while i <= n do
+        local len = utf8_char_len(text:byte(i))
+        local char_width = vim.fn.strdisplaywidth(text:sub(i, i + len - 1))
+        if acc + char_width > target then
+            break
+        end
+        acc = acc + char_width
+        end_byte = i + len - 1
+        i = i + len
+    end
+    return text:sub(1, end_byte) .. "…"
+end
+
+---@param loop pi.Loop
+---@return string
+local function loop_line(loop)
+    local max_text = loop.max_iterations and ("/" .. loop.max_iterations) or ""
+    local state_text = loop.state
+    if loop.state == "paused" and loop.paused_reason then
+        state_text = state_text .. " (" .. loop.paused_reason .. ")"
+    end
+    return string.format(
+        "%s [%s] %d%s every %s %s",
+        loop.id,
+        state_text,
+        loop.iterations,
+        max_text,
+        format_duration(loop.interval_ms),
+        truncate_text(loop.prompt, 80)
+    )
+end
+
+---@param loop pi.Loop
+---@return string
+local function loop_status_text(loop)
+    local max_text = loop.max_iterations and ("/" .. loop.max_iterations) or ""
+    local parts = {
+        "id=" .. loop.id,
+        "state=" .. loop.state,
+        "iterations=" .. loop.iterations .. max_text,
+        "interval=" .. format_duration(loop.interval_ms),
+        "prompt=" .. truncate_text(loop.prompt, 120),
+    }
+    if loop.next_due_at then
+        parts[#parts + 1] = "next_due_at=" .. tostring(loop.next_due_at)
+    end
+    if loop.paused_reason then
+        parts[#parts + 1] = "paused_reason=" .. loop.paused_reason
+    end
+    if loop.consecutive_failures > 0 then
+        parts[#parts + 1] = "consecutive_failures=" .. tostring(loop.consecutive_failures)
+    end
+    if type(loop.until_marker) == "string" and loop.until_marker ~= "" then
+        parts[#parts + 1] = "until=" .. loop.until_marker
+    end
+    return table.concat(parts, " ")
+end
+
+---@param text string
+---@return string[]
+local function split_tokens(text)
+    local tokens = {}
+    for token in text:gmatch("%S+") do
+        tokens[#tokens + 1] = token
+    end
+    return tokens
+end
+
+---@param session pi.Session
+local function notify_list(session)
+    local loops = M.list(session)
+    if #loops == 0 then
+        notify("info", "No loops")
+        return
+    end
+    local lines = {}
+    for _, loop in ipairs(loops) do
+        lines[#lines + 1] = loop_line(loop)
+    end
+    notify("info", table.concat(lines, "\n"))
+end
+
+---@param session pi.Session
+---@param id? string
+local function notify_status(session, id)
+    local result, err = M.status(session, id)
+    if err then
+        notify("warn", err)
+        return
+    end
+    if type(result) == "table" and result.id then
+        notify("info", loop_status_text(result))
+        return
+    end
+    if type(result) == "table" then
+        local lines = {}
+        for _, loop in ipairs(result) do
+            lines[#lines + 1] = loop_status_text(loop)
+        end
+        notify("info", table.concat(lines, "\n"))
+        return
+    end
+    notify("info", "No loops")
+end
+
+---@param session pi.Session
+---@param command string
+---@param id? string
+---@return boolean
+local function run_management(session, command, id)
+    if command == "list" then
+        notify_list(session)
+        return true
+    end
+    if command == "status" then
+        notify_status(session, id)
+        return true
+    end
+    if command == "pause" then
+        local loop, err = M.pause(session, id)
+        if not loop then
+            notify("error", err or "failed to pause loop")
+        end
+        return true
+    end
+    if command == "resume" then
+        local loop, err = M.resume(session, id)
+        if not loop then
+            notify("error", err or "failed to resume loop")
+        end
+        return true
+    end
+    if command == "run" then
+        local loop, err = M.run_now(session, id)
+        if not loop then
+            notify("error", err or "failed to run loop")
+        else
+            notify("info", "Loop " .. loop.id .. " run now")
+        end
+        return true
+    end
+    if command == "stop" then
+        local loop, err = M.stop(session, id)
+        if not loop then
+            notify("error", err or "failed to stop loop")
+        end
+        return true
+    end
+    return false
+end
+
+--- Parse `/loop` start arguments.
+---@param text string
+---@return table|nil, string|nil
+function M.parse_start_args(text)
+    if type(text) ~= "string" then
+        return nil, "expected a string"
+    end
+    local trimmed = vim.trim(text)
+    if trimmed == "" then
+        return nil, "prompt is required"
+    end
+    local tokens = split_tokens(trimmed)
+    local index = 1
+    ---@type string[]
+    local warnings = {}
+    local interval_ms = nil
+    local max_iterations = nil
+    local expires_in_ms = nil
+    local until_marker = nil
+    if index <= #tokens then
+        local candidate = tokens[index]
+        if
+            not candidate:match("^max=")
+            and not candidate:match("^for=")
+            and not candidate:match("^until=")
+            and looks_duration_token(candidate)
+        then
+            local ms, err = parse_duration_token(candidate)
+            if not ms then
+                return nil, err
+            end
+            if ms < MIN_INTERVAL_MS then
+                warnings[#warnings + 1] =
+                    string.format("interval %s is below the 1m minimum; clamping to 1m", candidate)
+                ms = MIN_INTERVAL_MS
+            end
+            interval_ms = ms
+            index = index + 1
+        end
+    end
+    while index <= #tokens do
+        local token = tokens[index]
+        if token:match("^max=") then
+            if max_iterations ~= nil then
+                return nil, "duplicate max= option"
+            end
+            local raw = token:sub(5)
+            if raw == "" or not raw:match("^%d+$") then
+                return nil, "max must be a positive integer"
+            end
+            local value = tonumber(raw)
+            if not value or value ~= value or value <= 0 or value == math.huge then
+                return nil, "max must be a positive integer"
+            end
+            max_iterations = math.floor(value)
+            index = index + 1
+        elseif token:match("^for=") then
+            if expires_in_ms ~= nil then
+                return nil, "duplicate for= option"
+            end
+            local raw = token:sub(5)
+            if raw == "" then
+                return nil, "for= requires a duration"
+            end
+            local ms, err = parse_duration_token(raw)
+            if not ms then
+                return nil, "invalid for= duration: " .. (err or raw)
+            end
+            if ms > MAX_TTL_MS then
+                return nil, "for= duration cannot exceed 30 days"
+            end
+            expires_in_ms = ms
+            index = index + 1
+        elseif token:match("^until=") then
+            if until_marker ~= nil then
+                return nil, "duplicate until= option"
+            end
+            local raw = token:sub(7)
+            if raw == "" then
+                return nil, "until= requires completion text"
+            end
+            until_marker = raw
+            index = index + 1
+        else
+            break
+        end
+    end
+    if index > #tokens then
+        return nil, "prompt is required"
+    end
+    local prompt = table.concat(tokens, " ", index)
+    local prompt_err = validate_prompt(prompt)
+    if prompt_err then
+        return nil, prompt_err
+    end
+    local opts = {
+        prompt = prompt,
+        interval_ms = interval_ms or default_interval_ms(),
+        expires_in_ms = expires_in_ms or MAX_TTL_MS,
+        warnings = warnings,
+    }
+    if max_iterations ~= nil then
+        opts.max_iterations = max_iterations
+    end
+    if until_marker ~= nil then
+        opts.until_marker = until_marker
+    end
+    return opts, nil
+end
+
+--- Start a loop in a session.
+---@param session pi.Session
+---@param opts table
+---@return pi.Loop|nil, string|nil
+function M.start(session, opts)
+    if session == nil then
+        return nil, "No active session"
+    end
+    if type(opts) ~= "table" then
+        return nil, "start options table is required"
+    end
+    if type(opts.prompt) ~= "string" then
+        return nil, "prompt is required"
+    end
+    local prompt = vim.trim(opts.prompt)
+    local prompt_err = validate_prompt(prompt)
+    if prompt_err then
+        return nil, prompt_err
+    end
+    ---@type string[]
+    local warnings = {}
+    local interval_ms = nil
+    if opts.interval_ms ~= nil then
+        local ms, err = validate_positive_ms(opts.interval_ms, "interval_ms")
+        if not ms then
+            return nil, err
+        end
+        interval_ms = ms
+    elseif opts.interval ~= nil then
+        if type(opts.interval) == "string" then
+            local ms, err = parse_duration_token(opts.interval)
+            if not ms then
+                return nil, "invalid interval: " .. (err or opts.interval)
+            end
+            interval_ms = ms
+        elseif type(opts.interval) == "number" then
+            local ms, err = validate_positive_ms(opts.interval, "interval")
+            if not ms then
+                return nil, err
+            end
+            interval_ms = ms
+        else
+            return nil, "interval must be a duration string or number of milliseconds"
+        end
+    end
+    if interval_ms == nil then
+        interval_ms = default_interval_ms()
+    end
+    if interval_ms < MIN_INTERVAL_MS then
+        warnings[#warnings + 1] = "interval is below the 1m minimum; clamping to 1m"
+        interval_ms = MIN_INTERVAL_MS
+    end
+    local max_iterations = nil
+    if opts.max_iterations ~= nil then
+        local value, err = validate_max_iterations(opts.max_iterations)
+        if not value then
+            return nil, err
+        end
+        max_iterations = value
+    end
+    local expires_in_ms = nil
+    if opts.expires_in_ms ~= nil then
+        local ms, err = validate_positive_ms(opts.expires_in_ms, "expires_in_ms")
+        if not ms then
+            return nil, err
+        end
+        if ms > MAX_TTL_MS then
+            return nil, "duration cannot exceed 30 days"
+        end
+        expires_in_ms = ms
+    elseif opts.duration ~= nil then
+        local ms = nil
+        if type(opts.duration) == "string" then
+            local parsed, err = parse_duration_token(opts.duration)
+            if not parsed then
+                return nil, "invalid duration: " .. (err or opts.duration)
+            end
+            ms = parsed
+        elseif type(opts.duration) == "number" then
+            local parsed, err = validate_positive_ms(opts.duration, "duration")
+            if not parsed then
+                return nil, err
+            end
+            ms = parsed
+        else
+            return nil, "duration must be a duration string or number of milliseconds"
+        end
+        if ms > MAX_TTL_MS then
+            return nil, "duration cannot exceed 30 days"
+        end
+        expires_in_ms = ms
+    else
+        expires_in_ms = MAX_TTL_MS
+    end
+    local until_marker = nil
+    if opts.until_marker ~= nil then
+        if type(opts.until_marker) ~= "string" or vim.trim(opts.until_marker) == "" then
+            return nil, "until_marker must be a non-empty string"
+        end
+        until_marker = opts.until_marker
+    end
+    local existing = get_state(session)
+    local active_count = 0
+    if existing then
+        for _ in pairs(existing.loops) do
+            active_count = active_count + 1
+        end
+    end
+    if active_count >= MAX_ACTIVE_LOOPS then
+        return nil, string.format("too many active loops (max %d)", MAX_ACTIVE_LOOPS)
+    end
+    local state = existing or create_state(session)
+    local now = current_ms()
+    local id = generate_id(state)
+    local loop = {
+        id = id,
+        prompt = prompt,
+        interval_ms = interval_ms,
+        created_at = now,
+        expires_at = now + expires_in_ms,
+        max_iterations = max_iterations,
+        iterations = 0,
+        state = "waiting",
+        next_due_at = now,
+        paused_reason = nil,
+        last_started_at = nil,
+        last_settled_at = nil,
+        consecutive_failures = 0,
+        until_marker = until_marker,
+        _seq = state.next_seq,
+        pending_extra = false,
+        pending_extra_at = nil,
+    }
+    state.next_seq = state.next_seq + 1
+    state.loops[id] = loop
+    state.dirty = true
+    for _, warning in ipairs(warnings) do
+        notify("warn", warning)
+    end
+    notify("info", "Loop " .. id .. " started")
+    process_session(state, session, now)
+    commit(state, session, now)
+    return snapshot(loop), nil
+end
+
+--- List loops for a session as sorted snapshots.
+---@param session pi.Session
+---@return pi.Loop[]
+function M.list(session)
+    local state = get_state(session)
+    if not state then
+        return {}
+    end
+    local result = {}
+    for _, loop in ipairs(sorted_loops(state)) do
+        result[#result + 1] = snapshot(loop)
+    end
+    return result
+end
+
+--- Get one loop (by id/prefix) or an overview when id is omitted.
+---@param session pi.Session
+---@param id? string
+---@return pi.Loop|pi.Loop[]|nil, string|nil
+function M.status(session, id)
+    local state = get_state(session)
+    if id ~= nil then
+        if not state then
+            return nil, "no loops"
+        end
+        local loop, err = resolve_loop(state, id)
+        if not loop then
+            return nil, err
+        end
+        return snapshot(loop), nil
+    end
+    if not state then
+        return nil, "no loops"
+    end
+    local count = 0
+    for _ in pairs(state.loops) do
+        count = count + 1
+    end
+    if count == 0 then
+        return nil, "no loops"
+    end
+    if count == 1 then
+        for _, loop in pairs(state.loops) do
+            return snapshot(loop), nil
+        end
+    end
+    return M.list(session), nil
+end
+
+--- Pause a loop. A currently running round is not aborted.
+---@param session pi.Session
+---@param id? string
+---@return pi.Loop|nil, string|nil
+function M.pause(session, id)
+    local loop, state, err = resolve_with_state(session, id)
+    if not loop then
+        return nil, err
+    end
+    if not state then
+        return nil, "no loops"
+    end
+    if loop.state == "paused" then
+        if loop.pending_extra or loop.pending_extra_at ~= nil then
+            loop.pending_extra = false
+            loop.pending_extra_at = nil
+            state.dirty = true
+            commit(state, session, current_ms())
+        end
+        return snapshot(loop), nil
+    end
+    local now = current_ms()
+    loop.state = "paused"
+    loop.paused_reason = "paused by user"
+    loop.next_due_at = nil
+    loop.pending_extra = false
+    loop.pending_extra_at = nil
+    state.dirty = true
+    notify("info", "Loop " .. loop.id .. " paused")
+    commit(state, session, now)
+    return snapshot(loop), nil
+end
+
+--- Resume a paused loop; starts immediately when idle, otherwise due on settle.
+---@param session pi.Session
+---@param id? string
+---@return pi.Loop|nil, string|nil
+function M.resume(session, id)
+    local loop, state, err = resolve_with_state(session, id)
+    if not loop then
+        return nil, err
+    end
+    if not state then
+        return nil, "no loops"
+    end
+    if loop.state ~= "paused" then
+        return snapshot(loop), nil
+    end
+    local now = current_ms()
+    if now >= loop.expires_at then
+        remove_loop_internal(state, loop)
+        notify("warn", "Loop " .. loop.id .. " expired")
+        commit(state, session, now)
+        return nil, "loop expired"
+    end
+    if loop.max_iterations and loop.iterations >= loop.max_iterations then
+        remove_loop_internal(state, loop)
+        notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
+        commit(state, session, now)
+        return nil, "loop has reached max iterations"
+    end
+    loop.state = "waiting"
+    loop.paused_reason = nil
+    loop.next_due_at = now
+    loop.pending_extra = false
+    loop.pending_extra_at = nil
+    state.dirty = true
+    notify("info", "Loop " .. loop.id .. " resumed")
+    process_session(state, session, now)
+    commit(state, session, now)
+    return snapshot(loop), nil
+end
+
+--- Run one extra round now (coalesced while busy; does not move next_due_at).
+---@param session pi.Session
+---@param id? string
+---@return pi.Loop|nil, string|nil
+function M.run_now(session, id)
+    local loop, state, err = resolve_with_state(session, id)
+    if not loop then
+        return nil, err
+    end
+    if not state then
+        return nil, "no loops"
+    end
+    local now = current_ms()
+    if now >= loop.expires_at then
+        remove_loop_internal(state, loop)
+        notify("warn", "Loop " .. loop.id .. " expired")
+        commit(state, session, now)
+        return nil, "loop expired"
+    end
+    if loop.max_iterations and loop.iterations >= loop.max_iterations then
+        return nil, "loop has reached max iterations"
+    end
+    if not state.active_run and is_idle(session) then
+        start_loop(state, session, loop, "extra", now)
+        if state._invalid then
+            return snapshot(loop), nil
+        end
+        if not state.active_run then
+            process_session(state, session, now)
+        end
+        commit(state, session, now)
+        return snapshot(loop), nil
+    end
+    if not loop.pending_extra then
+        loop.pending_extra = true
+        loop.pending_extra_at = now
+        state.dirty = true
+    end
+    commit(state, session, now)
+    return snapshot(loop), nil
+end
+
+--- Stop/remove a loop without aborting its current turn.
+---@param session pi.Session
+---@param id? string
+---@return pi.Loop|nil, string|nil
+function M.stop(session, id)
+    local loop, state, err = resolve_with_state(session, id)
+    if not loop then
+        return nil, err
+    end
+    if not state then
+        return nil, "no loops"
+    end
+    local removed = snapshot(loop)
+    remove_loop_internal(state, loop)
+    notify("info", "Loop " .. loop.id .. " stopped")
+    local now = current_ms()
+    process_session(state, session, now)
+    commit(state, session, now)
+    return removed, nil
+end
+
+--- Summary counts for statusline consumers; nil when there are no loops.
+---@param session pi.Session
+---@return pi.LoopSummary|nil
+function M.summary(session)
+    local state = get_state(session)
+    if not state then
+        return nil
+    end
+    local total, waiting, running, paused = 0, 0, 0, 0
+    local earliest = nil
+    for _, loop in pairs(state.loops) do
+        total = total + 1
+        if loop.state == "waiting" then
+            waiting = waiting + 1
+            if loop.next_due_at and (earliest == nil or loop.next_due_at < earliest) then
+                earliest = loop.next_due_at
+            end
+        elseif loop.state == "running" then
+            running = running + 1
+        else
+            paused = paused + 1
+        end
+    end
+    if total == 0 then
+        return nil
+    end
+    local result = {
+        total = total,
+        waiting = waiting,
+        running = running,
+        paused = paused,
+    }
+    if earliest ~= nil then
+        result.next_due_at = earliest
+    end
+    return result
+end
+
+--- Handle `/loop ...` slash commands from the chat prompt.
+---@param session pi.Session
+---@param text string
+---@return boolean
+function M.handle_slash(session, text)
+    if type(text) ~= "string" then
+        return false
+    end
+    local trimmed = vim.trim(text)
+    local args
+    if trimmed == "/loop" then
+        args = ""
+    else
+        local rest = trimmed:match("^/loop%s+(.*)$")
+        if not rest then
+            return false
+        end
+        args = vim.trim(rest)
+    end
+    if session == nil then
+        notify("error", "No active session")
+        return true
+    end
+    if args == "" then
+        notify(
+            "info",
+            "Usage: /loop [interval] [max=N] [for=DURATION] [until=TEXT] <prompt> | /loop list|status|pause|resume|run|stop [id]"
+        )
+        return true
+    end
+    local tokens = split_tokens(args)
+    local command = tokens[1]
+    if MANAGEMENT_COMMANDS[command] then
+        local extra_count = #tokens - 1
+        if command == "list" then
+            if extra_count > 0 then
+                notify("error", "Usage: /loop list")
+                return true
+            end
+            return run_management(session, "list", nil)
+        end
+        if extra_count > 1 then
+            notify("error", "Usage: /loop " .. command .. " [id]")
+            return true
+        end
+        return run_management(session, command, tokens[2])
+    end
+    local opts, err = M.parse_start_args(args)
+    if not opts then
+        notify("error", err or "invalid /loop arguments")
+        return true
+    end
+    for _, warning in ipairs(opts.warnings or {}) do
+        notify("warn", warning)
+    end
+    local loop, start_err = M.start(session, {
+        prompt = opts.prompt,
+        interval_ms = opts.interval_ms,
+        max_iterations = opts.max_iterations,
+        expires_in_ms = opts.expires_in_ms,
+        until_marker = opts.until_marker,
+    })
+    if not loop then
+        notify("error", start_err or "failed to start loop")
+    end
+    return true
+end
+
+--- Handle `:PiLoop` arguments (empty args are handled by the integration).
+---@param session pi.Session
+---@param args string
+---@return boolean
+function M.run_command(session, args)
+    if type(args) ~= "string" then
+        args = args == nil and "" or tostring(args)
+    end
+    local trimmed = vim.trim(args)
+    if trimmed == "" then
+        notify("error", "Usage: :PiLoop start ... | list | status [id] | pause|resume|run|stop [id]")
+        return false
+    end
+    if session == nil then
+        notify("error", "No active session")
+        return false
+    end
+    local tokens = split_tokens(trimmed)
+    local command = tokens[1]
+    local rest = trimmed:match("^%S+%s*(.*)$") or ""
+    if command == "start" then
+        local opts, err = M.parse_start_args(rest)
+        if not opts then
+            notify("error", err or "invalid loop start arguments")
+            return true
+        end
+        for _, warning in ipairs(opts.warnings or {}) do
+            notify("warn", warning)
+        end
+        local loop, start_err = M.start(session, {
+            prompt = opts.prompt,
+            interval_ms = opts.interval_ms,
+            max_iterations = opts.max_iterations,
+            expires_in_ms = opts.expires_in_ms,
+            until_marker = opts.until_marker,
+        })
+        if not loop then
+            notify("error", start_err or "failed to start loop")
+        end
+        return true
+    end
+    if command == "list" then
+        if #tokens > 1 then
+            notify("error", "Usage: :PiLoop list")
+            return true
+        end
+        return run_management(session, "list", nil)
+    end
+    if command == "status" then
+        if #tokens > 2 then
+            notify("error", "Usage: :PiLoop status [id]")
+            return true
+        end
+        return run_management(session, "status", tokens[2])
+    end
+    if command == "pause" or command == "resume" or command == "run" or command == "stop" then
+        if #tokens > 2 then
+            notify("error", "Usage: :PiLoop " .. command .. " [id]")
+            return true
+        end
+        return run_management(session, command, tokens[2])
+    end
+    notify("error", "Unknown :PiLoop subcommand: " .. tostring(command))
+    return false
+end
+
+--- Handle an authoritative `agent_settled` for a loop-triggered run.
+---@param session pi.Session
+---@param info? { aborted?: boolean, error?: boolean, error_message?: string, final_text?: string }
+function M.on_session_settled(session, info)
+    local state = get_state(session)
+    if not state or state._invalid then
+        return
+    end
+    local now = current_ms()
+    local ar = state.active_run
+    if not ar then
+        process_session(state, session, now)
+        commit(state, session, now)
+        return
+    end
+    if type(info) ~= "table" then
+        info = {}
+    end
+    local loop = state.loops[ar.loop_id]
+    if not loop then
+        state.active_run = nil
+        state.running_loop_id = nil
+        state.dirty = true
+        process_session(state, session, now)
+        commit(state, session, now)
+        return
+    end
+    finish_settled_run(state, session, loop, ar, info, now)
+    process_session(state, session, now)
+    commit(state, session, now)
+end
+
+--- Handle a session-level busy state ending (compaction/retry): start any due
+--- loop once the session is idle, without waiting for a timer poll.
+---@param session pi.Session
+function M.on_session_idle(session)
+    local state = get_state(session)
+    if not state or state._invalid or state.active_run then
+        return
+    end
+    local now = current_ms()
+    process_session(state, session, now)
+    commit(state, session, now)
+end
+
+--- Clear all loop state for a session (close/idle/restart/conversation switch).
+---@param session pi.Session
+function M.clear_session(session)
+    local state = get_state(session)
+    if not state then
+        return
+    end
+    state._invalid = true
+    state.epoch = (state.epoch or 0) + 1
+    stop_and_close_timer(state)
+    state.loops = {}
+    state.active_run = nil
+    state.running_loop_id = nil
+    sessions[session] = nil
+    M._sync_ui(session)
+end
+
+--- Subscribe to loop state changes; returns an unsubscribe function.
+---@param fn fun(session: pi.Session)
+---@return fun()
+function M.on_change(fn)
+    if type(fn) ~= "function" then
+        return function() end
+    end
+    listeners[#listeners + 1] = fn
+    local active = true
+    return function()
+        if not active then
+            return
+        end
+        active = false
+        for index = #listeners, 1, -1 do
+            if listeners[index] == fn then
+                table.remove(listeners, index)
+                break
+            end
+        end
+    end
+end
+
+--- Sync chat summary, listeners and the lazily loaded panel.
+---@param session pi.Session
+function M._sync_ui(session)
+    if session == nil then
+        return
+    end
+    local chat = session.chat
+    local summary = M.summary(session)
+    if chat and type(chat.set_loop_summary) == "function" then
+        pcall(chat.set_loop_summary, chat, summary)
+    end
+    local current = {}
+    for index, fn in ipairs(listeners) do
+        current[index] = fn
+    end
+    for _, fn in ipairs(current) do
+        pcall(fn, session)
+    end
+    local ok, Loops = pcall(require, "pi.ui.loops")
+    if ok and type(Loops) == "table" and type(Loops.on_loop_change) == "function" then
+        if M.summary(session) ~= nil or package.loaded["pi.ui.loops"] then
+            pcall(Loops.on_loop_change, session)
+        end
+    end
+end
+
+--- Current clock in milliseconds (injected test clock or monotonic uv.hrtime).
+---@return integer
+function M.now_ms()
+    return current_ms()
+end
+
+--- Test hook: reset all sessions/timers/listeners and restore the default clock.
+function M._reset()
+    local previous = sessions
+    sessions = {}
+    for _, state in pairs(previous) do
+        state._invalid = true
+        state.epoch = (state.epoch or 0) + 1
+        stop_and_close_timer(state)
+        state.active_run = nil
+        state.running_loop_id = nil
+        state.loops = {}
+    end
+    listeners = {}
+    clock.fn = nil
+end
+
+--- Test hook: override the clock (returns integer milliseconds); nil restores default.
+---@param fn fun(): integer|nil
+function M._set_clock(fn)
+    if fn == nil then
+        clock.fn = nil
+        return
+    end
+    if type(fn) ~= "function" then
+        error("pi.loop._set_clock expects a function or nil")
+    end
+    clock.fn = fn
+end
+
+--- Test hook: process due loops/timers deterministically at `now_ms` (or the clock).
+---@param now_ms? integer
+function M._tick(now_ms)
+    local now = now_ms
+    if type(now) == "number" then
+        now = math.floor(now)
+    else
+        now = current_ms()
+    end
+    local entries = {}
+    for session, state in pairs(sessions) do
+        if not state._invalid then
+            entries[#entries + 1] = { session = session, state = state }
+        end
+    end
+    for _, entry in ipairs(entries) do
+        local state = entry.state
+        if not state._invalid and sessions[entry.session] == state then
+            process_session(state, entry.session, now)
+            commit(state, entry.session, now)
+        end
+    end
+end
+
+return M

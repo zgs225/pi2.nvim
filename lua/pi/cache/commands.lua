@@ -10,13 +10,19 @@
 ---@class pi.SlashCommand
 ---@field name string command name (invoke with /name)
 ---@field description? string human-readable description
----@field source "extension"|"prompt"|"skill"
+---@field source "extension"|"prompt"|"skill"|"local"
 ---@field sourceInfo? pi.SourceInfo structured source metadata from pi RPC
 
 local M = {}
 
 ---@type pi.SlashCommand[]
 local cache = {}
+
+--- Built-in slash commands handled locally, not provided by the pi backend.
+---@type pi.SlashCommand[]
+local local_commands = {
+    { name = "loop", description = "Repeat a prompt on an interval", source = "local" },
+}
 
 ---@type boolean
 local fetched = false
@@ -37,6 +43,12 @@ end
 ---@return pi.SlashCommand[]
 function M.list()
     return cache
+end
+
+--- Get the built-in local command list.
+---@return pi.SlashCommand[]
+function M.local_list()
+    return local_commands
 end
 
 --- Whether commands have been fetched at least once.
@@ -77,26 +89,59 @@ function M.refresh(rpc)
     end
 end
 
---- Find commands matching a prefix (case-insensitive).
+--- Whether a command matches a lowercased prefix (case-insensitive).
 --- Skills are also matched by their short name (after "skill:").
+---@param cmd pi.SlashCommand
+---@param lprefix string
+---@return boolean
+local function matches_prefix(cmd, lprefix)
+    local lname = cmd.name:lower()
+    if lname:sub(1, #lprefix) == lprefix then
+        return true
+    end
+    if cmd.source == "skill" then
+        local short = lname:match("^skill:(.+)$")
+        if short and short:sub(1, #lprefix) == lprefix then
+            return true
+        end
+    end
+    return false
+end
+
+--- Find commands matching a prefix (case-insensitive), including local commands.
+--- Skills are also matched by their short name (after "skill:").
+--- Local commands are skipped when a cached backend command has the same name.
 ---@param prefix string typed text after /
 ---@return pi.SlashCommand[]
 function M.match(prefix)
-    if prefix == "" then
-        return cache
-    end
-    local lprefix = prefix:lower()
     ---@type pi.SlashCommand[]
     local matches = {}
-    for _, cmd in ipairs(cache) do
-        local lname = cmd.name:lower()
-        if lname:sub(1, #lprefix) == lprefix then
+    ---@type table<string, boolean>
+    local seen = {}
+    if prefix == "" then
+        for _, cmd in ipairs(cache) do
+            seen[cmd.name] = true
             matches[#matches + 1] = cmd
-        elseif cmd.source == "skill" then
-            local short = lname:match("^skill:(.+)$")
-            if short and short:sub(1, #lprefix) == lprefix then
+        end
+        for _, cmd in ipairs(local_commands) do
+            if not seen[cmd.name] then
+                seen[cmd.name] = true
                 matches[#matches + 1] = cmd
             end
+        end
+        return matches
+    end
+    local lprefix = prefix:lower()
+    for _, cmd in ipairs(cache) do
+        if matches_prefix(cmd, lprefix) then
+            seen[cmd.name] = true
+            matches[#matches + 1] = cmd
+        end
+    end
+    for _, cmd in ipairs(local_commands) do
+        if not seen[cmd.name] and matches_prefix(cmd, lprefix) then
+            seen[cmd.name] = true
+            matches[#matches + 1] = cmd
         end
     end
     return matches

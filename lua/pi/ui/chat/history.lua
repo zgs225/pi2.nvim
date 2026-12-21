@@ -4029,6 +4029,8 @@ end
 ---@field time_str string formatted timestamp
 ---@field queue_tag string trailing steer/follow-up tag ("" when absent)
 ---@field queue_hl? string highlight group for `queue_tag`
+---@field loop_tag string trailing timed-loop tag ("" when absent)
+---@field loop_hl? string highlight group for `loop_tag`
 ---@field body string[] the message's raw lines (unindented, unwrapped)
 ---@field image_info? string "N images attached" line
 ---@field lead integer blank rows before the label (1 normally, 2 with `turn_separator`)
@@ -4122,7 +4124,7 @@ local function build_user_block(spec, width)
     for _ = 1, spec.lead do
         lines[#lines + 1] = ""
     end
-    local label = spec.icon .. " " .. spec.time_str .. spec.queue_tag
+    local label = spec.icon .. " " .. spec.time_str .. spec.queue_tag .. (spec.loop_tag or "")
     local body = spec.body
     local shift = 0
     if right then
@@ -4158,8 +4160,16 @@ local function build_user_block(spec, width)
         marks[#marks + 1] = {
             row = label_row,
             start_col = time_start + #spec.time_str,
-            end_col = shift + #label,
+            end_col = time_start + #spec.time_str + #spec.queue_tag,
             hl = spec.queue_hl,
+        }
+    end
+    if spec.loop_hl then
+        marks[#marks + 1] = {
+            row = label_row,
+            start_col = time_start + #spec.time_str + #spec.queue_tag,
+            end_col = shift + #label,
+            hl = spec.loop_hl,
         }
     end
     lines[#lines + 1] = ""
@@ -4195,7 +4205,8 @@ end
 ---@param timestamp? number
 ---@param image_count? integer
 ---@param queue_type? "steer"|"follow_up"
-function History:add_user_message(msg, timestamp, image_count, queue_type)
+---@param loop_meta? { id: string, iteration: integer }
+function History:add_user_message(msg, timestamp, image_count, queue_type, loop_meta)
     -- A user message starts a new turn: the next assistant message labels it.
     -- Reset synchronously so a queued on_agent_start cannot read a stale flag.
     self._agent_label_rendered = false
@@ -4254,12 +4265,25 @@ function History:add_user_message(msg, timestamp, image_count, queue_type)
             queue_tag = "  " .. sanitize_line(Config.options.labels.follow_up_message)
             queue_tag_hl = "PiFollowUpDelivered"
         end
+        local loop_tag = ""
+        local loop_tag_hl = nil
+        if type(loop_meta) == "table" and loop_meta.id ~= nil then
+            loop_tag = "  "
+                .. sanitize_line(Config.options.labels.loop_message)
+                .. " loop "
+                .. sanitize_line(tostring(loop_meta.id))
+                .. " · #"
+                .. tostring(loop_meta.iteration or 1)
+            loop_tag_hl = "PiLoopMessageLabel"
+        end
         local spec = {
             align = user_message_align(),
             icon = icon,
             time_str = time_str,
             queue_tag = queue_tag,
             queue_hl = queue_tag_hl,
+            loop_tag = loop_tag,
+            loop_hl = loop_tag_hl,
             body = msg_lines,
             image_info = (image_count and image_count > 0) and format_attachment_info(image_count) or nil,
             -- Turn gap: extra blank line when turn_separator is on

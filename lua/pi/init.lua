@@ -648,6 +648,97 @@ function M.tasks()
     require("pi.ui.tasks").toggle()
 end
 
+--- Start a timed loop in the current tab's session (`/loop`, `:PiLoop start`).
+---@param opts { prompt: string, interval?: string|number, interval_ms?: integer, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer }
+---@return string|nil id loop id when started
+---@return string|nil err error when there is no session or the opts are invalid
+function M.loop_start(opts)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return nil, "No active session"
+    end
+    local loop, err = require("pi.loop").start(session, opts)
+    if not loop then
+        return nil, err
+    end
+    return loop.id
+end
+
+--- List the active timed loops in the current tab's session (`pi.Loop[]`).
+---@return pi.Loop[]
+function M.loop_list()
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return {}
+    end
+    return require("pi.loop").list(session) or {}
+end
+
+--- Show one loop by id (or unique id prefix), or all loops when `id` is nil.
+---@param id? string
+---@return pi.Loop|pi.Loop[]|nil result
+---@return string|nil err
+function M.loop_status(id)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return nil, "No active session"
+    end
+    return require("pi.loop").status(session, id)
+end
+
+---@param action "pause"|"resume"|"run_now"|"stop"
+---@param id? string
+---@return boolean|nil ok
+---@return string|nil err
+local function loop_action(action, id)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return nil, "No active session"
+    end
+    local loop, err = require("pi.loop")[action](session, id)
+    if not loop then
+        return nil, err
+    end
+    return true
+end
+
+--- Pause a loop (or the only loop when `id` is omitted).
+---@param id? string
+---@return boolean|nil ok
+---@return string|nil err
+function M.loop_pause(id)
+    return loop_action("pause", id)
+end
+
+--- Resume a paused loop (or the only loop when `id` is omitted).
+---@param id? string
+---@return boolean|nil ok
+---@return string|nil err
+function M.loop_resume(id)
+    return loop_action("resume", id)
+end
+
+--- Run a loop once immediately without changing its schedule.
+---@param id? string
+---@return boolean|nil ok
+---@return string|nil err
+function M.loop_run(id)
+    return loop_action("run_now", id)
+end
+
+--- Stop and remove a loop (the current running round is not aborted).
+---@param id? string
+---@return boolean|nil ok
+---@return string|nil err
+function M.loop_stop(id)
+    return loop_action("stop", id)
+end
+
+--- Toggle the Loops panel (`:PiLoop` with no arguments).
+function M.loops()
+    require("pi.ui.loops").toggle()
+end
+
 --- Review every file changed by a session (:PiDiff): a floating
 --- window with the combined `git diff` of the session's changed files.
 --- Untracked files render as full-file additions; <CR>/o jumps to the file

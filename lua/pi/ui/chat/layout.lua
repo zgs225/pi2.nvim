@@ -583,8 +583,9 @@ function Layout:on_resize()
 end
 
 --- Open the side panels configured to come up with the chat
---- (`tasks_panel.open_with_chat` / `todo.panel.open_with_chat`) — the
---- `:PiTasks` / `:PiTodo` counterpart of `sessions_list.auto_open`.
+--- (`tasks_panel.open_with_chat` / `todo.panel.open_with_chat` /
+--- `loop.panel.open_with_chat`) — the `:PiTasks` / `:PiTodo` / `:PiLoop`
+--- counterpart of `sessions_list.auto_open`.
 ---
 --- Deliberately called from `Layout:show()`, next to the sessions hook, so every
 --- path that makes the chat visible (initial open, `set_layout`, `set_mode`,
@@ -607,6 +608,11 @@ local function open_with_chat_panels()
     local todo_cfg = (Config.options.todo or {}).panel or {}
     if todo_cfg.open_with_chat then
         require("pi.todo").open()
+        opened = true
+    end
+    local loop_cfg = (Config.options.loop or {}).panel or {}
+    if loop_cfg.open_with_chat then
+        require("pi.ui.loops").open()
         opened = true
     end
     return opened

@@ -68,6 +68,7 @@ require("pi").setup({
         tool_failure = "",
         steer_message = "󰾘",
         follow_up_message = "󱇼",
+        loop_message = "↻",
         vision_pending = "󰈈",
         thinking = "󰟶",
         compaction = "󰏗",
@@ -114,7 +115,7 @@ require("pi").setup({
         -- Entries are built-in component names, literal separators,
         -- or custom component functions.
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
             -- Centered group; has placement priority over left/right.
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
@@ -525,6 +526,21 @@ require("pi").setup({
         },
     },
 
+    -- Timed loops (/loop, :PiLoop): session-scoped prompts that run again on
+    -- an interval with Claude-style safety limits. See doc/usage.md#loops.
+    loop = {
+        default_interval_ms = 600000, -- 10 minutes when /loop omits the interval
+        max_consecutive_failures = 3, -- pause a loop after this many consecutive error turns
+        panel = {
+            position = "right", -- side column: "left" | "right"
+            width = 0.2, -- column width: share of the editor width (< 1) or columns (>= 1)
+            height = 0.35, -- panel height: share of its column (< 1) or lines (>= 1)
+            order = 1, -- stacking order inside the side column (lower = higher up)
+            auto_open = true, -- open when the current tab's session gets a loop
+            open_with_chat = false, -- also open together with the chat
+        },
+    },
+
     -- Compaction observability and the bundled pi2-compaction extension.
     -- See doc/usage.md#compaction-timeline and doc/extensions.md.
     compaction = {
@@ -873,6 +889,12 @@ What you see: layout, the side panels, the statusline, how the history is drawn,
 | `tasks_panel.position` | `"right"` | Side column: `"left"` or `"right"`. |
 | `tasks_panel.width` | `0.2` | Column width: share of the editor width (`< 1`) or columns (`>= 1`). |
 | `tasks_panel.height` | `12` | Window height for the legacy `"top"`/`"bottom"` placement. |
+| `loop.panel.position` | `"right"` | Side column of the Loops panel: `"left"` or `"right"`. |
+| `loop.panel.width` | `0.2` | Column width when it owns the column: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `loop.panel.height` | `0.35` | Panel height: share of its column (`< 1`) or lines (`>= 1`). |
+| `loop.panel.order` | `1` | Stacking order inside the side column (lower = higher up). |
+| `loop.panel.auto_open` | `true` | Open the Loops panel when the current tab's session gets a loop; an auto-opened panel closes when the last loop is removed unless focused. |
+| `loop.panel.open_with_chat` | `false` | Also open the Loops panel together with the chat. |
 | `diff_review.width` | `0.8` | `:PiDiff` panel width: share (`< 1`) or columns (`>= 1`). |
 | `diff_review.height` | `0.8` | `:PiDiff` panel height: share (`< 1`) or lines (`>= 1`). |
 | `diff_review.border` | `"rounded"` | Border style of the `:PiDiff` panel. |
@@ -909,13 +931,14 @@ The side layout is **three columns**: the chat column, a left column and a right
 | `expand_startup_details` | `false` | Start the startup block (skills, extensions, announcements) expanded. |
 | `timestamp_format` | `"%b %-d, %H:%M"` | `os.date` format for message timestamps — locale month, day and time, no year (`"%b %#d, %H:%M"` on Windows). The session file carries full timestamps. |
 | `labels.<name>` | icons, see the example | Inline icons in the history. `labels.tool` is the fallback for tools without a built-in per-tool icon. |
+| `labels.loop_message` | `"↻"` | Glyph in front of loop-submitted user messages and in the statusline `loop` component. |
 | `render.engine` | `"render-markdown"` | Markdown renderer: `"render-markdown"` (render-markdown.nvim) or `"builtin"` (treesitter + custom drawing). |
 
 ### Statusline
 
 | Option | Default | What it does |
 |---|---|---|
-| `statusline.layout.left` | `context`, `attention`, `queue`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. |
+| `statusline.layout.left` | `context`, `attention`, `queue`, `loop`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. The built-in components are `tokens`, `cache`, `cost`, `context`, `compaction`, `attention`, `loop`, `model`, `thinking`, `spinner` and `queue`; `loop` shows the session's loop summary (see [Usage → Loops](usage.md#loops)). |
 | `statusline.layout.center` | `spinner` | Centered group; it gets placement priority over left and right. |
 | `statusline.layout.right` | `model`, ` · `, `thinking` | Right group. The shipped layout renders model and thinking joined by a compact ` · ` separator (e.g. `deepseek-flash@cpa · max`). |
 | `statusline.components.<name>.icon` | per component, see the example | Prefix icon; `false` hides it (`model` and `thinking` default to `false`). |
@@ -1018,6 +1041,8 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `subagent.viewer.todo.enabled` | `true` | Show the todo footer chunk and its `T` panel. |
 | `subagent.viewer.todo.auto_open` | `false` | Auto-open that panel when todos first appear. |
 | `subagent.viewer.todo.position` / `.height` / `.max_items` | `"below"` / `0.35` / `20` | Panel position inside the viewer, its share of the viewer height, and its item cap. |
+| `loop.default_interval_ms` | `600000` | Default loop interval (10 minutes) when `/loop` omits one; intervals below 60000 ms are clamped to 60s. |
+| `loop.max_consecutive_failures` | `3` | Consecutive failed loop turns before that loop pauses. |
 | `todo.enabled` | `true` | Inject the todo extension, giving the Agent the `todo_write` tool. |
 | `todo.remind_after_turns` | `3` | Turns without a `todo_write` call before the stale-list reminder fires (`0` disables it). |
 | `todo.max_items` | `20` | Item cap per list; exceeding it rejects the call. |
@@ -1085,6 +1110,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 
 A few of these need more than a table row:
 
+- `loop` controls timed loops (see [Usage → Loops](usage.md#loops)): `default_interval_ms` is the interval used when `/loop` omits one (default 10 minutes), `max_consecutive_failures` pauses a loop after that many failed turns, and `loop.panel` positions the Loops panel (`position`, `width`, `height`, `order` — default right column, 0.2 width, 0.35 height, order 1) and decides when it opens: `auto_open` opens it when the current tab's session gains a loop (closing an auto-opened panel when the last loop is removed unless focused), and `open_with_chat` (default false) opens it with the chat. The statusline `loop` component uses `labels.loop_message` (default `↻`) and is included in the default left layout after `queue`. Loops are in-memory and session-scoped.
 - `completion.compact_paths` disambiguates level by level: two `init.lua` candidates become `pi/init.lua` and `ui/init.lua`, and only the pair that still collides grows another parent segment. `completion.prompt_labels` disambiguates against the mentions **of that prompt**, never the project file list, and the label is skipped while the cursor is inside the mention — so the mention you are editing always shows its real path. Neither key ever changes what is sent: the message, a yank of it and the transcript all carry the real path.
 - `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
 - `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).
@@ -1172,7 +1198,7 @@ Expect to edit these after a pi upgrade or when you add a provider. The engine-s
 - [Interface](ui.md) — layouts, panels, statusline components, tool blocks.
 - [Keymaps](keymaps.md) — every key, key specs, and how to bind your own.
 - [Models & providers](models.md) — the volatile side: models, thinking levels, provider setup.
-- [Usage](usage.md) — turns, attention, compaction, todo list, background tasks.
+- [Usage](usage.md) — turns, attention, compaction, todo list, background tasks, loops.
 - [Sessions](sessions.md) — session list, sub-sessions, auto titles.
 - [Diff review](diff-review.md) — the pre-execution review surface.
 - [Attention](attention.md) — how pending requests are queued and opened.

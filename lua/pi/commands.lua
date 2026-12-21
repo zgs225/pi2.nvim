@@ -54,6 +54,62 @@ local function worktree_names()
     return names
 end
 
+---@type string[]
+local loop_commands = { "start", "list", "status", "pause", "resume", "run", "stop" }
+
+---@type table<string, boolean>
+local loop_id_commands = { status = true, pause = true, resume = true, run = true, stop = true }
+
+--- Complete `:PiLoop` arguments: subcommands, and active loop ids for the
+--- management subcommands that accept an optional id.
+---@param arg_lead string
+---@param cmd_line string
+---@param cursor_pos integer
+---@return string[]
+local function complete_loop_command(arg_lead, cmd_line, cursor_pos)
+    local before = cmd_line:sub(1, cursor_pos)
+    local body = before:match("^%s*:?%S+%s+(.*)$") or ""
+    ---@type string[]
+    local words = {}
+    for word in body:gmatch("%S+") do
+        words[#words + 1] = word
+    end
+    local ended_with_space = body:match("%s$") ~= nil
+    if #words == 0 or (#words == 1 and not ended_with_space) then
+        return vim.tbl_filter(function(name)
+            return vim.startswith(name, arg_lead)
+        end, loop_commands)
+    end
+    local verb = words[1]
+    if not loop_id_commands[verb] then
+        return {}
+    end
+    if #words >= 3 or (#words == 2 and ended_with_space) then
+        return {}
+    end
+    local prefix = (#words == 2 and not ended_with_space) and words[2] or arg_lead
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return {}
+    end
+    local ok, Loop = pcall(require, "pi.loop")
+    if not ok or type(Loop) ~= "table" or type(Loop.list) ~= "function" then
+        return {}
+    end
+    local ok_list, loops = pcall(Loop.list, session)
+    if not ok_list or type(loops) ~= "table" then
+        return {}
+    end
+    ---@type string[]
+    local ids = {}
+    for _, loop in ipairs(loops) do
+        if type(loop) == "table" and type(loop.id) == "string" and vim.startswith(loop.id, prefix) then
+            ids[#ids + 1] = loop.id
+        end
+    end
+    return ids
+end
+
 ---@param prefix string
 ---@return string[]
 local function complete_flags(prefix)
@@ -280,6 +336,24 @@ function M.setup()
     vim.api.nvim_create_user_command("PiTasks", function()
         Pi.tasks()
     end, { desc = "Toggle π background tasks panel" })
+
+    vim.api.nvim_create_user_command("PiLoop", function(cmd)
+        local args = cmd.args or ""
+        if vim.trim(args) == "" then
+            require("pi.ui.loops").toggle()
+            return
+        end
+        local session = require("pi.sessions.manager").get()
+        if not session then
+            require("pi.notify").warn("No active session")
+            return
+        end
+        require("pi.loop").run_command(session, args)
+    end, {
+        nargs = "*",
+        complete = complete_loop_command,
+        desc = "Manage timed loops (no args toggles the Loops panel)",
+    })
 
     vim.api.nvim_create_user_command("PiSessionStats", function()
         Pi.session_stats()
