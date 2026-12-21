@@ -331,7 +331,7 @@ describe("loops panel", function()
             assert.equals("  Loops", panel_lines()[2])
             local text = panel_text()
             assert.is_truthy(text:find("no active loops", 1, true))
-            assert.is_truthy(text:find("start one with /loop 5m <prompt>", 1, true))
+            assert.is_truthy(text:find("start one with /loop", 1, true))
             assert.is_truthy(text:find("? help · q close", 1, true))
         end)
 
@@ -488,6 +488,27 @@ describe("loops panel", function()
             assert.equals("PiLoopsListFailure", Panel.dot_hl({ loop = failed }))
             local running = make_loop({ state = "running", consecutive_failures = 2 })
             assert.equals("PiLoopsListRunning", Panel.dot_hl({ loop = running }))
+        end)
+
+        it("includes a sanitized prompt source in row metadata only when present", function()
+            local plain = make_loop({ id = "meta0001", prompt = "check" })
+            local plain_line = Panel.format_line({ loop = plain }, 0, 120, now)
+            assert.is_nil(plain_line:find("source=", 1, true))
+
+            local empty = make_loop({ id = "meta0002", prompt = "check", prompt_source = "" })
+            assert.is_nil(Panel.format_line({ loop = empty }, 0, 120, now):find("source=", 1, true))
+
+            local project = make_loop({ id = "meta0003", prompt = "check", prompt_source = "project" })
+            assert.is_truthy(Panel.format_line({ loop = project }, 0, 120, now):find("source=project", 1, true))
+
+            local dirty = make_loop({
+                id = "meta0004",
+                prompt = "check",
+                prompt_source = "\27[31muser\27[0m",
+            })
+            local dirty_line = Panel.format_line({ loop = dirty }, 0, 120, now)
+            assert.is_truthy(dirty_line:find("source=user", 1, true))
+            assert.is_nil(dirty_line:find("\27", 1, true))
         end)
     end)
 
@@ -705,6 +726,9 @@ describe("loops panel", function()
             assert.is_truthy(text:find("second prompt line", 1, true), "full prompt keeps all lines")
             assert.is_truthy(text:find("id: prev0001", 1, true))
             assert.is_truthy(text:find("state: paused", 1, true))
+            assert.is_truthy(text:find("source: literal", 1, true))
+            assert.is_nil(text:find("prompt path:", 1, true))
+            assert.is_nil(text:find("prompt truncated:", 1, true))
             assert.is_truthy(text:find("interval: 5m", 1, true))
             assert.is_truthy(text:find("iterations: 2/5", 1, true))
             assert.is_truthy(text:find("created:", 1, true))
@@ -723,7 +747,7 @@ describe("loops panel", function()
                     meta_count = meta_count + 1
                 end
             end
-            assert.are.equal(11, meta_count)
+            assert.are.equal(12, meta_count)
 
             -- p inside the preview closes the float and restores focus to the list.
             press("p")
@@ -782,6 +806,103 @@ describe("loops panel", function()
             local empty_text = table.concat(vim.api.nvim_buf_get_lines(empty_buf, 0, -1, false), "\n")
             assert.is_nil(empty_text:find("until:", 1, true))
             press("p")
+        end)
+
+        it("shows preview source, prompt path and truncation metadata", function()
+            local function preview_text(fields)
+                loops_by_session[session] = {
+                    make_loop(vim.tbl_extend("force", { id = "src00001", prompt = "source prompt" }, fields or {})),
+                }
+                if panel_win() == nil then
+                    Panel.open()
+                else
+                    Panel._render()
+                end
+                cursor_on_row(1)
+                press("p")
+                local _, preview_buf = find_win_by_ft("pi-loops-preview")
+                assert.is_not_nil(preview_buf)
+                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+                press("p")
+                assert.is_nil(find_win_by_ft("pi-loops-preview"))
+                return text
+            end
+
+            local legacy = preview_text({})
+            assert.is_truthy(legacy:find("source: literal", 1, true))
+            assert.is_nil(legacy:find("prompt path:", 1, true))
+            assert.is_nil(legacy:find("prompt truncated:", 1, true))
+
+            local literal = preview_text({ prompt_source = "literal" })
+            assert.is_truthy(literal:find("source: literal", 1, true))
+            assert.is_nil(literal:find("prompt path:", 1, true))
+
+            local project = preview_text({
+                prompt_source = "project",
+                prompt_path = ".pi/loop.md",
+                prompt_truncated = true,
+            })
+            assert.is_truthy(project:find("source: project", 1, true))
+            assert.is_truthy(project:find("prompt path: .pi/loop.md", 1, true))
+            assert.is_truthy(project:find("prompt truncated: yes", 1, true))
+
+            local user = preview_text({
+                prompt_source = "user",
+                prompt_path = "/agent/loop.md",
+                prompt_truncated = false,
+            })
+            assert.is_truthy(user:find("source: user", 1, true))
+            assert.is_truthy(user:find("prompt path: /agent/loop.md", 1, true))
+            assert.is_nil(user:find("prompt truncated:", 1, true))
+
+            local builtin = preview_text({ prompt_source = "builtin", prompt_path = "" })
+            assert.is_truthy(builtin:find("source: builtin", 1, true))
+            assert.is_nil(builtin:find("prompt path:", 1, true))
+        end)
+
+        it("renders, previews and formats snapshots without filesystem I/O", function()
+            local uv_mod = vim.uv or vim.loop
+            local names = { "fs_stat", "fs_lstat", "fs_read", "fs_open", "fs_access", "fs_readdir", "fs_scandir" }
+            local originals, calls = {}, {}
+            for _, name in ipairs(names) do
+                originals[name] = uv_mod[name]
+                uv_mod[name] = function(path, ...)
+                    calls[#calls + 1] = { name = name, path = path }
+                    if originals[name] then
+                        return originals[name](path, ...)
+                    end
+                    return nil
+                end
+            end
+            local ok, err = pcall(function()
+                local loop = make_loop({
+                    id = "snap0001",
+                    prompt = "snapshot prompt",
+                    prompt_source = "project",
+                    prompt_path = "/nonexistent/project/.pi/loop.md",
+                    prompt_truncated = true,
+                })
+                local line = Panel.format_line({ loop = loop }, 0, 120, now)
+                assert.is_truthy(line:find("source=project", 1, true))
+                loops_by_session[session] = { loop }
+                Panel.open()
+                assert.is_truthy(panel_text():find("snapshot prompt", 1, true))
+                assert.is_truthy(panel_text():find("source=project", 1, true))
+                cursor_on_row(1)
+                press("p")
+                local _, preview_buf = find_win_by_ft("pi-loops-preview")
+                assert.is_not_nil(preview_buf)
+                local preview = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+                assert.is_truthy(preview:find("snapshot prompt", 1, true))
+                assert.is_truthy(preview:find("prompt path: /nonexistent/project/.pi/loop.md", 1, true))
+                assert.is_truthy(preview:find("prompt truncated: yes", 1, true))
+                press("p")
+            end)
+            for _, name in ipairs(names) do
+                uv_mod[name] = originals[name]
+            end
+            assert.is_true(ok, tostring(err))
+            assert.equals(0, #calls, "panel must not perform filesystem I/O")
         end)
 
         it("? toggles the help overlay listing the exact approved lines", function()

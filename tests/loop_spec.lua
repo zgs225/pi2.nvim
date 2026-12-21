@@ -2,10 +2,17 @@
 -- Pure Lua with fake sessions and an injected clock; no RPC, no filesystem, no user data.
 
 local Loop = require("pi.loop")
+local LoopPrompt = require("pi.loop_prompt")
+local Config = require("pi.config")
 
 local DAY_MS = 86400000
 local MIN_MS = 60000
 local now = 1000000
+local test_root
+local test_agent_dir
+local test_cwd
+local saved_agent_dir
+local saved_env_agent_dir
 
 local uv = vim.uv or vim.loop
 local original_notify = package.loaded["pi.notify"]
@@ -137,6 +144,7 @@ end
 local function make_session(opts)
     opts = opts or {}
     local session = {
+        cwd = opts.cwd or test_cwd,
         _detached_busy = opts.busy == true,
         rpc_running = opts.rpc_running ~= false,
         streaming = false,
@@ -222,6 +230,61 @@ local function has_notification(fragment, kind)
     return false
 end
 
+---@param path string
+---@param body string
+local function write_file(path, body)
+    local dir = path:match("^(.*)/[^/]+$")
+    if dir then
+        vim.fn.mkdir(dir, "p")
+    end
+    local f = assert(io.open(path, "w"))
+    assert(f:write(body))
+    assert(f:close())
+end
+
+--- Count filesystem I/O and resolver calls made by `fn`.
+---@param fn fun(): any
+---@return any result
+---@return { stat: integer, lstat: integer, open: integer, read: integer, resolve: integer } counts
+local function track_io(fn)
+    local counts = { stat = 0, lstat = 0, open = 0, read = 0, resolve = 0 }
+    local real_fs_stat = uv.fs_stat
+    local real_fs_lstat = uv.fs_lstat
+    local real_fs_open = uv.fs_open
+    local real_fs_read = uv.fs_read
+    local real_resolve = LoopPrompt.resolve
+    uv.fs_stat = function(...)
+        counts.stat = counts.stat + 1
+        return real_fs_stat(...)
+    end
+    uv.fs_lstat = function(...)
+        counts.lstat = counts.lstat + 1
+        return real_fs_lstat(...)
+    end
+    uv.fs_open = function(...)
+        counts.open = counts.open + 1
+        return real_fs_open(...)
+    end
+    uv.fs_read = function(...)
+        counts.read = counts.read + 1
+        return real_fs_read(...)
+    end
+    LoopPrompt.resolve = function(...)
+        counts.resolve = counts.resolve + 1
+        return real_resolve(...)
+    end
+    local ok, result = pcall(fn)
+    uv.fs_stat = real_fs_stat
+    uv.fs_lstat = real_fs_lstat
+    uv.fs_open = real_fs_open
+    uv.fs_read = real_fs_read
+    LoopPrompt.resolve = real_resolve
+    if not ok then
+        error(result)
+    end
+    return result, counts
+end
+
 describe("pi.loop", function()
     before_each(function()
         now = 1000000
@@ -230,12 +293,32 @@ describe("pi.loop", function()
             return now
         end)
         install_stubs()
+        saved_agent_dir = Config.options.agent_dir
+        saved_env_agent_dir = vim.env.PI_CODING_AGENT_DIR
+        Config.options.agent_dir = nil
+        vim.env.PI_CODING_AGENT_DIR = nil
+        local root_path = vim.fn.tempname()
+        vim.fn.mkdir(root_path, "p")
+        test_root = uv.fs_realpath(root_path) or root_path
+        test_agent_dir = test_root .. "/agent"
+        test_cwd = test_root .. "/project"
+        vim.fn.mkdir(test_agent_dir, "p")
+        vim.fn.mkdir(test_cwd, "p")
+        LoopPrompt._set_agent_dir(test_agent_dir)
     end)
 
     after_each(function()
         Loop._reset()
         Loop._set_clock(nil)
         restore_stubs()
+        Config.options.agent_dir = saved_agent_dir
+        vim.env.PI_CODING_AGENT_DIR = saved_env_agent_dir
+        if test_root then
+            vim.fn.delete(test_root, "rf")
+        end
+        test_root = nil
+        test_agent_dir = nil
+        test_cwd = nil
     end)
 
     describe("parse_start_args", function()
@@ -278,6 +361,57 @@ describe("pi.loop", function()
             local opts = assert(Loop.parse_start_args("check deploy"))
             assert.are.equal(600000, opts.interval_ms)
             assert.are.equal("check deploy", opts.prompt)
+        end)
+
+        it("returns options without a prompt for empty, whitespace and options-only input", function()
+            local empty = assert(Loop.parse_start_args(""))
+            assert.is_nil(empty.prompt)
+            assert.are.equal(600000, empty.interval_ms)
+            assert.are.equal(30 * DAY_MS, empty.expires_in_ms)
+            assert.is_nil(empty.max_iterations)
+            assert.is_nil(empty.until_marker)
+            assert.are.same({}, empty.warnings)
+
+            local spaced = assert(Loop.parse_start_args("   \t  "))
+            assert.is_nil(spaced.prompt)
+            assert.are.equal(600000, spaced.interval_ms)
+            assert.are.equal(30 * DAY_MS, spaced.expires_in_ms)
+            assert.are.same({}, spaced.warnings)
+
+            local interval_only = assert(Loop.parse_start_args("5m"))
+            assert.is_nil(interval_only.prompt)
+            assert.are.equal(300000, interval_only.interval_ms)
+            assert.are.equal(30 * DAY_MS, interval_only.expires_in_ms)
+
+            local options_only = assert(Loop.parse_start_args("max=3 until=DONE"))
+            assert.is_nil(options_only.prompt)
+            assert.are.equal(600000, options_only.interval_ms)
+            assert.are.equal(3, options_only.max_iterations)
+            assert.are.equal("DONE", options_only.until_marker)
+            assert.are.equal(30 * DAY_MS, options_only.expires_in_ms)
+
+            local all_options = assert(Loop.parse_start_args("5m max=3 for=2h until=DONE"))
+            assert.is_nil(all_options.prompt)
+            assert.are.equal(300000, all_options.interval_ms)
+            assert.are.equal(3, all_options.max_iterations)
+            assert.are.equal(2 * 3600000, all_options.expires_in_ms)
+            assert.are.equal("DONE", all_options.until_marker)
+        end)
+
+        it("clamps an options-only short interval with a warning and no prompt", function()
+            local opts, err = Loop.parse_start_args("30s")
+            assert.is_nil(err)
+            assert.is_nil(opts.prompt)
+            assert.are.equal(MIN_MS, opts.interval_ms)
+            assert.are.equal(1, #opts.warnings)
+        end)
+
+        it("rejects non-string input", function()
+            for _, value in ipairs({ false, 42, {} }) do
+                local opts, err = Loop.parse_start_args(value)
+                assert.is_nil(opts)
+                assert.is_truthy(err)
+            end
         end)
 
         it("accepts options in either order after the interval", function()
@@ -328,9 +462,6 @@ describe("pi.loop", function()
 
         it("rejects invalid arguments and local control commands", function()
             local cases = {
-                "",
-                "   ",
-                "5m",
                 "max=0 check",
                 "max=abc check",
                 "max=1 max=2 check",
@@ -397,6 +528,9 @@ describe("pi.loop", function()
             loop, err = Loop.start(session, { prompt = "/loop again" })
             assert.is_nil(loop)
             assert.is_truthy(err)
+            loop, err = Loop.start(session, { prompt = 42 })
+            assert.is_nil(loop)
+            assert.is_truthy(err)
         end)
 
         it("allows a maximum of 50 active loops per session", function()
@@ -448,12 +582,41 @@ describe("pi.loop", function()
 
             local one = assert(Loop.status(session, a.id))
             assert.are.equal(a.id, one.id)
-            local prefixed = assert(Loop.status(session, a.id:sub(1, 2)))
+            local prefix = nil
+            for i = 1, #a.id do
+                local candidate = a.id:sub(1, i)
+                if b.id:sub(1, i) ~= candidate then
+                    prefix = candidate
+                    break
+                end
+            end
+            assert.is_not_nil(prefix)
+            local prefixed = assert(Loop.status(session, prefix))
             assert.are.equal(a.id, prefixed.id)
             local missing, missing_err = Loop.status(session, "deadbeef")
             assert.is_nil(missing)
             assert.is_truthy(missing_err)
             assert.are.equal(b.id, Loop.list(session)[2].id)
+        end)
+
+        it("reports ambiguous loop id prefixes deterministically", function()
+            local session = make_session()
+            local seen = {}
+            local ambiguous_prefix = nil
+            for i = 1, 17 do
+                local loop = start(session, { prompt = "loop " .. i, interval = "5m" })
+                local first = loop.id:sub(1, 1)
+                if seen[first] then
+                    ambiguous_prefix = first
+                    break
+                end
+                seen[first] = true
+            end
+            assert.is_not_nil(ambiguous_prefix, "17 loops must share a first hex character (pigeonhole)")
+            local loop, err = Loop.status(session, ambiguous_prefix)
+            assert.is_nil(loop)
+            assert.is_truthy(err)
+            assert.is_truthy(err:find("ambiguous", 1, true))
         end)
 
         it("returns snapshots, not live internal tables", function()
@@ -492,6 +655,467 @@ describe("pi.loop", function()
             local slash_session = make_session()
             assert.is_true(Loop.handle_slash(slash_session, "/loop 5m until=DONE check"))
             assert.are.equal("DONE", Loop.list(slash_session)[1].until_marker)
+        end)
+    end)
+
+    describe("default prompt resolution", function()
+        local function project_file()
+            return test_cwd .. "/.pi/loop.md"
+        end
+
+        local function user_file()
+            return test_agent_dir .. "/loop.md"
+        end
+
+        it("keeps literal prompts disk-free even when loop.md exists", function()
+            local session = make_session()
+            write_file(project_file(), "PROJECT DEFAULT")
+            write_file(user_file(), "USER DEFAULT")
+            local loop, counts = track_io(function()
+                local started, err = Loop.start(session, { prompt = "literal work", interval = "5m" })
+                assert.is_nil(err)
+                return started
+            end)
+            assert.are.equal("literal work", loop.prompt)
+            assert.are.equal("literal", loop.prompt_source)
+            assert.is_nil(loop.prompt_path)
+            assert.is_nil(loop.prompt_truncated)
+            assert.are.equal(0, counts.resolve)
+            assert.are.equal(0, counts.stat)
+            assert.are.equal(0, counts.lstat)
+            assert.are.equal(0, counts.open)
+            assert.are.equal(0, counts.read)
+            assert.are.equal("literal work", session.submissions[1].text)
+            local listed = Loop.list(session)[1]
+            assert.are.equal("literal", listed.prompt_source)
+            assert.is_nil(listed.prompt_path)
+            assert.is_nil(listed.prompt_truncated)
+        end)
+
+        it("resolves project > user > builtin and snapshots prompt fields", function()
+            local builtin_session = make_session()
+            local builtin = assert(Loop.start(builtin_session, { interval = "5m" }))
+            assert.are.equal(LoopPrompt.BUILTIN, builtin.prompt)
+            assert.are.equal("builtin", builtin.prompt_source)
+            assert.is_nil(builtin.prompt_path)
+            assert.is_nil(builtin.prompt_truncated)
+            assert.are.equal(LoopPrompt.BUILTIN, builtin_session.submissions[1].text)
+            local builtin_status = assert(Loop.status(builtin_session, builtin.id))
+            assert.are.equal("builtin", builtin_status.prompt_source)
+            assert.is_nil(builtin_status.prompt_path)
+            assert.is_nil(builtin_status.prompt_truncated)
+
+            write_file(user_file(), "user prompt")
+            local user_session = make_session()
+            local user_loop = assert(Loop.start(user_session, { interval = "5m" }))
+            assert.are.equal("user prompt", user_loop.prompt)
+            assert.are.equal("user", user_loop.prompt_source)
+            assert.are.equal(user_file(), user_loop.prompt_path)
+            assert.is_nil(user_loop.prompt_truncated)
+            assert.are.equal("user prompt", user_session.submissions[1].text)
+
+            write_file(project_file(), "project prompt")
+            local project_session = make_session()
+            local project_loop = assert(Loop.start(project_session, { interval = "5m" }))
+            assert.are.equal("project prompt", project_loop.prompt)
+            assert.are.equal("project", project_loop.prompt_source)
+            assert.are.equal(project_file(), project_loop.prompt_path)
+            assert.is_nil(project_loop.prompt_truncated)
+            assert.are.equal("project prompt", project_session.submissions[1].text)
+            local listed = Loop.list(project_session)[1]
+            assert.are.equal("project", listed.prompt_source)
+            assert.are.equal(project_file(), listed.prompt_path)
+            local status = assert(Loop.status(project_session, project_loop.id))
+            assert.are.equal("project", status.prompt_source)
+            assert.are.equal(project_file(), status.prompt_path)
+        end)
+
+        it("marks truncated prompt files in snapshots", function()
+            write_file(project_file(), string.rep("x", LoopPrompt.MAX_BYTES + 10))
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            assert.are.equal("project", loop.prompt_source)
+            assert.are.equal(project_file(), loop.prompt_path)
+            assert.is_true(loop.prompt_truncated)
+            assert.are.equal(LoopPrompt.MAX_BYTES, #loop.prompt)
+            assert.are.equal(LoopPrompt.MAX_BYTES, #session.submissions[1].text)
+            local status = assert(Loop.status(session, loop.id))
+            assert.is_true(status.prompt_truncated)
+            assert.are.equal(project_file(), status.prompt_path)
+            local listed = Loop.list(session)[1]
+            assert.is_true(listed.prompt_truncated)
+            assert.is_true(has_notification("exceeds", "warn"))
+        end)
+
+        it("re-resolves the default prompt before each round and picks up edits", function()
+            write_file(project_file(), "first prompt")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            assert.are.equal("first prompt", session.submissions[1].text)
+            assert.are.equal("project", loop.prompt_source)
+            respond(session.submissions[1])
+            settle(session)
+            local waiting = Loop.status(session, loop.id)
+            assert.are.equal("waiting", waiting.state)
+
+            write_file(project_file(), "second prompt")
+            set_now(waiting.next_due_at)
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("second prompt", session.submissions[2].text)
+            local running = Loop.status(session, loop.id)
+            assert.are.equal("second prompt", running.prompt)
+            assert.are.equal("project", running.prompt_source)
+            assert.are.equal(project_file(), running.prompt_path)
+        end)
+
+        it("refreshes the default prompt before the first actual round when busy", function()
+            write_file(project_file(), "start prompt")
+            local session = make_session({ busy = true })
+            local loop = assert(Loop.start(session, { interval = "1m" }))
+            assert.are.equal("start prompt", loop.prompt)
+            assert.are.equal(0, #session.submissions)
+
+            write_file(project_file(), "edited while busy")
+            session._detached_busy = false
+            Loop._tick()
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal("edited while busy", session.submissions[1].text)
+            assert.are.equal("edited while busy", Loop.status(session, loop.id).prompt)
+        end)
+
+        it("falls back to the next source when the project prompt is deleted", function()
+            write_file(user_file(), "user fallback")
+            write_file(project_file(), "project first")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            assert.are.equal("project", loop.prompt_source)
+            respond(session.submissions[1])
+            settle(session)
+            local due1 = Loop.status(session, loop.id).next_due_at
+
+            vim.fn.delete(project_file())
+            set_now(due1)
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("user fallback", session.submissions[2].text)
+            local after_user = Loop.status(session, loop.id)
+            assert.are.equal("user", after_user.prompt_source)
+            assert.are.equal(user_file(), after_user.prompt_path)
+            assert.is_nil(after_user.prompt_truncated)
+
+            respond(session.submissions[2])
+            settle(session)
+            local due2 = Loop.status(session, loop.id).next_due_at
+            vim.fn.delete(user_file())
+            set_now(due2)
+            Loop._tick()
+            assert.are.equal(3, #session.submissions)
+            assert.are.equal(LoopPrompt.BUILTIN, session.submissions[3].text)
+            local after_builtin = Loop.status(session, loop.id)
+            assert.are.equal("builtin", after_builtin.prompt_source)
+            assert.is_nil(after_builtin.prompt_path)
+            assert.is_nil(after_builtin.prompt_truncated)
+        end)
+
+        it("warns and falls back without pausing on invalid or unreadable project prompts", function()
+            write_file(user_file(), "user fallback")
+            write_file(project_file(), "project first")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            respond(session.submissions[1])
+            settle(session)
+            local due = Loop.status(session, loop.id).next_due_at
+
+            write_file(project_file(), "/loop nope")
+            notify_log = {}
+            set_now(due)
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("user fallback", session.submissions[2].text)
+            assert.is_true(has_notification("ignoring", "warn"))
+            local state = Loop.status(session, loop.id)
+            assert.are.equal("running", state.state)
+            assert.are.equal("user", state.prompt_source)
+
+            respond(session.submissions[2])
+            settle(session)
+            local due2 = Loop.status(session, loop.id).next_due_at
+            vim.fn.delete(project_file())
+            vim.fn.mkdir(project_file(), "p")
+            notify_log = {}
+            set_now(due2)
+            Loop._tick()
+            assert.are.equal(3, #session.submissions)
+            assert.are.equal("user fallback", session.submissions[3].text)
+            assert.is_true(has_notification("not a regular file", "warn"))
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+        end)
+
+        it("keeps the previous prompt and warns when the resolver itself fails", function()
+            write_file(project_file(), "first prompt")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            respond(session.submissions[1])
+            settle(session)
+            local due = Loop.status(session, loop.id).next_due_at
+
+            local saved_module = package.loaded["pi.loop_prompt"]
+            package.loaded["pi.loop_prompt"] = {
+                resolve = function()
+                    error("resolver exploded")
+                end,
+            }
+            notify_log = {}
+            set_now(due)
+            Loop._tick()
+            package.loaded["pi.loop_prompt"] = saved_module
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("first prompt", session.submissions[2].text)
+            local state = Loop.status(session, loop.id)
+            assert.are.equal("running", state.state)
+            assert.are.equal("project", state.prompt_source)
+            assert.is_true(has_notification("failed to resolve loop prompt", "warn"))
+        end)
+
+        it("returns an error without creating state when default resolution fails", function()
+            local session = make_session()
+            local saved_module = package.loaded["pi.loop_prompt"]
+            package.loaded["pi.loop_prompt"] = {
+                resolve = function()
+                    error("boom")
+                end,
+            }
+            local loop, err = Loop.start(session, { interval = "5m" })
+            package.loaded["pi.loop_prompt"] = saved_module
+            assert.is_nil(loop)
+            assert.is_truthy(err)
+            assert.is_truthy(tostring(err):find("loop prompt", 1, true))
+            assert.is_nil(Loop.summary(session))
+            assert.are.equal(0, #session.submissions)
+        end)
+
+        it("never re-resolves literal loops after file edits or deletion", function()
+            write_file(project_file(), "project initial")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { prompt = "literal prompt", interval = "5m" }))
+            assert.are.equal("literal", loop.prompt_source)
+            respond(session.submissions[1])
+            settle(session)
+            local due = Loop.status(session, loop.id).next_due_at
+
+            write_file(project_file(), "project changed")
+            local _, counts = track_io(function()
+                set_now(due)
+                Loop._tick()
+            end)
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("literal prompt", session.submissions[2].text)
+            assert.are.equal(0, counts.resolve)
+            assert.are.equal(0, counts.stat + counts.lstat + counts.open + counts.read)
+            assert.are.equal("literal", Loop.status(session, loop.id).prompt_source)
+            respond(session.submissions[2])
+            settle(session)
+            local due2 = Loop.status(session, loop.id).next_due_at
+
+            vim.fn.delete(project_file())
+            set_now(due2)
+            Loop._tick()
+            assert.are.equal(3, #session.submissions)
+            assert.are.equal("literal prompt", session.submissions[3].text)
+            local final = Loop.status(session, loop.id)
+            assert.are.equal("literal", final.prompt_source)
+            assert.is_nil(final.prompt_path)
+            assert.is_nil(final.prompt_truncated)
+        end)
+
+        it("uses the session worktree cwd for project prompt resolution", function()
+            local main_cwd = test_root .. "/main-checkout"
+            local worktree_cwd = test_root .. "/worktree-checkout"
+            vim.fn.mkdir(main_cwd, "p")
+            vim.fn.mkdir(worktree_cwd, "p")
+            write_file(main_cwd .. "/.pi/loop.md", "main prompt")
+            write_file(worktree_cwd .. "/.pi/loop.md", "worktree prompt")
+            local main_loop = assert(Loop.start(make_session({ cwd = main_cwd }), { interval = "5m" }))
+            local worktree_loop = assert(Loop.start(make_session({ cwd = worktree_cwd }), { interval = "5m" }))
+            assert.are.equal("main prompt", main_loop.prompt)
+            assert.are.equal(main_cwd .. "/.pi/loop.md", main_loop.prompt_path)
+            assert.are.equal("worktree prompt", worktree_loop.prompt)
+            assert.are.equal(worktree_cwd .. "/.pi/loop.md", worktree_loop.prompt_path)
+            assert.are.equal("project", worktree_loop.prompt_source)
+
+            -- A worktree without its own file must not read the main checkout's.
+            local other_worktree = test_root .. "/other-worktree"
+            vim.fn.mkdir(other_worktree, "p")
+            local other_loop = assert(Loop.start(make_session({ cwd = other_worktree }), { interval = "5m" }))
+            assert.are.equal("builtin", other_loop.prompt_source)
+            assert.are.equal(LoopPrompt.BUILTIN, other_loop.prompt)
+        end)
+
+        it("M.list and M.status perform no filesystem I/O or prompt resolution", function()
+            write_file(project_file(), "project prompt")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            respond(session.submissions[1])
+            settle(session)
+            local _, counts = track_io(function()
+                local listed = Loop.list(session)
+                assert.are.equal(1, #listed)
+                assert.are.equal("project", listed[1].prompt_source)
+                local one = assert(Loop.status(session, loop.id))
+                assert.are.equal(loop.id, one.id)
+                local all = Loop.status(session)
+                assert.are.equal(loop.id, all.id)
+            end)
+            assert.are.equal(0, counts.resolve)
+            assert.are.equal(0, counts.stat)
+            assert.are.equal(0, counts.lstat)
+            assert.are.equal(0, counts.open)
+            assert.are.equal(0, counts.read)
+        end)
+
+        it("includes source= in list and status summaries", function()
+            write_file(project_file(), "project prompt")
+            local session = make_session()
+            local loop = assert(Loop.start(session, { interval = "5m" }))
+            respond(session.submissions[1])
+            settle(session)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            local list_msg
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    list_msg = entry.message
+                end
+            end
+            assert.is_not_nil(list_msg)
+            assert.is_truthy(list_msg:find("source=project", 1, true))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            assert.is_truthy(has_notification("source=project", "info"))
+
+            local literal_session = make_session()
+            local literal_loop = start(literal_session, { prompt = "literal", interval = "5m" })
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(literal_session, "/loop status " .. literal_loop.id))
+            assert.is_truthy(has_notification("source=literal", "info"))
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(literal_session, "/loop list"))
+            assert.is_truthy(has_notification("source=literal", "info"))
+        end)
+
+        it("starts default loops from bare /loop and options-only starts", function()
+            write_file(project_file(), "project loop prompt")
+            local session = make_session()
+            assert.is_true(Loop.handle_slash(session, "/loop"))
+            local first = Loop.list(session)[1]
+            assert.is_not_nil(first)
+            assert.are.equal("project loop prompt", first.prompt)
+            assert.are.equal("project", first.prompt_source)
+            assert.are.equal(600000, first.interval_ms)
+            assert.are.equal("project loop prompt", session.submissions[1].text)
+            assert.is_false(has_notification("Usage: /loop", "info"))
+            respond(session.submissions[1])
+            settle(session)
+            assert.is_true(Loop.handle_slash(session, "/loop stop " .. first.id))
+            assert.are.equal(0, #Loop.list(session))
+
+            assert.is_true(Loop.handle_slash(session, "/loop 5m"))
+            local second = Loop.list(session)[1]
+            assert.are.equal(300000, second.interval_ms)
+            assert.are.equal("project", second.prompt_source)
+            assert.are.equal("project loop prompt", session.submissions[2].text)
+            respond(session.submissions[2])
+            settle(session)
+            assert.is_true(Loop.handle_slash(session, "/loop stop " .. second.id))
+            assert.are.equal(0, #Loop.list(session))
+
+            assert.is_true(Loop.handle_slash(session, "/loop max=3 until=DONE"))
+            local third = Loop.list(session)[1]
+            assert.are.equal(3, third.max_iterations)
+            assert.are.equal("DONE", third.until_marker)
+            assert.are.equal("project", third.prompt_source)
+            assert.are.equal(600000, third.interval_ms)
+            assert.are.equal("project loop prompt", session.submissions[3].text)
+        end)
+
+        it("treats /loop 5m list and /loop max=3 list as literal prompt loops", function()
+            local session = make_session()
+            assert.is_true(Loop.handle_slash(session, "/loop 5m list"))
+            local first = Loop.list(session)[1]
+            assert.is_not_nil(first)
+            assert.are.equal("list", first.prompt)
+            assert.are.equal("literal", first.prompt_source)
+            assert.are.equal(300000, first.interval_ms)
+            respond(session.submissions[1])
+            settle(session)
+
+            assert.is_true(Loop.handle_slash(session, "/loop max=3 list"))
+            local both = Loop.list(session)
+            assert.are.equal(2, #both)
+            local second
+            for _, item in ipairs(both) do
+                if item.id ~= first.id then
+                    second = item
+                end
+            end
+            assert.is_not_nil(second)
+            assert.are.equal("list", second.prompt)
+            assert.are.equal("literal", second.prompt_source)
+            assert.are.equal(3, second.max_iterations)
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("list", session.submissions[2].text)
+        end)
+
+        it("keeps /loop list and management subcommands as commands with argument errors", function()
+            local session = make_session()
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            assert.are.equal(0, #Loop.list(session))
+            assert.is_truthy(has_notification("No loops", "info"))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list extra"))
+            assert.is_truthy(has_notification("Usage: /loop list", "error"))
+            assert.are.equal(0, #Loop.list(session))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop pause a b"))
+            assert.is_truthy(has_notification("Usage: /loop pause [id]", "error"))
+            assert.are.equal(0, #Loop.list(session))
+        end)
+
+        it("starts default-prompt loops from :PiLoop start without a prompt", function()
+            write_file(project_file(), "project default")
+            local session = make_session()
+            assert.is_true(Loop.run_command(session, "start"))
+            local first = Loop.list(session)[1]
+            assert.is_not_nil(first)
+            assert.are.equal("project default", first.prompt)
+            assert.are.equal("project", first.prompt_source)
+            assert.are.equal(600000, first.interval_ms)
+            respond(session.submissions[1])
+            settle(session)
+            assert.is_true(Loop.run_command(session, "stop " .. first.id))
+            assert.are.equal(0, #Loop.list(session))
+
+            assert.is_true(Loop.run_command(session, "start 5m"))
+            local second = Loop.list(session)[1]
+            assert.are.equal(300000, second.interval_ms)
+            assert.are.equal("project", second.prompt_source)
+            respond(session.submissions[2])
+            settle(session)
+            assert.is_true(Loop.run_command(session, "stop " .. second.id))
+            assert.are.equal(0, #Loop.list(session))
+
+            assert.is_true(Loop.run_command(session, "start max=3 until=DONE"))
+            local third = Loop.list(session)[1]
+            assert.are.equal(3, third.max_iterations)
+            assert.are.equal("DONE", third.until_marker)
+            assert.are.equal("project", third.prompt_source)
+            assert.is_false(Loop.run_command(session, ""))
+            assert.is_true(has_notification("Usage: :PiLoop", "error"))
         end)
     end)
 
@@ -953,19 +1577,42 @@ describe("pi.loop", function()
             settle(session)
             assert.is_true(Loop.handle_slash(session, "/loop run " .. loop.id))
             assert.are.equal(3, #session.submissions)
+            respond(session.submissions[3])
+            settle(session)
             assert.is_true(Loop.handle_slash(session, "/loop stop " .. loop.id))
             assert.are.equal(0, #Loop.list(session))
             assert.is_false(Loop.handle_slash(session, "/notloop"))
             assert.is_true(Loop.handle_slash(session, "/loop"))
+            local default_loop = Loop.list(session)[1]
+            assert.is_not_nil(default_loop)
+            assert.are.equal("builtin", default_loop.prompt_source)
+            assert.are.equal(LoopPrompt.BUILTIN, default_loop.prompt)
+            assert.are.equal(4, #session.submissions)
+            respond(session.submissions[4])
+            settle(session)
+            assert.is_true(Loop.handle_slash(session, "/loop stop " .. default_loop.id))
             assert.is_true(Loop.handle_slash(session, "/loop max=0 check"))
+            assert.are.equal(0, #Loop.list(session))
         end)
 
         it("routes :PiLoop arguments and reports unknown subcommands", function()
             local session = make_session()
             assert.is_true(Loop.run_command(session, "start 5m max=2 check"))
             assert.are.equal(1, #Loop.list(session))
+            respond(session.submissions[1])
+            settle(session)
             assert.is_true(Loop.run_command(session, "list"))
             assert.is_true(Loop.run_command(session, "status"))
+            assert.is_true(Loop.run_command(session, "stop"))
+            assert.are.equal(0, #Loop.list(session))
+            assert.is_true(Loop.run_command(session, "start 5m list"))
+            local literal = Loop.list(session)[1]
+            assert.are.equal("list", literal.prompt)
+            assert.are.equal("literal", literal.prompt_source)
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal("list", session.submissions[2].text)
+            respond(session.submissions[2])
+            settle(session)
             assert.is_true(Loop.run_command(session, "stop"))
             assert.are.equal(0, #Loop.list(session))
             assert.is_false(Loop.run_command(session, "bogus"))

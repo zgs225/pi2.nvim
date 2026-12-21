@@ -277,7 +277,7 @@ describe("completion popup items", function()
                     textEdit = text_edit_for("/l", "/", "/loop"),
                     sortText = "0loop",
                     score_offset = 0,
-                    labelDetails = { description = "Repeat a prompt on an interval" },
+                    labelDetails = { description = "Repeat a prompt on an interval (default prompt / loop.md)" },
                 },
             }, blink("/l"))
         end)
@@ -438,7 +438,7 @@ describe("completion popup items", function()
                     word = "/loop",
                     kind = "c",
                     menu = "[Pi]",
-                    info = "local: Repeat a prompt on an interval",
+                    info = "local: Repeat a prompt on an interval (default prompt / loop.md)",
                 },
             }, items)
         end)

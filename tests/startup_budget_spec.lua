@@ -231,10 +231,46 @@ describe("startup sub-session budget", function()
             scopes_calls[#scopes_calls + 1] = opts or {}
             return real_scopes(opts)
         end
+
+        -- A project loop prompt exists on disk: setup must not require the
+        -- resolver or stat/read loop.md (resolution is per loop start/round).
+        vim.fn.mkdir(cwd .. "/.pi", "p")
+        local loop_md = cwd .. "/.pi/loop.md"
+        local loop_md_file = assert(io.open(loop_md, "w"))
+        loop_md_file:write("prompt from disk")
+        loop_md_file:close()
+        local saved_loop_prompt = package.loaded["pi.loop_prompt"]
+        package.loaded["pi.loop_prompt"] = nil
+        local loop_prompt_io = 0
+        local real_fs_stat = vim.uv.fs_stat
+        local real_fs_lstat = vim.uv.fs_lstat
+        local real_fs_open = vim.uv.fs_open
+        local function count_loop_prompt(path)
+            if type(path) == "string" and path:match("loop%.md$") then
+                loop_prompt_io = loop_prompt_io + 1
+            end
+        end
+        vim.uv.fs_stat = function(path, ...)
+            count_loop_prompt(path)
+            return real_fs_stat(path, ...)
+        end
+        vim.uv.fs_lstat = function(path, ...)
+            count_loop_prompt(path)
+            return real_fs_lstat(path, ...)
+        end
+        vim.uv.fs_open = function(path, ...)
+            count_loop_prompt(path)
+            return real_fs_open(path, ...)
+        end
         local ok, err = pcall(function()
             require("pi").setup({})
         end)
+        local loop_prompt_loaded = package.loaded["pi.loop_prompt"]
         Manifest.scopes = real_scopes
+        vim.uv.fs_stat = real_fs_stat
+        vim.uv.fs_lstat = real_fs_lstat
+        vim.uv.fs_open = real_fs_open
+        package.loaded["pi.loop_prompt"] = saved_loop_prompt
         assert(ok, err)
 
         assert.is_true(#scopes_calls >= 1, "setup must still rebuild the visible scopes")
@@ -246,6 +282,8 @@ describe("startup sub-session budget", function()
         end
         assert.equals("dormant", status_of(cwd, "child-cwd"))
         assert.equals("active", status_of(other_cwd, "child-other"), "setup must leave the disk backstop to the sweep")
+        assert.is_nil(loop_prompt_loaded, "setup must not require pi.loop_prompt")
+        assert.equals(0, loop_prompt_io, "setup must not stat/open loop.md files")
     end)
 
     it("sweeps a large store in bounded chunks", function()

@@ -20,6 +20,8 @@ end
 
 local real_sessions_before = count_jsonl(real_sessions_dir)
 local agent_dir = vim.fn.tempname()
+local project_dir = vim.fn.tempname()
+vim.fn.mkdir(project_dir, "p")
 
 vim.env.PI_CODING_AGENT_DIR = agent_dir
 vim.env.PI_OFFLINE = "1"
@@ -63,7 +65,7 @@ local function wait_until(pred, ms)
 end
 
 local ok_body, err = pcall(function()
-    require("pi").show({ layout = "side" })
+    require("pi").show({ layout = "side", cwd = project_dir })
     wait_until(function()
         return find_buf("pi-chat-prompt") ~= nil and find_buf("pi-chat-history") ~= nil
     end)
@@ -259,6 +261,301 @@ local ok_body, err = pcall(function()
         end)
     )
 
+    -- Hermetic default-prompt scenario: temp project cwd `.pi/loop.md` and
+    -- temp PI_CODING_AGENT_DIR, with send still stubbed.
+    local LoopPrompt = require("pi.loop_prompt")
+    local project_file = project_dir .. "/.pi/loop.md"
+    local function write_project(body)
+        vim.fn.mkdir(project_dir .. "/.pi", "p")
+        local f = assert(io.open(project_file, "w"))
+        assert(f:write(body))
+        assert(f:close())
+    end
+
+    -- Bare /loop with no project or user file falls back to the builtin prompt.
+    local sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop" })
+    chat:_send_message(nil)
+    check(
+        "bare /loop submits the builtin default prompt",
+        wait_until(function()
+            return #sent == sent_before + 1
+        end),
+        "got=" .. (#sent - sent_before) .. " want=1"
+    )
+    if #sent >= sent_before + 1 then
+        check(
+            "bare /loop sent the builtin text",
+            sent[sent_before + 1].message == LoopPrompt.BUILTIN,
+            "got=" .. tostring(sent[sent_before + 1].message)
+        )
+        local builtin_loops = Loop.list(session)
+        check("bare /loop registered one default loop", #builtin_loops == 1, "got=" .. #builtin_loops)
+        local builtin_loop = builtin_loops[1]
+        if builtin_loop then
+            check(
+                "builtin loop snapshot fields",
+                builtin_loop.prompt_source == "builtin"
+                    and builtin_loop.prompt_path == nil
+                    and builtin_loop.prompt_truncated == nil,
+                "source=" .. tostring(builtin_loop.prompt_source)
+            )
+            callbacks[sent_before + 1]({ success = true, data = { disposition = "started" } })
+            vim.wait(50)
+            manager.handle_event(session, { type = "agent_settled", aborted = false })
+            check(
+                "builtin loop returns to waiting",
+                wait_until(function()
+                    local s = Loop.status(session, builtin_loop.id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+            )
+            vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. builtin_loop.id })
+            chat:_send_message(nil)
+            check(
+                "stopping builtin loop",
+                wait_until(function()
+                    return #Loop.list(session) == 0
+                end)
+            )
+            check(
+                "auto-opened panel closes after stopping builtin loop",
+                wait_until(function()
+                    return Loops.win(tab) == nil
+                end)
+            )
+        end
+    end
+
+    -- Project .pi/loop.md: bare options-only /loop uses it, an edit between
+    -- rounds is picked up on the next round, and the panel/preview show fields.
+    write_project("project prompt one")
+    sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop 5m" })
+    chat:_send_message(nil)
+    check(
+        "options-only /loop submits the project prompt",
+        wait_until(function()
+            return #sent == sent_before + 1
+        end),
+        "got=" .. (#sent - sent_before) .. " want=1"
+    )
+    local default_loop
+    if #sent >= sent_before + 1 then
+        check(
+            "options-only /loop sent project prompt text",
+            sent[sent_before + 1].message == "project prompt one",
+            "got=" .. tostring(sent[sent_before + 1].message)
+        )
+        local default_loops = Loop.list(session)
+        check("project default loop registered", #default_loops == 1, "got=" .. #default_loops)
+        default_loop = default_loops[1]
+        if default_loop then
+            check(
+                "project loop snapshot source/path",
+                default_loop.prompt_source == "project" and default_loop.prompt_path == project_file,
+                "source=" .. tostring(default_loop.prompt_source) .. " path=" .. tostring(default_loop.prompt_path)
+            )
+            local panel_row
+            check(
+                "panel opens for the default loop with source=project row",
+                wait_until(function()
+                    if Loops.win(tab) == nil then
+                        return false
+                    end
+                    for _, row in ipairs(Loops._rows(tab)) do
+                        if row.loop and row.loop.id == default_loop.id then
+                            panel_row = row
+                            return true
+                        end
+                    end
+                    return false
+                end)
+            )
+            check(
+                "panel row carries source=project in the loop snapshot",
+                panel_row ~= nil and panel_row.loop.prompt_source == "project",
+                "row=" .. tostring(panel_row and panel_row.loop.prompt_source)
+            )
+            local formatted = panel_row and Loops.format_line(panel_row, 0, 120, clock) or ""
+            check(
+                "panel row formats source=project at regular width",
+                formatted:find("source=project", 1, true) ~= nil,
+                "line=" .. formatted
+            )
+            local panel_win = Loops.win(tab)
+            if panel_win then
+                vim.api.nvim_set_current_win(panel_win)
+                vim.api.nvim_win_set_cursor(panel_win, { Loops._header_lines() + 1, 0 })
+                local key = vim.api.nvim_replace_termcodes("p", true, false, true)
+                vim.api.nvim_feedkeys(key, "x", false)
+                local preview_buf
+                for _, win in ipairs(vim.api.nvim_list_wins()) do
+                    if vim.api.nvim_win_is_valid(win) then
+                        local b = vim.api.nvim_win_get_buf(win)
+                        if vim.bo[b].filetype == "pi-loops-preview" then
+                            preview_buf = b
+                        end
+                    end
+                end
+                check("preview opens for default loop", preview_buf ~= nil)
+                if preview_buf then
+                    local preview_text = buffer_text(preview_buf)
+                    check(
+                        "preview reflects source and prompt path",
+                        preview_text:find("source: project", 1, true) ~= nil
+                            and preview_text:find("prompt path: " .. project_file, 1, true) ~= nil,
+                        preview_text
+                    )
+                    vim.api.nvim_feedkeys(key, "x", false)
+                end
+            end
+
+            callbacks[sent_before + 1]({ success = true, data = { disposition = "started" } })
+            vim.wait(50)
+            manager.handle_event(session, { type = "agent_settled", aborted = false })
+            check(
+                "project loop returns to waiting",
+                wait_until(function()
+                    local s = Loop.status(session, default_loop.id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+            )
+            local project_waiting = Loop.status(session, default_loop.id)
+            write_project("project prompt two")
+            clock = project_waiting.next_due_at
+            Loop._tick(clock)
+            check(
+                "second round re-resolves the edited project prompt",
+                wait_until(function()
+                    return #sent == sent_before + 2
+                end),
+                "got=" .. (#sent - sent_before) .. " want=2"
+            )
+            if #sent >= sent_before + 2 then
+                check(
+                    "second round sent edited project text",
+                    sent[sent_before + 2].message == "project prompt two",
+                    "got=" .. tostring(sent[sent_before + 2].message)
+                )
+            end
+            local edited = Loop.status(session, default_loop.id)
+            check(
+                "snapshot updated after prompt edit",
+                edited ~= nil
+                    and edited.prompt == "project prompt two"
+                    and edited.prompt_source == "project"
+                    and edited.prompt_path == project_file,
+                "prompt=" .. tostring(edited and edited.prompt)
+            )
+            callbacks[sent_before + 2]({ success = true, data = { disposition = "started" } })
+            vim.wait(50)
+            manager.handle_event(session, { type = "agent_settled", aborted = false })
+            check(
+                "project loop returns to waiting after edited round",
+                wait_until(function()
+                    local s = Loop.status(session, default_loop.id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+            )
+            vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. default_loop.id })
+            chat:_send_message(nil)
+            check(
+                "stopping project default loop",
+                wait_until(function()
+                    return #Loop.list(session) == 0
+                end)
+            )
+        end
+    end
+
+    -- Explicit literal loop is unaffected by project prompt edits or deletion.
+    sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop 5m literal prompt" })
+    chat:_send_message(nil)
+    check(
+        "explicit literal loop submits",
+        wait_until(function()
+            return #sent == sent_before + 1
+        end),
+        "got=" .. (#sent - sent_before) .. " want=1"
+    )
+    local literal_loop = Loop.list(session)[1]
+    if #sent >= sent_before + 1 and literal_loop then
+        check(
+            "explicit loop snapshot is literal",
+            literal_loop.prompt == "literal prompt"
+                and literal_loop.prompt_source == "literal"
+                and literal_loop.prompt_path == nil,
+            "source=" .. tostring(literal_loop.prompt_source)
+        )
+        callbacks[sent_before + 1]({ success = true, data = { disposition = "started" } })
+        vim.wait(50)
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        wait_until(function()
+            local s = Loop.status(session, literal_loop.id)
+            return s ~= nil and s.state == "waiting"
+        end)
+        local literal_waiting = Loop.status(session, literal_loop.id)
+        write_project("project prompt changed")
+        clock = literal_waiting.next_due_at
+        Loop._tick(clock)
+        check(
+            "literal loop round 2 submits despite project edit",
+            wait_until(function()
+                return #sent == sent_before + 2
+            end),
+            "got=" .. (#sent - sent_before) .. " want=2"
+        )
+        if #sent >= sent_before + 2 then
+            check(
+                "literal loop round 2 keeps literal text",
+                sent[sent_before + 2].message == "literal prompt",
+                "got=" .. tostring(sent[sent_before + 2].message)
+            )
+        end
+        callbacks[sent_before + 2]({ success = true, data = { disposition = "started" } })
+        vim.wait(50)
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        wait_until(function()
+            local s = Loop.status(session, literal_loop.id)
+            return s ~= nil and s.state == "waiting"
+        end)
+        local literal_waiting2 = Loop.status(session, literal_loop.id)
+        vim.fn.delete(project_file)
+        clock = literal_waiting2.next_due_at
+        Loop._tick(clock)
+        check(
+            "literal loop round 3 submits despite project deletion",
+            wait_until(function()
+                return #sent == sent_before + 3
+            end),
+            "got=" .. (#sent - sent_before) .. " want=3"
+        )
+        if #sent >= sent_before + 3 then
+            check(
+                "literal loop round 3 keeps literal text",
+                sent[sent_before + 3].message == "literal prompt",
+                "got=" .. tostring(sent[sent_before + 3].message)
+            )
+        end
+        callbacks[sent_before + 3]({ success = true, data = { disposition = "started" } })
+        vim.wait(50)
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        wait_until(function()
+            local s = Loop.status(session, literal_loop.id)
+            return s ~= nil and s.state == "waiting"
+        end)
+        vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. literal_loop.id })
+        chat:_send_message(nil)
+        check(
+            "stopping literal loop",
+            wait_until(function()
+                return #Loop.list(session) == 0
+            end)
+        )
+    end
+
     -- Lifecycle: starting another loop and stopping the session clears loops.
     local extra = assert(Loop.start(session, { prompt = "cleanup", interval = "5m" }))
     check("second loop created for lifecycle check", extra ~= nil and #Loop.list(session) == 1)
@@ -282,6 +579,7 @@ end)
 pcall(function()
     require("pi.loop")._reset()
 end)
+pcall(vim.fn.delete, project_dir, "rf")
 
 -- G18: stubbed send => no transcript.
 local real_sessions_after = count_jsonl(real_sessions_dir)

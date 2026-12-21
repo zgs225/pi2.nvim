@@ -18,7 +18,8 @@
 --- `pi.loop` handles scheduling and calls `on_loop_change(session)` after every
 --- change. Auto-open/auto-close and the focused-panel deferral mirror the tasks
 --- panel. A 1s timer animates running rows and countdowns only while a panel
---- window is visible and at least one row is running or waiting.
+--- window is visible and at least one row is running or waiting. Rendering and
+--- preview read loop snapshot fields only and perform no filesystem I/O.
 
 local M = {}
 
@@ -51,6 +52,16 @@ local function sanitize_text(text)
         text = text == nil and "" or tostring(text)
     end
     return (Ansi.strip(text):gsub("[\r\n]+", " "))
+end
+
+--- Sanitized `prompt_source` of a loop snapshot, or "" when absent.
+---@param loop any
+---@return string
+local function prompt_source_of(loop)
+    if type(loop) ~= "table" or type(loop.prompt_source) ~= "string" then
+        return ""
+    end
+    return sanitize_text(loop.prompt_source)
 end
 
 ---@class pi.LoopsRow
@@ -110,7 +121,7 @@ local EMPTY_NO_SESSION = {
 ---@type pi.PanelEmpty
 local EMPTY_NO_LOOPS = {
     headline = "no active loops",
-    detail = "start one with /loop 5m <prompt>",
+    detail = "start one with /loop",
     hint = EMPTY_HINT,
 }
 
@@ -376,6 +387,10 @@ local function format_meta(loop, now_ms)
         if due then
             parts[#parts + 1] = due <= now_ms and "due now" or ("next in " .. format_duration(due - now_ms))
         end
+    end
+    local source = prompt_source_of(loop)
+    if source ~= "" then
+        parts[#parts + 1] = "source=" .. source
     end
     local failures = tonumber(loop.consecutive_failures) or 0
     if failures > 0 then
@@ -802,6 +817,19 @@ local function preview_content(loop, now_ms)
     add("id", loop.id or "?")
     local state = loop.state or "waiting"
     add("state", state)
+    ---@type any
+    local raw = loop
+    local source = prompt_source_of(loop)
+    if source == "" then
+        source = "literal"
+    end
+    add("source", source)
+    if type(raw.prompt_path) == "string" and raw.prompt_path ~= "" then
+        add("prompt path", sanitize_text(raw.prompt_path))
+    end
+    if raw.prompt_truncated then
+        add("prompt truncated", "yes")
+    end
     add("interval", format_duration(loop.interval_ms or 0))
     local until_marker = type(loop.until_marker) == "string" and sanitize_text(loop.until_marker) or ""
     if until_marker ~= "" then

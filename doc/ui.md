@@ -187,12 +187,15 @@ in the right column at `compaction.panel.order = 4`.
 tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per
 tab. The panel uses the shared side-panel header (`Loops · N active`, `N paused`, or both when
 mixed); when the tab has no session it shows `no session in this tab` with `open one from
-:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop 5m <prompt>`
+:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop`
 and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
 truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
-plus paused/failure reason when relevant; in very narrow windows a row adapts to a compact status-dot
+plus paused/failure reason when relevant; a resolved prompt source adds a `source=<prompt_source>` metadata part.
+In very narrow windows a row adapts to a compact status-dot
 + state/countdown line (dropping the id and prompt) so it never overflows the window. Preview metadata
-uses `PiLoopsPreviewMeta`: id, state, interval, iterations, `until` when set, created/expires times, next due and last started/settled times, consecutive failures and paused reason.
+uses `PiLoopsPreviewMeta`: `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
+file, `prompt truncated` when truncated, id, state, interval, iterations, `until` when set, created/expires times,
+next due and last started/settled times, consecutive failures and paused reason.
 
 | Key | Action |
 | --- | --- |

@@ -332,7 +332,7 @@ describe("completion matcher", function()
             assert.same({
                 {
                     name = "loop",
-                    description = "Repeat a prompt on an interval",
+                    description = "Repeat a prompt on an interval (default prompt / loop.md)",
                     source = "local",
                 },
             }, CommandsCache.match("loop"))
@@ -344,7 +344,7 @@ describe("completion matcher", function()
             assert.are.equal(1, #matches)
             assert.are.equal("loop", matches[1].name)
             assert.are.equal("local", matches[1].source)
-            assert.are.equal("Repeat a prompt on an interval", matches[1].description)
+            assert.are.equal("Repeat a prompt on an interval (default prompt / loop.md)", matches[1].description)
         end)
 
         it("dedupes loop when the backend also defines it", function()
