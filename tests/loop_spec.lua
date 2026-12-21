@@ -287,6 +287,45 @@ describe("pi.loop", function()
             assert.are.equal("check", opts.prompt)
         end)
 
+        it("parses until= in any option order and keeps first-token interval detection intact", function()
+            local opts = assert(Loop.parse_start_args("5m until=DONE check"))
+            assert.are.equal("DONE", opts.until_marker)
+            assert.are.equal("check", opts.prompt)
+            assert.are.equal(300000, opts.interval_ms)
+
+            local mixed = assert(Loop.parse_start_args("5m max=2 until=DONE for=1h check"))
+            assert.are.equal("DONE", mixed.until_marker)
+            assert.are.equal(2, mixed.max_iterations)
+            assert.are.equal(3600000, mixed.expires_in_ms)
+            assert.are.equal("check", mixed.prompt)
+
+            local reversed = assert(Loop.parse_start_args("5m for=1h until=DONE max=2 check"))
+            assert.are.equal("DONE", reversed.until_marker)
+            assert.are.equal(2, reversed.max_iterations)
+            assert.are.equal(3600000, reversed.expires_in_ms)
+
+            local first = assert(Loop.parse_start_args("until=DONE check"))
+            assert.are.equal("DONE", first.until_marker)
+            assert.are.equal("check", first.prompt)
+            assert.are.equal(600000, first.interval_ms)
+        end)
+
+        it("rejects duplicate and empty until= options", function()
+            local opts, err = Loop.parse_start_args("5m until=DONE until=STOP check")
+            assert.is_nil(opts)
+            assert.is_truthy(err)
+            assert.is_truthy(err:find("duplicate until=", 1, true))
+
+            opts, err = Loop.parse_start_args("5m until= check")
+            assert.is_nil(opts)
+            assert.is_truthy(err)
+            assert.is_truthy(err:find("until=", 1, true))
+
+            opts, err = Loop.parse_start_args("5m max=2 until=")
+            assert.is_nil(opts)
+            assert.is_truthy(err)
+        end)
+
         it("rejects invalid arguments and local control commands", function()
             local cases = {
                 "",
@@ -298,6 +337,9 @@ describe("pi.loop", function()
                 "for=0s check",
                 "for=31d check",
                 "for=1h for=2h check",
+                "until= check",
+                "5m until= check",
+                "5m until=DONE until=STOP check",
                 "5m /loop check",
                 "5m /new check",
                 "5m /tree check",
@@ -421,6 +463,35 @@ describe("pi.loop", function()
             loop.iterations = 999
             assert.are.equal("running", Loop.status(session, loop.id).state)
             assert.are.equal(1, Loop.status(session, loop.id).iterations)
+        end)
+
+        it("stores until_marker in start snapshots, validates it and shows it in status", function()
+            local session = make_session()
+            local loop = start(session, { prompt = "check", interval = "5m", until_marker = "DONE" })
+            assert.are.equal("DONE", loop.until_marker)
+            assert.are.equal("DONE", Loop.status(session, loop.id).until_marker)
+            assert.are.equal("DONE", Loop.list(session)[1].until_marker)
+
+            local plain = start(session, { prompt = "plain", interval = "5m" })
+            assert.is_nil(plain.until_marker)
+
+            local bad, err = Loop.start(session, { prompt = "x", until_marker = "" })
+            assert.is_nil(bad)
+            assert.is_truthy(err)
+            bad, err = Loop.start(session, { prompt = "x", until_marker = 42 })
+            assert.is_nil(bad)
+            assert.is_truthy(err)
+            bad, err = Loop.start(session, { prompt = "x", until_marker = "   " })
+            assert.is_nil(bad)
+            assert.is_truthy(err)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            assert.is_truthy(has_notification("until=DONE", "info"))
+
+            local slash_session = make_session()
+            assert.is_true(Loop.handle_slash(slash_session, "/loop 5m until=DONE check"))
+            assert.are.equal("DONE", Loop.list(slash_session)[1].until_marker)
         end)
     end)
 
@@ -635,6 +706,32 @@ describe("pi.loop", function()
             assert.are.equal(1, #session.submissions)
         end)
 
+        it("re-pausing a paused loop cancels a queued run-now and stays a no-op otherwise", function()
+            local session = make_session()
+            local loop = start(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session)
+            assert(Loop.pause(session, loop.id))
+
+            session.streaming = true
+            assert(Loop.run_now(session, loop.id))
+            local calls_before = session.summary_calls
+            local repaused = assert(Loop.pause(session, loop.id))
+            assert.are.equal("paused", repaused.state)
+            assert.is_true(session.summary_calls > calls_before, "clearing queued extra dirties UI")
+
+            local calls_after = session.summary_calls
+            assert(Loop.pause(session, loop.id))
+            assert.are.equal(calls_after, session.summary_calls, "no-op re-pause does not commit")
+
+            session.streaming = false
+            advance(60000)
+            Loop._tick()
+            assert.are.equal(1, #session.submissions)
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #session.submissions)
+        end)
+
         it("rejects ambiguous management when multiple loops exist without an id", function()
             local session = make_session()
             start(session, { prompt = "a" })
@@ -764,6 +861,63 @@ describe("pi.loop", function()
             assert.are.equal(0, #Loop.list(session))
             assert.are.equal(1, #session.submissions)
             assert.is_truthy(has_notification("expired", "warn"))
+        end)
+
+        it("stops with info when final_text matches until_marker and continues otherwise", function()
+            local session = make_session()
+            local loop = start(session, { interval = "5m", until_marker = "DONE" })
+            respond(session.submissions[1])
+            settle(session, { aborted = false, error = false, final_text = "work in progress" })
+            local waiting = Loop.status(session, loop.id)
+            assert.are.equal("waiting", waiting.state)
+            assert.are.equal(now + 300000, waiting.next_due_at)
+            assert.is_false(has_notification("completion condition met"))
+
+            set_now(waiting.next_due_at)
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session, { aborted = false, error = false, final_text = "all DONE!" })
+            assert.are.equal(0, #Loop.list(session))
+            assert.is_nil(Loop.summary(session))
+            assert.is_truthy(has_notification("Loop " .. loop.id .. " finished (completion condition met)", "info"))
+        end)
+
+        it("does not trigger until_marker completion on aborted or error turns", function()
+            local aborted_session = make_session()
+            local aborted_loop = start(aborted_session, { interval = "1m", until_marker = "DONE" })
+            respond(aborted_session.submissions[1])
+            settle(aborted_session, { aborted = true, final_text = "DONE" })
+            local after_abort = Loop.status(aborted_session, aborted_loop.id)
+            assert.is_not_nil(after_abort)
+            assert.are.equal("paused", after_abort.state)
+            assert.is_false(has_notification("completion condition met"))
+
+            notify_log = {}
+            local error_session = make_session()
+            local error_loop = start(error_session, { interval = "1m", until_marker = "DONE" })
+            respond(error_session.submissions[1])
+            settle(error_session, { error = true, error_message = "boom", final_text = "DONE" })
+            local after_error = Loop.status(error_session, error_loop.id)
+            assert.is_not_nil(after_error)
+            assert.are.equal("waiting", after_error.state)
+            assert.are.equal(1, after_error.consecutive_failures)
+            assert.is_false(has_notification("completion condition met"))
+        end)
+
+        it("triggers until_marker completion after an extra run", function()
+            local session = make_session()
+            local loop = start(session, { interval = "5m", until_marker = "DONE" })
+            respond(session.submissions[1])
+            settle(session, { final_text = "not yet" })
+            local due = Loop.status(session, loop.id).next_due_at
+            assert.is_not_nil(due)
+            assert(Loop.run_now(session, loop.id))
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session, { final_text = "DONE" })
+            assert.are.equal(0, #Loop.list(session))
+            assert.is_truthy(has_notification("completion condition met", "info"))
         end)
 
         it("ignores stale callbacks after clear_session", function()
@@ -967,6 +1121,60 @@ describe("pi.loop", function()
             Loop.on_session_idle(session)
             assert.are.equal(1, #session.submissions)
             assert.are.equal("running", Loop.status(session, loop.id).state)
+        end)
+
+        it("arms the timer for the earliest expiry instead of waiting for next_due_at", function()
+            local fake = make_fake_timer()
+            stub_new_timer(function()
+                return fake
+            end)
+            local session = make_session()
+            local loop = start(session, { interval = "5m", duration = "2m" })
+            respond(session.submissions[1])
+            advance(10000)
+            settle(session)
+            local waiting = Loop.status(session, loop.id)
+            assert.are.equal(now + 300000, waiting.next_due_at)
+            local armed = fake.starts[#fake.starts]
+            assert.are.equal(loop.expires_at - now, armed.delay)
+            assert.is_true(armed.delay < waiting.next_due_at - now)
+
+            set_now(loop.expires_at)
+            armed.cb()
+            vim.wait(50, function()
+                return #Loop.list(session) == 0
+            end)
+            assert.are.equal(0, #Loop.list(session))
+            assert.are.equal(1, #session.submissions)
+            assert.is_truthy(has_notification("expired", "warn"))
+        end)
+
+        it("uses a 1ms timer when the earliest expiry is already due", function()
+            local fake = make_fake_timer()
+            stub_new_timer(function()
+                return fake
+            end)
+            local session = make_session()
+            local expiring = start(session, { prompt = "short", interval = "5m", duration = "2m" })
+            respond(session.submissions[1])
+            settle(session)
+            local keeper = start(session, { prompt = "keep", interval = "10m" })
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session)
+
+            advance(180000)
+            Loop.pause(session, keeper.id)
+            local armed = fake.starts[#fake.starts]
+            assert.are.equal(1, armed.delay)
+
+            armed.cb()
+            vim.wait(50, function()
+                return Loop.status(session, expiring.id) == nil
+            end)
+            assert.is_nil(Loop.status(session, expiring.id))
+            assert.is_truthy(has_notification("expired", "warn"))
+            assert.is_not_nil(Loop.status(session, keeper.id))
         end)
 
         it("notifies an error when timer creation fails and recovers once available", function()

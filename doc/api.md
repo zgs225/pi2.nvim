@@ -61,7 +61,8 @@ pi.tasks()                    -- toggle the background tasks panel (:PiTasks): t
 pi.loop_start(opts)           -- start a timed loop in the current session
                               -- (:PiLoop start …); opts: { prompt, interval?,
                               -- interval_ms?, max_iterations?, duration?,
-                              -- expires_in_ms? }; returns the loop id, or nil, err
+                              -- expires_in_ms?, until_marker? }; returns the loop
+                              -- id, or nil, err
 pi.loop_list()                -- every loop of the current session as snapshots
                               -- (empty table when there is no active session)
 pi.loop_status(id?)           -- a loop, a list of loops, or nil (id optional
@@ -271,7 +272,7 @@ All loop functions except `pi.loop_list` require an active session for the curre
 
 | Function | Signature / returns |
 | --- | --- |
-| `pi.loop_start(opts)` | `-> string\|nil, string?` — starts a loop and returns its 8-character lowercase-hex id. `opts` accepts `prompt` (required string), `interval` (duration string or number of ms), `interval_ms` (integer ms), `max_iterations` (positive integer; `0` rejected), `duration` (duration string or number of ms for expiry) and `expires_in_ms` (integer ms). Defaults: `loop.default_interval_ms` (600000 ms), unlimited iterations, 30-day expiry; intervals below 60000 ms clamp to 60s, durations over 30 days and prompts starting with local control commands (`/loop`, `/new`, `/tree`, `/fork`, `/clone`) are rejected; at most 50 active loops per session. |
+| `pi.loop_start(opts)` | `-> string\|nil, string?` — starts a loop and returns its 8-character lowercase-hex id. `opts` accepts `prompt` (required string), `interval` (duration string or number of ms), `interval_ms` (integer ms), `max_iterations` (positive integer; `0` rejected), `duration` (duration string or number of ms for expiry), `expires_in_ms` (integer ms) and `until_marker` (non-empty string; when set, the loop stops once a non-error, non-aborted round's last assistant visible text contains it as a case-sensitive substring). Defaults: `loop.default_interval_ms` (600000 ms), unlimited iterations, 30-day expiry; intervals below 60000 ms clamp to 60s, durations over 30 days and prompts starting with local control commands (`/loop`, `/new`, `/tree`, `/fork`, `/clone`) are rejected; at most 50 active loops per session. |
 | `pi.loop_list()` | `-> pi.Loop[]` — sorted snapshot copies: running first, then waiting by `next_due_at` ascending, then paused (creation order breaks ties). Empty table when there is no active session or no loops. |
 | `pi.loop_status(id?)` | `-> pi.Loop\|pi.Loop[]\|nil, string?` — with `id` (full id or unique prefix) returns that loop copy; without `id` returns the single loop when one exists, a list copy when several exist, or `nil, "no loops"` when none exist. Ambiguous or missing ids return an error. |
 | `pi.loop_pause(id?)` | `-> true\|nil, string?` — pauses the loop; cancels its next scheduled round, leaving a round already running in place. |
@@ -282,4 +283,4 @@ All loop functions except `pi.loop_list` require an active session for the curre
 
 The optional `id` in `pause`/`resume`/`run`/`stop` (and `loop_status`) may be omitted only when the session has exactly one loop; full ids and unique prefixes are accepted, while a missing or ambiguous id returns an error.
 
-`pi.Loop` snapshot fields: `id`, `prompt`, `interval_ms`, `created_at`, `expires_at`, `iterations`, `state` (`"waiting"` | `"running"` | `"paused"`), `consecutive_failures`, plus optional `max_iterations`, `next_due_at`, `paused_reason`, `last_started_at` and `last_settled_at`. `pi.LoopSummary` has `total`, `waiting`, `running`, `paused` and optional `next_due_at` (earliest waiting due time) — the statusline `loop` component renders it.
+`pi.Loop` snapshot fields: `id`, `prompt`, `interval_ms`, `created_at`, `expires_at`, `iterations`, `state` (`"waiting"` | `"running"` | `"paused"`), `consecutive_failures`, plus optional `max_iterations`, `until_marker`, `next_due_at`, `paused_reason`, `last_started_at` and `last_settled_at`. `pi.LoopSummary` has `total`, `waiting`, `running`, `paused` and optional `next_due_at` (earliest waiting due time) — the statusline `loop` component renders it.

@@ -46,6 +46,7 @@
 ---@field _turn_rate? pi.TurnRate Generation-speed meter of the current run (see `pi.turn_rate`), reset on every `agent_start`.
 ---@field _last_stop_reason? string Stop reason of the last assistant turn (`message_end`), reset on `agent_start`. The sub-session settle path reads it as the file-less fallback for a failed run.
 ---@field _last_error_message? string `errorMessage` of that turn when `_last_stop_reason` is `"error"`.
+---@field _last_assistant_text? string Visible text of the last assistant message (`message_end`), reset on `agent_start`; empty string when the turn produced no text. Passed to the loop core on settle for `until_marker`.
 ---@field session_file? string Backend-reported session file path (from get_state responses). Lets the resume picker detect "still open in another tab" without extra RPC round-trips.
 ---@field startup_announcements table<string, pi.StartupAnnouncement> Extension startup data (keys ending with `:startup`) shown in the system preamble. Process-level: persists across session switches.
 ---@field system_errors pi.SystemErrorEntry[]
@@ -676,7 +677,7 @@ end
 --- Deferred one tick so a loop core that starts the next due round from this
 --- callback does not re-enter event routing.
 ---@param session pi.Session
----@param info { aborted?: boolean, error?: boolean, error_message?: string }
+---@param info { aborted?: boolean, error?: boolean, error_message?: string, final_text?: string }
 local function notify_loop_settled(session, info)
     local Loop = package.loaded["pi.loop"]
     if type(Loop) ~= "table" or type(Loop.on_session_settled) ~= "function" then
@@ -1743,6 +1744,7 @@ function M.handle_event(session, msg)
         -- A new run supersedes the previous turn's outcome.
         session._last_stop_reason = nil
         session._last_error_message = nil
+        session._last_assistant_text = nil
         session._detached_retrying = false
         require("pi.terminal_status").on_run_start(session)
         -- A retry / post-compaction start begins a fresh speed measurement: the
@@ -1791,6 +1793,7 @@ function M.handle_event(session, msg)
                 aborted = msg.aborted == true or session._last_stop_reason == "aborted",
                 error = session._last_stop_reason == "error",
                 error_message = session._last_error_message,
+                final_text = session._last_assistant_text,
             })
         end
     elseif t == "message_update" then
@@ -2147,6 +2150,26 @@ function M.handle_event(session, msg)
                     and message.errorMessage ~= ""
                     and message.errorMessage
                 or nil
+            -- Capture visible assistant text only (text string/blocks; never
+            -- thinking or toolCall) so a loop's until_marker can inspect the
+            -- final answer on settle. Always assign, even when empty, so text
+            -- from an earlier turn cannot linger.
+            local content = message.content
+            local text = ""
+            if type(content) == "string" then
+                text = content
+            elseif type(content) == "table" then
+                local parts = {}
+                for _, block in ipairs(content) do
+                    if type(block) == "table" and block.type == "text" and type(block.text) == "string" then
+                        parts[#parts + 1] = block.text
+                    elseif type(block) == "string" then
+                        parts[#parts + 1] = block
+                    end
+                end
+                text = table.concat(parts, "\n")
+            end
+            session._last_assistant_text = text
         end
         if type(message) == "table" and message.stopReason == "error" then
             require("pi.ui.sessions").mark_error(session)

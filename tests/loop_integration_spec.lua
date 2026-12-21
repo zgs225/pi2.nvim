@@ -646,4 +646,161 @@ describe("loop integration", function()
             assert.are.equal(1, submitted[1].meta.iteration)
         end)
     end)
+
+    describe("manager assistant text capture and loop settle handoff", function()
+        local saved_sessions_ui
+        local saved_terminal_status
+        local saved_loop
+        local settled
+
+        before_each(function()
+            saved_sessions_ui = package.loaded["pi.ui.sessions"]
+            saved_terminal_status = package.loaded["pi.terminal_status"]
+            saved_loop = package.loaded["pi.loop"]
+            settled = nil
+            package.loaded["pi.ui.sessions"] = {
+                request_refresh = function() end,
+                on_agent_start = function() end,
+                on_agent_end = function() end,
+                on_message_end = function() end,
+                mark_error = function() end,
+            }
+            package.loaded["pi.terminal_status"] = {
+                schedule = function() end,
+                on_run_start = function() end,
+                on_run_settle = function() end,
+            }
+        end)
+
+        after_each(function()
+            package.loaded["pi.ui.sessions"] = saved_sessions_ui
+            package.loaded["pi.terminal_status"] = saved_terminal_status
+            package.loaded["pi.loop"] = saved_loop
+        end)
+
+        ---@param fields? table
+        ---@return table
+        local function make_session(fields)
+            local session = {
+                id = "loop-text-session",
+                rpc = {
+                    is_running = function()
+                        return true
+                    end,
+                },
+            }
+            for key, value in pairs(fields or {}) do
+                session[key] = value
+            end
+            return session
+        end
+
+        it("captures visible assistant text from string and block content", function()
+            local session = make_session()
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = "deploy finished",
+                    stopReason = "stop",
+                    usage = {},
+                },
+            })
+            assert.are.equal("deploy finished", session._last_assistant_text)
+
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    stopReason = "stop",
+                    usage = {},
+                    content = {
+                        { type = "thinking", thinking = "hidden reasoning" },
+                        { type = "text", text = "first" },
+                        { type = "toolCall", name = "bash", arguments = { command = "false" } },
+                        { type = "text", text = "second" },
+                    },
+                },
+            })
+            assert.are.equal("first\nsecond", session._last_assistant_text)
+        end)
+
+        it("resets captured text on agent_start and clears empty assistant turns", function()
+            local session = make_session({ _last_assistant_text = "older" })
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = { { type = "thinking", thinking = "only thought" } },
+                    stopReason = "stop",
+                    usage = {},
+                },
+            })
+            assert.are.equal("", session._last_assistant_text, "no visible text must clear the previous turn")
+
+            session._last_assistant_text = "keep"
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = { role = "user", content = "user text" },
+            })
+            assert.are.equal("keep", session._last_assistant_text, "non-assistant message_end must not touch it")
+
+            Manager.handle_event(session, { type = "agent_start" })
+            assert.is_nil(session._last_assistant_text)
+        end)
+
+        it("passes final_text to the loop on agent_settled with the existing settle flags", function()
+            package.loaded["pi.loop"] = {
+                on_session_settled = function(session, info)
+                    settled = { session = session, info = info }
+                end,
+            }
+            local session = make_session()
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = "ALL_DONE",
+                    stopReason = "stop",
+                    usage = {},
+                },
+            })
+            Manager.handle_event(session, { type = "agent_settled" })
+            wait_for(function()
+                return settled ~= nil
+            end, "loop on_session_settled was not called")
+            assert.are.equal(session, settled.session)
+            assert.are.equal("ALL_DONE", settled.info.final_text)
+            assert.is_false(settled.info.aborted)
+            assert.is_false(settled.info.error)
+            assert.is_nil(settled.info.error_message)
+        end)
+
+        it("keeps error settle fields while forwarding final_text", function()
+            package.loaded["pi.loop"] = {
+                on_session_settled = function(session, info)
+                    settled = { session = session, info = info }
+                end,
+            }
+            local session = make_session()
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = { { type = "text", text = "partial output" } },
+                    stopReason = "error",
+                    errorMessage = "provider exploded",
+                    usage = {},
+                },
+            })
+            Manager.handle_event(session, { type = "agent_settled" })
+            wait_for(function()
+                return settled ~= nil
+            end, "loop on_session_settled was not called")
+            assert.are.equal("partial output", settled.info.final_text)
+            assert.is_true(settled.info.error)
+            assert.are.equal("provider exploded", settled.info.error_message)
+            assert.is_false(settled.info.aborted)
+        end)
+    end)
 end)

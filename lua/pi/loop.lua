@@ -53,6 +53,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_started_at? integer
 ---@field last_settled_at? integer
 ---@field consecutive_failures integer
+---@field until_marker? string
 
 ---@class pi.LoopSummary
 ---@field total integer
@@ -75,6 +76,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_started_at? integer
 ---@field last_settled_at? integer
 ---@field consecutive_failures integer
+---@field until_marker? string
 ---@field _seq integer
 ---@field pending_extra boolean
 ---@field pending_extra_at? integer
@@ -205,6 +207,7 @@ local function snapshot(loop)
         last_started_at = loop.last_started_at,
         last_settled_at = loop.last_settled_at,
         consecutive_failures = loop.consecutive_failures,
+        until_marker = loop.until_marker,
     }
 end
 
@@ -545,6 +548,18 @@ arm_timer = function(state, now)
         return
     end
     local earliest = nil
+    local earliest_kind = nil
+    ---@param value integer|nil
+    ---@param kind "due"|"expiry"
+    local function consider(value, kind)
+        if value == nil then
+            return
+        end
+        if earliest == nil or value < earliest or (value == earliest and kind == "expiry") then
+            earliest = value
+            earliest_kind = kind
+        end
+    end
     for _, loop in pairs(state.loops) do
         local due = nil
         if loop.state == "waiting" then
@@ -558,8 +573,9 @@ arm_timer = function(state, now)
         elseif loop.state == "paused" and loop.pending_extra then
             due = loop.pending_extra_at or now
         end
-        if due ~= nil and (earliest == nil or due < earliest) then
-            earliest = due
+        consider(due, "due")
+        if loop.state ~= "running" then
+            consider(loop.expires_at, "expiry")
         end
     end
     if earliest == nil then
@@ -567,7 +583,11 @@ arm_timer = function(state, now)
     end
     local delay = earliest - now
     if delay <= 0 then
-        delay = BUSY_FALLBACK_MS
+        if earliest_kind == "expiry" then
+            delay = 1
+        else
+            delay = BUSY_FALLBACK_MS
+        end
     end
     if delay < 1 then
         delay = 1
@@ -819,6 +839,16 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         return
     end
     loop.consecutive_failures = 0
+    if
+        type(loop.until_marker) == "string"
+        and loop.until_marker ~= ""
+        and type(info.final_text) == "string"
+        and string.find(info.final_text, loop.until_marker, 1, true)
+    then
+        remove_loop_internal(state, loop)
+        notify("info", "Loop " .. loop.id .. " finished (completion condition met)")
+        return
+    end
     if loop.max_iterations and loop.iterations >= loop.max_iterations then
         remove_loop_internal(state, loop)
         notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
@@ -1166,6 +1196,9 @@ local function loop_status_text(loop)
     if loop.consecutive_failures > 0 then
         parts[#parts + 1] = "consecutive_failures=" .. tostring(loop.consecutive_failures)
     end
+    if type(loop.until_marker) == "string" and loop.until_marker ~= "" then
+        parts[#parts + 1] = "until=" .. loop.until_marker
+    end
     return table.concat(parts, " ")
 end
 
@@ -1280,9 +1313,15 @@ function M.parse_start_args(text)
     local interval_ms = nil
     local max_iterations = nil
     local expires_in_ms = nil
+    local until_marker = nil
     if index <= #tokens then
         local candidate = tokens[index]
-        if not candidate:match("^max=") and not candidate:match("^for=") and looks_duration_token(candidate) then
+        if
+            not candidate:match("^max=")
+            and not candidate:match("^for=")
+            and not candidate:match("^until=")
+            and looks_duration_token(candidate)
+        then
             local ms, err = parse_duration_token(candidate)
             if not ms then
                 return nil, err
@@ -1329,6 +1368,16 @@ function M.parse_start_args(text)
             end
             expires_in_ms = ms
             index = index + 1
+        elseif token:match("^until=") then
+            if until_marker ~= nil then
+                return nil, "duplicate until= option"
+            end
+            local raw = token:sub(7)
+            if raw == "" then
+                return nil, "until= requires completion text"
+            end
+            until_marker = raw
+            index = index + 1
         else
             break
         end
@@ -1349,6 +1398,9 @@ function M.parse_start_args(text)
     }
     if max_iterations ~= nil then
         opts.max_iterations = max_iterations
+    end
+    if until_marker ~= nil then
+        opts.until_marker = until_marker
     end
     return opts, nil
 end
@@ -1447,6 +1499,13 @@ function M.start(session, opts)
     else
         expires_in_ms = MAX_TTL_MS
     end
+    local until_marker = nil
+    if opts.until_marker ~= nil then
+        if type(opts.until_marker) ~= "string" or vim.trim(opts.until_marker) == "" then
+            return nil, "until_marker must be a non-empty string"
+        end
+        until_marker = opts.until_marker
+    end
     local existing = get_state(session)
     local active_count = 0
     if existing then
@@ -1474,6 +1533,7 @@ function M.start(session, opts)
         last_started_at = nil,
         last_settled_at = nil,
         consecutive_failures = 0,
+        until_marker = until_marker,
         _seq = state.next_seq,
         pending_extra = false,
         pending_extra_at = nil,
@@ -1552,6 +1612,12 @@ function M.pause(session, id)
         return nil, "no loops"
     end
     if loop.state == "paused" then
+        if loop.pending_extra or loop.pending_extra_at ~= nil then
+            loop.pending_extra = false
+            loop.pending_extra_at = nil
+            state.dirty = true
+            commit(state, session, current_ms())
+        end
         return snapshot(loop), nil
     end
     local now = current_ms()
@@ -1733,7 +1799,7 @@ function M.handle_slash(session, text)
     if args == "" then
         notify(
             "info",
-            "Usage: /loop [interval] [max=N] [for=DURATION] <prompt> | /loop list|status|pause|resume|run|stop [id]"
+            "Usage: /loop [interval] [max=N] [for=DURATION] [until=TEXT] <prompt> | /loop list|status|pause|resume|run|stop [id]"
         )
         return true
     end
@@ -1767,6 +1833,7 @@ function M.handle_slash(session, text)
         interval_ms = opts.interval_ms,
         max_iterations = opts.max_iterations,
         expires_in_ms = opts.expires_in_ms,
+        until_marker = opts.until_marker,
     })
     if not loop then
         notify("error", start_err or "failed to start loop")
@@ -1808,6 +1875,7 @@ function M.run_command(session, args)
             interval_ms = opts.interval_ms,
             max_iterations = opts.max_iterations,
             expires_in_ms = opts.expires_in_ms,
+            until_marker = opts.until_marker,
         })
         if not loop then
             notify("error", start_err or "failed to start loop")
@@ -1841,7 +1909,7 @@ end
 
 --- Handle an authoritative `agent_settled` for a loop-triggered run.
 ---@param session pi.Session
----@param info? { aborted?: boolean, error?: boolean, error_message?: string }
+---@param info? { aborted?: boolean, error?: boolean, error_message?: string, final_text?: string }
 function M.on_session_settled(session, info)
     local state = get_state(session)
     if not state or state._invalid then

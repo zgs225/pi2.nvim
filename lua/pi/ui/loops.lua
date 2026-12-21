@@ -440,21 +440,77 @@ function M.format_line(row, tick, width, now)
     end
     local meta = format_meta(loop, now)
     local sep = " · "
+    local max_line_width = width - 2
     -- Budget for the prompt summary: width minus the row's 2-space indent
     -- and everything except the summary itself (id + both separators + meta).
     local fixed = prefix .. id .. sep .. sep .. meta
-    local budget = width - 2 - vim.fn.strdisplaywidth(fixed)
-    if vim.fn.strdisplaywidth(summary) > budget then
-        summary = truncate_to_width(summary, budget)
+    local budget = max_line_width - vim.fn.strdisplaywidth(fixed)
+
+    local line
+    local chunks = {}
+
+    if budget > 0 then
+        if vim.fn.strdisplaywidth(summary) > budget then
+            summary = truncate_to_width(summary, budget)
+        end
+        line = prefix .. id .. sep .. summary .. sep .. meta
+        if max_line_width <= 0 then
+            line = ""
+        elseif vim.fn.strdisplaywidth(line) > max_line_width then
+            -- Keep the width guarantee if the fixed fields exceed a very
+            -- narrow panel.
+            line = truncate_to_width(line, max_line_width)
+        end
+        local line_len = #line
+
+        ---@param start_col integer
+        ---@param end_col integer
+        ---@param group string
+        ---@return [integer, integer, string]
+        local function chunk(start_col, end_col, group)
+            start_col = math.max(0, math.min(line_len, math.floor(start_col)))
+            end_col = math.max(start_col, math.min(line_len, math.floor(end_col)))
+            return { start_col, end_col, group }
+        end
+
+        chunks = {
+            chunk(0, #dot, hl),
+        }
+        if spinner then
+            chunks[#chunks + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
+        end
+        local id_start = #prefix
+        local id_end = id_start + #id
+        chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
+        local summary_start = id_end + #sep
+        local summary_end = summary_start + #summary
+        chunks[#chunks + 1] = chunk(summary_start, summary_end, "Normal")
+        local meta_start = summary_end + #sep
+        chunks[#chunks + 1] = chunk(meta_start, #line, hl)
+        return line, chunks
     end
 
-    local line = prefix .. id .. sep .. summary .. sep .. meta
-    local max_line_width = width - 2
+    -- Too narrow for id + prompt + metadata: keep the status dot/spinner and
+    -- the state/countdown that matters (waiting due, running elapsed, paused).
+    local state = loop.state or "waiting"
+    local compact
+    if state == "running" then
+        local started = tonumber(loop.last_started_at) or tonumber(loop.created_at) or now
+        compact = "running " .. format_duration(math.max(0, now - started))
+    elseif state == "paused" then
+        compact = "paused"
+    else
+        local due = tonumber(loop.next_due_at)
+        if due then
+            compact = due <= now and "due now" or ("next in " .. format_duration(due - now))
+        else
+            compact = "waiting"
+        end
+    end
+    line = prefix .. compact
     if max_line_width <= 0 then
         line = ""
     elseif vim.fn.strdisplaywidth(line) > max_line_width then
-        -- The fixed fields alone can exceed a very narrow panel; keep the
-        -- width guarantee by truncating the whole row as a last resort.
         line = truncate_to_width(line, max_line_width)
     end
     local line_len = #line
@@ -469,20 +525,11 @@ function M.format_line(row, tick, width, now)
         return { start_col, end_col, group }
     end
 
-    local chunks = {
-        chunk(0, #dot, hl),
-    }
+    chunks = { chunk(0, #dot, hl) }
     if spinner then
         chunks[#chunks + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
     end
-    local id_start = #prefix
-    local id_end = id_start + #id
-    chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
-    local summary_start = id_end + #sep
-    local summary_end = summary_start + #summary
-    chunks[#chunks + 1] = chunk(summary_start, summary_end, "Normal")
-    local meta_start = summary_end + #sep
-    chunks[#chunks + 1] = chunk(meta_start, #line, hl)
+    chunks[#chunks + 1] = chunk(#prefix, #line, hl)
     return line, chunks
 end
 
@@ -756,6 +803,10 @@ local function preview_content(loop, now_ms)
     local state = loop.state or "waiting"
     add("state", state)
     add("interval", format_duration(loop.interval_ms or 0))
+    local until_marker = type(loop.until_marker) == "string" and sanitize_text(loop.until_marker) or ""
+    if until_marker ~= "" then
+        add("until", until_marker)
+    end
     local iterations = tonumber(loop.iterations) or 0
     local max = tonumber(loop.max_iterations)
     add("iterations", max and string.format("%d/%d", iterations, max) or (iterations .. " (unlimited)"))
@@ -1378,8 +1429,8 @@ function M._render(tab)
 
     local win = win_for(tab)
     local win_width = win and vim.api.nvim_win_get_width(win) or resolve_panel_width(panel_cfg().width or 0.2)
-    local width = math.max(80, win_width)
-    local empty_width = math.max(1, win_width)
+    local width = math.max(1, win_width)
+    local empty_width = width
 
     local now = now_ms()
     ---@type pi.PanelRow[]
@@ -1395,6 +1446,24 @@ function M._render(tab)
     )
     local lines = header.lines
     local line_chunks = header.chunks
+    -- The shared shell does not shrink the title line; a very narrow panel
+    -- still guarantees no header or row line exceeds the window width.
+    for i, line in ipairs(lines) do
+        if vim.fn.strdisplaywidth(line) > width then
+            local truncated = truncate_to_width(line, width)
+            lines[i] = truncated
+            local chunks = line_chunks[i]
+            if chunks then
+                for _, chunk in ipairs(chunks) do
+                    chunk[1] = math.min(chunk[1], #truncated)
+                    chunk[2] = math.min(chunk[2], #truncated)
+                    if chunk[2] < chunk[1] then
+                        chunk[2] = chunk[1]
+                    end
+                end
+            end
+        end
+    end
 
     -- Marker column of each row's first chunk (the status dot after the
     -- panel shell's 2-space indent).

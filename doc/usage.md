@@ -291,18 +291,20 @@ Start a loop from the prompt with `/loop` or from the command line with `:PiLoop
 ```
 /loop 5m run the test suite and fix the first failure
 :PiLoop start 5m run the test suite and fix the first failure
+/loop 5m until=FINISHED check the test suite and fix one failure
 ```
 
-The start syntax is `[interval] [max=N] [for=DURATION] <prompt>`:
+The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] <prompt>`:
 
 | Part | Meaning |
 | --- | --- |
 | `interval` | Optional time between turns; units `s`, `m`, `h`, `d`, decimals allowed (e.g. `30s`, `1.5h`). Default `loop.default_interval_ms` (10 minutes). Values under one minute are clamped to 60 seconds with a warning. |
 | `max=N` | Optional positive integer cap on iterations (`max=0` is rejected). Default: unlimited. |
 | `for=DURATION` | Optional expiry from creation (`s`/`m`/`h`/`d`), must be positive; may shorten the default 30-day lifetime, durations over 30 days are rejected. |
+| `until=TEXT` | Optional completion condition. `TEXT` is a single non-empty token with no whitespace; only that token is consumed, so any following tokens belong to `<prompt>`. `TEXT` is matched as a case-sensitive substring against the visible text of the round's last assistant message (see [Rules and limits](#rules-and-limits)). |
 | `<prompt>` | Required; everything from the first non-option token on (trimmed). An empty prompt is rejected. It cannot start (first token) with the local control commands `/loop`, `/new`, `/tree`, `/fork` or `/clone` — those would never reach the backend. Other slash commands are sent to the backend as part of the prompt as usual. |
 
-`max=N` and `for=DURATION` may come in either order after the optional interval. Management commands:
+`max=N`, `for=DURATION` and `until=TEXT` may come in any order after the optional interval. Management commands:
 
 | Command | Action |
 | --- | --- |
@@ -327,6 +329,7 @@ A bare `/loop` does not start a loop; give a prompt or a management subcommand. 
 - **Abort pauses the loop.** An aborted loop turn pauses that loop (reason `aborted`); it continues only after `resume`.
 - **Errors pause after consecutive failures.** A failed loop turn increments that loop's `consecutive_failures`; the loop pauses at `loop.max_consecutive_failures` (default 3). Any successful turn resets the count to 0.
 - **Expiry and max iterations.** A loop expires 30 days after creation by default (or sooner with `for=`); reaching expiry or `max=N` removes the loop with a notice.
+- **Completion condition.** With `until=TEXT`, each round that settles without error and was not aborted is checked: if the visible text of the round's last assistant message contains `TEXT` (case-sensitive substring), the loop is removed with the notice `Loop <id> finished (completion condition met)`. Error and aborted rounds do not trigger it, and extra rounds from `/loop run` are checked the same way.
 - **No token or cost budget.** Loops do not meter tokens or cost; pause or stop them yourself.
 - **Not persistent.** Loops live in memory for the current session only. Closing the session/tab, stopping its RPC process, restarting Neovim, or replacing the conversation (`/new`, `:PiResume` into the tab, `:PiFork`, `:PiClone`, etc.) clears them. Hiding the chat/UI (`:PiToggleChat`, closing the Loops panel) keeps them running.
 - **No new permission model.** Each loop turn is a normal prompt submission through the session's chat path; it inherits the session's model/thinking/tools and any installed diff-review/permission extension. No LLM tool is registered; the model cannot create, list or manage loops.
@@ -373,7 +376,7 @@ q        Close the list
 ?        Toggle this help
 ```
 
-`p` opens a read-only preview float for the loop under the cursor: full prompt, id, state, interval, iterations (and `max` when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
+`p` opens a read-only preview float for the loop under the cursor: full prompt, id, state, interval, iterations (and `max` when set), `until` (when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
 
 The panel lives in the **right column** by default (`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`, `loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's current session gets loops and the panel is not open; an auto-opened panel closes itself when the last loop is removed unless you are focused on it (deferred until focus leaves). `loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default `auto_open` still opens it when a loop appears.
 

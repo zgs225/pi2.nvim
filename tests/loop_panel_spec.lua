@@ -109,6 +109,20 @@ describe("loops panel", function()
     local original_set_lines = vim.api.nvim_buf_set_lines
     local original_new_timer = vim.uv.new_timer
     local original_win_get_width = vim.api.nvim_win_get_width
+    -- The headless 80x24 test editor caps a configured 60-column panel to 40%
+    -- of the screen (32 cells). The existing row assertions expect the legacy
+    -- 80-column minimum render width, so mock the panel's window width to 80
+    -- by default; narrow-window tests override `test_panel_width`.
+    local test_panel_width = 80
+    local function install_win_width_mock()
+        vim.api.nvim_win_get_width = function(win)
+            local ok, b = pcall(vim.api.nvim_win_get_buf, win)
+            if ok and test_panel_width and vim.api.nvim_buf_is_valid(b) and vim.bo[b].filetype == "pi-loops" then
+                return test_panel_width
+            end
+            return original_win_get_width(win)
+        end
+    end
 
     ---@type pi.TabId
     local tab
@@ -236,7 +250,8 @@ describe("loops panel", function()
         vim.notify = original_notify
         vim.api.nvim_buf_set_lines = original_set_lines
         vim.uv.new_timer = original_new_timer
-        vim.api.nvim_win_get_width = original_win_get_width
+        test_panel_width = 80
+        install_win_width_mock()
         Config.options.loop = {
             default_interval_ms = 600000,
             max_consecutive_failures = 3,
@@ -428,7 +443,7 @@ describe("loops panel", function()
                     next_due_at = nil,
                 }),
             }
-            for _, width in ipairs({ 24, 42, 48, 60 }) do
+            for _, width in ipairs({ 42, 48, 60 }) do
                 local line, chunks = Panel.format_line(row, 0, width, now)
                 assert.is_true(
                     vim.fn.strdisplaywidth("  " .. line) <= width,
@@ -699,6 +714,7 @@ describe("loops panel", function()
             assert.is_truthy(text:find("last settled: 10s ago", 1, true))
             assert.is_truthy(text:find("consecutive failures: 3", 1, true))
             assert.is_truthy(text:find("paused reason: 3 consecutive failures", 1, true))
+            assert.is_nil(text:find("until:", 1, true))
 
             local preview_ns = vim.api.nvim_create_namespace("pi-loops-preview")
             local meta_count = 0
@@ -721,6 +737,51 @@ describe("loops panel", function()
             press("q")
             assert.is_nil(find_win_by_ft("pi-loops-preview"))
             assert.is_not_nil(panel_win(), "q in the preview does not close the panel")
+        end)
+
+        it("p shows the until marker in preview metadata only when non-empty", function()
+            loops_by_session[session] = {
+                make_loop({ id = "until001", prompt = "poll the deploy", until_marker = "DEPLOY_OK" }),
+            }
+            Panel.open()
+            cursor_on_row(1)
+            press("p")
+
+            local preview_win, preview_buf = find_win_by_ft("pi-loops-preview")
+            assert.is_not_nil(preview_win)
+            local lines = vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false)
+            local text = table.concat(lines, "\n")
+            assert.is_truthy(text:find("until: DEPLOY_OK", 1, true))
+
+            local until_lnum
+            for i, line in ipairs(lines) do
+                if line == "until: DEPLOY_OK" then
+                    until_lnum = i
+                    break
+                end
+            end
+            assert.is_not_nil(until_lnum, "until marker metadata line missing")
+            local preview_ns = vim.api.nvim_create_namespace("pi-loops-preview")
+            local marks = vim.api.nvim_buf_get_extmarks(
+                preview_buf,
+                preview_ns,
+                { until_lnum - 1, 0 },
+                { until_lnum - 1, -1 },
+                { details = true }
+            )
+            assert.is_true(#marks >= 1)
+            assert.are.equal("PiLoopsPreviewMeta", marks[1][4].hl_group)
+            press("p")
+            assert.is_nil(find_win_by_ft("pi-loops-preview"))
+
+            loops_by_session[session] = { make_loop({ id = "until002", prompt = "poll", until_marker = "" }) }
+            Panel._render()
+            cursor_on_row(1)
+            press("p")
+            local _, empty_buf = find_win_by_ft("pi-loops-preview")
+            local empty_text = table.concat(vim.api.nvim_buf_get_lines(empty_buf, 0, -1, false), "\n")
+            assert.is_nil(empty_text:find("until:", 1, true))
+            press("p")
         end)
 
         it("? toggles the help overlay listing the exact approved lines", function()
@@ -980,6 +1041,79 @@ describe("loops panel", function()
             vim.api.nvim_win_get_width = original_get_width
             assert.is_true(wide_ok)
             assert.is_true(narrow_ok)
+        end)
+
+        it("fits every header and row line within a 60-column window", function()
+            test_panel_width = 60
+            loops_by_session[session] = {
+                make_loop({
+                    id = "narrow01",
+                    prompt = string.rep("narrow prompt ", 20),
+                    state = "running",
+                    iterations = 2,
+                    max_iterations = 5,
+                    last_started_at = now - 7000,
+                    next_due_at = nil,
+                    consecutive_failures = 2,
+                }),
+            }
+            Panel.open()
+            local lines = panel_lines()
+            assert.is_true(#lines >= Panel._header_lines() + 1)
+            for lnum, line in ipairs(lines) do
+                assert.is_true(
+                    vim.fn.strdisplaywidth(line) <= 60,
+                    string.format("line %d exceeds 60 columns: %s", lnum, line)
+                )
+            end
+            local row = lines[Panel._header_lines() + 1]
+            assert.is_truthy(row:find("narrow01", 1, true))
+            assert.is_truthy(row:find("…", 1, true))
+        end)
+
+        it("falls back to a compact status/countdown row in a 16-column window", function()
+            test_panel_width = 16
+            loops_by_session[session] = {
+                make_loop({
+                    id = "tiny0001",
+                    prompt = "check deploy",
+                    state = "waiting",
+                    next_due_at = now + 300000,
+                }),
+            }
+            Panel.open()
+            local lines = panel_lines()
+            assert.is_true(#lines >= Panel._header_lines() + 1)
+            for lnum, line in ipairs(lines) do
+                assert.is_true(
+                    vim.fn.strdisplaywidth(line) <= 16,
+                    string.format("line %d exceeds 16 columns: %s", lnum, line)
+                )
+            end
+            local row = lines[Panel._header_lines() + 1]
+            assert.is_truthy(row:find("next in 5m", 1, true), row)
+            assert.is_nil(row:find("tiny0001", 1, true), "compact fallback drops the id")
+
+            local function compact(fields, tick)
+                local loop = make_loop(fields)
+                local line, chunks = Panel.format_line({ loop = loop }, tick or 0, 16, now)
+                assert.is_true(vim.fn.strdisplaywidth("  " .. line) <= 16, line)
+                assert.is_true(#chunks >= 2)
+                for _, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                end
+                assert.are.equal(Panel.dot_hl({ loop = loop }), chunks[#chunks][3])
+                return line
+            end
+            assert.are.equal("○ next in 5m", compact({ state = "waiting", next_due_at = now + 300000 }))
+            assert.are.equal("○ due now", compact({ state = "waiting", next_due_at = now }))
+            assert.are.equal(
+                "● ⠋ running 5s",
+                compact({ state = "running", last_started_at = now - 5000, next_due_at = nil }, 0)
+            )
+            assert.are.equal("◌ paused", compact({ state = "paused" }))
         end)
 
         it("toggles open and closed", function()
