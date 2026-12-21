@@ -286,15 +286,17 @@ A **loop** repeats a saved prompt in the current session on an interval — for 
 
 ### Commands
 
-Start a loop from the prompt with `/loop` or from the command line with `:PiLoop start`:
+Start a loop from the prompt with `/loop` or from the command line with `:PiLoop start`. The prompt is optional: bare `/loop` or an options-only start uses the resolved default prompt (see [Prompt source](#prompt-source)):
 
 ```
+/loop
+/loop 5m
 /loop 5m run the test suite and fix the first failure
 :PiLoop start 5m run the test suite and fix the first failure
 /loop 5m until=FINISHED check the test suite and fix one failure
 ```
 
-The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] <prompt>`:
+The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] [<prompt>]`:
 
 | Part | Meaning |
 | --- | --- |
@@ -302,7 +304,7 @@ The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] <prompt>`:
 | `max=N` | Optional positive integer cap on iterations (`max=0` is rejected). Default: unlimited. |
 | `for=DURATION` | Optional expiry from creation (`s`/`m`/`h`/`d`), must be positive; may shorten the default 30-day lifetime, durations over 30 days are rejected. |
 | `until=TEXT` | Optional completion condition. `TEXT` is a single non-empty token with no whitespace; only that token is consumed, so any following tokens belong to `<prompt>`. `TEXT` is matched as a case-sensitive substring against the visible text of the round's last assistant message (see [Rules and limits](#rules-and-limits)). |
-| `<prompt>` | Required; everything from the first non-option token on (trimmed). An empty prompt is rejected. It cannot start (first token) with the local control commands `/loop`, `/new`, `/tree`, `/fork` or `/clone` — those would never reach the backend. Other slash commands are sent to the backend as part of the prompt as usual. |
+| `<prompt>` | Optional; everything from the first non-option token on (trimmed). When omitted the loop resolves its prompt lazily from the default prompt sources under [Prompt source](#prompt-source) at start and before every round; an explicit prompt is literal and never reads files. It cannot start (first token) with the local control commands `/loop`, `/new`, `/tree`, `/fork` or `/clone` — those would never reach the backend. Other slash commands are sent to the backend as part of the prompt as usual. |
 
 `max=N`, `for=DURATION` and `until=TEXT` may come in any order after the optional interval. Management commands:
 
@@ -317,9 +319,23 @@ The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] <prompt>`:
 
 `id` is optional only when the session has exactly one loop. It accepts the full 8-character id or a unique prefix; a missing or ambiguous id is an error.
 
-`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel). `:PiLoop start <args>` uses the same start grammar as above (this is the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`). The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
+Management subcommands are matched only when the first token is exactly `list`, `status`, `pause`, `resume`, `run` or `stop` with the grammar above. `/loop 5m list` is therefore an ordinary loop with interval `5m` and the literal prompt `list`.
 
-A bare `/loop` does not start a loop; give a prompt or a management subcommand. Management subcommands are matched by their exact grammar; to start a loop whose prompt begins with `list`, `status`, `pause`, `resume`, `run` or `stop`, use `:PiLoop start …`.
+`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel). `:PiLoop start <args>` uses the same start grammar as above and starts a loop with a literal prompt or, when the prompt is omitted (`:PiLoop start`, `:PiLoop start 5m`), the resolved default prompt; because the subcommand is explicit, `:PiLoop start` is also the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`. The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
+
+A bare `/loop` (and an options-only `/loop 5m max=3`) starts a loop using the resolved default prompt below.
+
+### Prompt source
+
+When a start omits `<prompt>`, the loop resolves its prompt lazily from the first available source in this order:
+
+1. **Project:** `<cwd>/.pi/loop.md` — the session's working directory; a [worktree session](worktrees.md) uses its worktree path.
+2. **User:** `<agent_dir>/loop.md` — `<agent_dir>` is the config `agent_dir` when set, else `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (see [Configuration](configuration.md)).
+3. **Builtin:** `Continue the current task. Check for remaining work and make progress; if the task is complete, report that clearly.`
+
+Resolution happens at start and again before every round, so edits to `loop.md` take effect on the next round and deleting a file falls back to the next source. An explicit prompt in the command is literal: it never reads prompt files (`prompt_source = "literal"`).
+
+Prompt files are read as plain text with no template substitution, regular files only, and a bounded read: content is truncated UTF-8-safely at 25,000 bytes (the snapshot records `prompt_truncated`). Symbolic links at the project path are rejected; symbolic links at the user path are allowed. Read/validation problems are warned at most once (warn-once) and resolution falls back to the next source. π² never creates or rewrites `loop.md`. Each loop snapshot records the resolved `prompt_source` (`literal`, `project`, `user` or `builtin`), the optional `prompt_path` when a file was read, and optional `prompt_truncated` when the 25,000-byte cap applied.
 
 ### Rules and limits
 
@@ -348,7 +364,7 @@ It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and i
 
 ### The Loops panel
 
-`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop 5m <prompt>` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant. Preview metadata uses `PiLoopsPreviewMeta`.
+`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a resolved prompt source adds `source=<prompt_source>` metadata. Preview metadata uses `PiLoopsPreviewMeta` and includes `source`, `prompt path` when read from a file, and `prompt truncated` when truncated.
 
 | Key | Action |
 | --- | --- |
@@ -376,7 +392,7 @@ q        Close the list
 ?        Toggle this help
 ```
 
-`p` opens a read-only preview float for the loop under the cursor: full prompt, id, state, interval, iterations (and `max` when set), `until` (when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
+`p` opens a read-only preview float for the loop under the cursor: full prompt, source (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a file, `prompt truncated` when truncated, id, state, interval, iterations (and `max` when set), `until` (when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
 
 The panel lives in the **right column** by default (`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`, `loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's current session gets loops and the panel is not open; an auto-opened panel closes itself when the last loop is removed unless you are focused on it (deferred until focus leaves). `loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default `auto_open` still opens it when a loop appears.
 
@@ -518,7 +534,7 @@ Arguments, if the command takes any, follow on the same line:
 
 Only the first line is recognized as a command — everything else in the same message is treated as plain prompt text. This is a [pi backend convention](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md#get_commands), not a pi2.nvim restriction. If you want a command and a regular prompt to take effect together, send them as two separate messages.
 
-Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, and `/loop` starts or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
+Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, and `/loop` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
 
 That said, this only applies to the explicit `/command` invocation path. Skills in particular are surfaced to the model as part of the system context: per the [Agent Skills spec](https://agentskills.io/specification), each skill's `name` and `description` are loaded at startup for _all_ available skills ("progressive disclosure"), and the full `SKILL.md` body is only loaded once the model decides to activate that skill. As a result, most models will pick up the right skill even when you _mention_ it inline ("please use the `commit` skill to write the message"), without you having to invoke `/skill:commit` explicitly. How reliably this works depends on the model and on how much other context it's juggling, so for anything load-bearing it's still safer to invoke the command explicitly on the first line.
 

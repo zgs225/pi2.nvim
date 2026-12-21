@@ -649,7 +649,12 @@ function M.tasks()
 end
 
 --- Start a timed loop in the current tab's session (`/loop`, `:PiLoop start`).
----@param opts { prompt: string, interval?: string|number, interval_ms?: integer, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer }
+--- `opts.prompt` is optional: when omitted the loop resolves the default
+--- prompt from project `<cwd>/.pi/loop.md` > user `<agent_dir>/loop.md` >
+--- builtin at start and again before every round; an explicit prompt is
+--- literal. Snapshots record `prompt_source` plus optional `prompt_path` and
+--- `prompt_truncated`.
+---@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string }
 ---@return string|nil id loop id when started
 ---@return string|nil err error when there is no session or the opts are invalid
 function M.loop_start(opts)

@@ -332,6 +332,16 @@ describe("loop integration", function()
             assert.is_not_nil(captured[1].session)
         end)
 
+        it("intercepts a bare /loop locally and clears the prompt", function()
+            vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "/loop" })
+            chat:_send_message(nil)
+            pump()
+            assert.are.equal("", chat._prompt:text())
+            assert.are.equal(0, #sent)
+            assert.are.equal(1, #captured)
+            assert.are.equal("/loop", captured[1].text)
+        end)
+
         it("still sends a prompt that merely starts with /loopx", function()
             vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "/loopx check" })
             chat:_send_message(nil)
@@ -419,6 +429,7 @@ describe("loop integration", function()
             local one = Pi.loop_status(id)
             assert.are.equal(id, one.id)
             assert.are.equal("waiting", one.state)
+            assert.are.equal("literal", one.prompt_source)
             local all = Pi.loop_status()
             assert.are.equal(id, all.id)
 
@@ -433,6 +444,57 @@ describe("loop integration", function()
 
             Pi.loops()
             assert.are.equal(1, panel_toggle_calls)
+        end)
+
+        it("starts a default-prompt loop with pi.loop_start({}) and returns snapshot fields", function()
+            local LoopPrompt = require("pi.loop_prompt")
+            local agent_dir = vim.fn.tempname()
+            vim.fn.mkdir(agent_dir, "p")
+            LoopPrompt._set_agent_dir(agent_dir)
+            local id, err = Pi.loop_start({ interval = "5m" })
+            LoopPrompt._reset()
+            vim.fn.delete(agent_dir, "rf")
+            assert.is_nil(err)
+            assert.is_not_nil(id)
+            local one = Pi.loop_status(id)
+            assert.are.equal(LoopPrompt.BUILTIN, one.prompt)
+            assert.are.equal("builtin", one.prompt_source)
+            assert.is_nil(one.prompt_path)
+            assert.is_nil(one.prompt_truncated)
+            assert.are.equal("builtin", Pi.loop_list()[1].prompt_source)
+        end)
+
+        it("sends :PiLoop with no args to the panel toggle and :PiLoop start to run_command", function()
+            local saved_loops = package.loaded["pi.ui.loops"]
+            local saved_loop = package.loaded["pi.loop"]
+            local toggles = 0
+            local calls = {}
+            package.loaded["pi.ui.loops"] = {
+                toggle = function()
+                    toggles = toggles + 1
+                end,
+            }
+            package.loaded["pi.loop"] = {
+                run_command = function(session, args)
+                    calls[#calls + 1] = { session = session, args = args }
+                    return true
+                end,
+            }
+            require("pi.commands").setup()
+            vim.cmd("PiLoop")
+            assert.are.equal(1, toggles)
+            assert.are.equal(0, #calls)
+            vim.cmd("PiLoop start")
+            assert.are.equal(1, toggles, ":PiLoop start must not toggle the panel")
+            assert.are.equal(1, #calls)
+            assert.are.equal(current_session, calls[1].session)
+            assert.are.equal("start", calls[1].args)
+            vim.cmd("PiLoop start 5m")
+            assert.are.equal(2, #calls)
+            assert.are.equal("start 5m", calls[2].args)
+            package.loaded["pi.ui.loops"] = saved_loops
+            package.loaded["pi.loop"] = saved_loop
+            package.loaded["pi.sessions.manager"] = saved_manager
         end)
 
         it("returns explicit errors and empty list without an active session", function()

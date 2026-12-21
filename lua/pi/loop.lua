@@ -42,6 +42,9 @@ local MANAGEMENT_COMMANDS = {
 ---@class pi.Loop
 ---@field id string 8-char lowercase hex, unique among active loops in a session
 ---@field prompt string
+---@field prompt_source "literal"|"project"|"user"|"builtin"
+---@field prompt_path? string
+---@field prompt_truncated? boolean
 ---@field interval_ms integer
 ---@field created_at integer
 ---@field expires_at integer
@@ -65,6 +68,9 @@ local MANAGEMENT_COMMANDS = {
 ---@class pi.LoopInternal
 ---@field id string
 ---@field prompt string
+---@field prompt_source "literal"|"project"|"user"|"builtin"
+---@field prompt_path? string
+---@field prompt_truncated? boolean
 ---@field interval_ms integer
 ---@field created_at integer
 ---@field expires_at integer
@@ -190,12 +196,32 @@ local function notify(kind, message)
     pcall(vim.notify, message, levels[kind] or vim.log.levels.INFO)
 end
 
+---@param loop any
+---@return "literal"|"project"|"user"|"builtin"
+local function prompt_source_of(loop)
+    if type(loop) ~= "table" then
+        return "literal"
+    end
+    local source = loop.prompt_source
+    if source == "project" then
+        return "project"
+    end
+    if source == "user" then
+        return "user"
+    end
+    if source == "builtin" then
+        return "builtin"
+    end
+    return "literal"
+end
+
 ---@param loop pi.LoopInternal
 ---@return pi.Loop
 local function snapshot(loop)
-    return {
+    local result = {
         id = loop.id,
         prompt = loop.prompt,
+        prompt_source = prompt_source_of(loop),
         interval_ms = loop.interval_ms,
         created_at = loop.created_at,
         expires_at = loop.expires_at,
@@ -209,6 +235,13 @@ local function snapshot(loop)
         consecutive_failures = loop.consecutive_failures,
         until_marker = loop.until_marker,
     }
+    if type(loop.prompt_path) == "string" and loop.prompt_path ~= "" then
+        result.prompt_path = loop.prompt_path
+    end
+    if loop.prompt_truncated == true then
+        result.prompt_truncated = true
+    end
+    return result
 end
 
 ---@param session pi.Session
@@ -402,6 +435,37 @@ local function validate_prompt(prompt)
         return "prompt cannot start with local command '" .. first .. "'"
     end
     return nil
+end
+
+--- Resolve the default loop prompt lazily, never throwing into the scheduler.
+---@param cwd string|nil
+---@return { text: string, source: "project"|"user"|"builtin", path?: string, truncated?: boolean }|nil, string|nil
+local function resolve_default_prompt(cwd)
+    local ok_mod, LoopPrompt = pcall(require, "pi.loop_prompt")
+    if not ok_mod or type(LoopPrompt) ~= "table" or type(LoopPrompt.resolve) ~= "function" then
+        return nil, "loop prompt resolver unavailable"
+    end
+    local ok_resolve, result = pcall(LoopPrompt.resolve, cwd, validate_prompt)
+    if not ok_resolve then
+        return nil, "loop prompt resolution failed: " .. tostring(result)
+    end
+    if type(result) ~= "table" or type(result.text) ~= "string" or vim.trim(result.text) == "" then
+        return nil, "loop prompt resolution returned no prompt"
+    end
+    local source = result.source
+    if source ~= "project" and source ~= "user" and source ~= "builtin" then
+        return nil, "loop prompt resolution returned an invalid source"
+    end
+    local path = nil
+    if type(result.path) == "string" and result.path ~= "" then
+        path = result.path
+    end
+    return {
+        text = result.text,
+        source = source,
+        path = path,
+        truncated = result.truncated == true or nil,
+    }
 end
 
 ---@param value any
@@ -931,6 +995,24 @@ start_loop = function(state, session, loop, kind, now)
         end
         return
     end
+    if loop.prompt_source ~= "literal" then
+        local resolved, resolve_err = resolve_default_prompt(session.cwd)
+        if resolved then
+            loop.prompt = resolved.text
+            loop.prompt_source = resolved.source
+            loop.prompt_path = resolved.path
+            loop.prompt_truncated = resolved.truncated
+        else
+            notify(
+                "warn",
+                "Loop "
+                    .. loop.id
+                    .. ": failed to resolve loop prompt; keeping previous prompt ("
+                    .. tostring(resolve_err or "unknown error")
+                    .. ")"
+            )
+        end
+    end
     state.next_token = state.next_token + 1
     local token = state.next_token
     local preserve_due = loop.next_due_at
@@ -1166,11 +1248,12 @@ local function loop_line(loop)
         state_text = state_text .. " (" .. loop.paused_reason .. ")"
     end
     return string.format(
-        "%s [%s] %d%s every %s %s",
+        "%s [%s] %d%s source=%s every %s %s",
         loop.id,
         state_text,
         loop.iterations,
         max_text,
+        prompt_source_of(loop),
         format_duration(loop.interval_ms),
         truncate_text(loop.prompt, 80)
     )
@@ -1185,6 +1268,7 @@ local function loop_status_text(loop)
         "state=" .. loop.state,
         "iterations=" .. loop.iterations .. max_text,
         "interval=" .. format_duration(loop.interval_ms),
+        "source=" .. prompt_source_of(loop),
         "prompt=" .. truncate_text(loop.prompt, 120),
     }
     if loop.next_due_at then
@@ -1303,9 +1387,6 @@ function M.parse_start_args(text)
         return nil, "expected a string"
     end
     local trimmed = vim.trim(text)
-    if trimmed == "" then
-        return nil, "prompt is required"
-    end
     local tokens = split_tokens(trimmed)
     local index = 1
     ---@type string[]
@@ -1382,16 +1463,7 @@ function M.parse_start_args(text)
             break
         end
     end
-    if index > #tokens then
-        return nil, "prompt is required"
-    end
-    local prompt = table.concat(tokens, " ", index)
-    local prompt_err = validate_prompt(prompt)
-    if prompt_err then
-        return nil, prompt_err
-    end
     local opts = {
-        prompt = prompt,
         interval_ms = interval_ms or default_interval_ms(),
         expires_in_ms = expires_in_ms or MAX_TTL_MS,
         warnings = warnings,
@@ -1401,6 +1473,14 @@ function M.parse_start_args(text)
     end
     if until_marker ~= nil then
         opts.until_marker = until_marker
+    end
+    if index <= #tokens then
+        local prompt = table.concat(tokens, " ", index)
+        local prompt_err = validate_prompt(prompt)
+        if prompt_err then
+            return nil, prompt_err
+        end
+        opts.prompt = prompt
     end
     return opts, nil
 end
@@ -1416,13 +1496,20 @@ function M.start(session, opts)
     if type(opts) ~= "table" then
         return nil, "start options table is required"
     end
-    if type(opts.prompt) ~= "string" then
-        return nil, "prompt is required"
-    end
-    local prompt = vim.trim(opts.prompt)
-    local prompt_err = validate_prompt(prompt)
-    if prompt_err then
-        return nil, prompt_err
+    local prompt = nil
+    local prompt_source = nil
+    local prompt_path = nil
+    local prompt_truncated = nil
+    if opts.prompt ~= nil then
+        if type(opts.prompt) ~= "string" then
+            return nil, "prompt must be a string"
+        end
+        prompt = vim.trim(opts.prompt)
+        local prompt_err = validate_prompt(prompt)
+        if prompt_err then
+            return nil, prompt_err
+        end
+        prompt_source = "literal"
     end
     ---@type string[]
     local warnings = {}
@@ -1516,12 +1603,25 @@ function M.start(session, opts)
     if active_count >= MAX_ACTIVE_LOOPS then
         return nil, string.format("too many active loops (max %d)", MAX_ACTIVE_LOOPS)
     end
+    if prompt == nil then
+        local resolved, resolve_err = resolve_default_prompt(session.cwd)
+        if not resolved then
+            return nil, resolve_err or "failed to resolve loop prompt"
+        end
+        prompt = resolved.text
+        prompt_source = resolved.source
+        prompt_path = resolved.path
+        prompt_truncated = resolved.truncated
+    end
     local state = existing or create_state(session)
     local now = current_ms()
     local id = generate_id(state)
     local loop = {
         id = id,
         prompt = prompt,
+        prompt_source = prompt_source,
+        prompt_path = prompt_path,
+        prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
         created_at = now,
         expires_at = now + expires_in_ms,
@@ -1796,13 +1896,6 @@ function M.handle_slash(session, text)
         notify("error", "No active session")
         return true
     end
-    if args == "" then
-        notify(
-            "info",
-            "Usage: /loop [interval] [max=N] [for=DURATION] [until=TEXT] <prompt> | /loop list|status|pause|resume|run|stop [id]"
-        )
-        return true
-    end
     local tokens = split_tokens(args)
     local command = tokens[1]
     if MANAGEMENT_COMMANDS[command] then
@@ -2038,6 +2131,10 @@ function M._reset()
     end
     listeners = {}
     clock.fn = nil
+    local ok_prompt, LoopPrompt = pcall(require, "pi.loop_prompt")
+    if ok_prompt and type(LoopPrompt) == "table" and type(LoopPrompt._reset) == "function" then
+        pcall(LoopPrompt._reset)
+    end
 end
 
 --- Test hook: override the clock (returns integer milliseconds); nil restores default.
