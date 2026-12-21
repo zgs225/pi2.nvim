@@ -510,6 +510,86 @@ describe("loops panel", function()
             assert.is_truthy(dirty_line:find("source=user", 1, true))
             assert.is_nil(dirty_line:find("\27", 1, true))
         end)
+
+        it("shows cron and tz metadata on cron rows and keeps interval rows unchanged", function()
+            local cron = make_loop({
+                id = "cron0001",
+                prompt = "weekday standup",
+                cron = "0 9 * * 1-5",
+                tz = "Asia/Shanghai",
+                next_due_at = now + 60000,
+            })
+            cron.interval_ms = nil
+            local line = Panel.format_line({ loop = cron }, 0, 120, now)
+            assert.is_truthy(line:find("cron=0 9 * * 1-5", 1, true))
+            assert.is_truthy(line:find("tz=Asia/Shanghai", 1, true))
+            assert.is_truthy(line:find("next in 1m", 1, true))
+            assert.is_nil(line:find("interval=", 1, true))
+
+            local local_cron = make_loop({
+                id = "cron0002",
+                prompt = "local cron",
+                cron = "*/5 * * * *",
+                next_due_at = now + 60000,
+            })
+            local_cron.interval_ms = nil
+            local local_line = Panel.format_line({ loop = local_cron }, 0, 120, now)
+            assert.is_truthy(local_line:find("cron=*/5 * * * *", 1, true))
+            assert.is_nil(local_line:find("tz=", 1, true))
+
+            local dirty = make_loop({
+                id = "cron0003",
+                prompt = "dirty cron",
+                cron = "\27[31m0 9 * * *\27[0m",
+                tz = "\27[32mUTC\27[0m",
+                next_due_at = now + 60000,
+            })
+            dirty.interval_ms = nil
+            local dirty_line = Panel.format_line({ loop = dirty }, 0, 120, now)
+            assert.is_truthy(dirty_line:find("cron=0 9 * * *", 1, true))
+            assert.is_truthy(dirty_line:find("tz=UTC", 1, true))
+            assert.is_nil(dirty_line:find("\27", 1, true))
+
+            local interval = make_loop({
+                id = "int00001",
+                prompt = "interval loop",
+                interval_ms = 300000,
+                next_due_at = now + 300000,
+            })
+            local interval_line = Panel.format_line({ loop = interval }, 0, 120, now)
+            assert.is_truthy(interval_line:find("next in 5m", 1, true))
+            assert.is_nil(interval_line:find("cron=", 1, true))
+            assert.is_nil(interval_line:find("tz=", 1, true))
+        end)
+
+        it("fits cron rows in narrow widths and uses the compact fallback", function()
+            local loop = make_loop({
+                id = "cronn001",
+                prompt = string.rep("cron prompt ", 10),
+                cron = "0 9 * * 1-5",
+                tz = "America/New_York",
+                next_due_at = now + 300000,
+            })
+            loop.interval_ms = nil
+            for _, width in ipairs({ 100, 60, 40, 20 }) do
+                local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                for _, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                end
+            end
+            local wide_line = Panel.format_line({ loop = loop }, 0, 100, now)
+            assert.is_truthy(wide_line:find("cron=0 9 * * 1-5", 1, true))
+            assert.is_truthy(wide_line:find("tz=America/New_York", 1, true))
+            local compact_line = Panel.format_line({ loop = loop }, 0, 16, now)
+            assert.are.equal("○ next in 5m", compact_line)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
+        end)
     end)
 
     describe("buffer safety", function()
@@ -858,6 +938,78 @@ describe("loops panel", function()
             local builtin = preview_text({ prompt_source = "builtin", prompt_path = "" })
             assert.is_truthy(builtin:find("source: builtin", 1, true))
             assert.is_nil(builtin:find("prompt path:", 1, true))
+        end)
+
+        it("previews cron/tz and an absolute UTC next wall without interval metadata", function()
+            local loop = make_loop({
+                id = "cronprev",
+                prompt = "weekday check",
+                cron = "0 9 * * 1-5",
+                tz = "Asia/Shanghai",
+                next_due_at = now + 60000,
+                next_wall_ms = 1767225600000,
+            })
+            loop.interval_ms = nil
+            loops_by_session[session] = { loop }
+            Panel.open()
+            cursor_on_row(1)
+            press("p")
+
+            local preview_win, preview_buf = find_win_by_ft("pi-loops-preview")
+            assert.is_not_nil(preview_win)
+            local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+            assert.is_truthy(text:find("cron: 0 9 * * 1-5", 1, true))
+            assert.is_truthy(text:find("tz: Asia/Shanghai", 1, true))
+            assert.is_nil(text:find("interval:", 1, true))
+            assert.is_truthy(text:find("next due: in 1m", 1, true))
+            assert.is_truthy(text:find("next wall: 2026-01-01 00:00:00 UTC", 1, true))
+            press("p")
+
+            local local_cron = make_loop({
+                id = "cronloc1",
+                prompt = "local cron",
+                cron = "*/5 * * * *",
+                next_due_at = now + 60000,
+                next_wall_ms = 1700000000000,
+            })
+            local_cron.interval_ms = nil
+            loops_by_session[session] = { local_cron }
+            Panel._render()
+            cursor_on_row(1)
+            press("p")
+            local _, local_buf = find_win_by_ft("pi-loops-preview")
+            local local_text = table.concat(vim.api.nvim_buf_get_lines(local_buf, 0, -1, false), "\n")
+            assert.is_truthy(local_text:find("cron: */5 * * * *", 1, true))
+            assert.is_nil(local_text:find("tz:", 1, true))
+            assert.is_nil(local_text:find("interval:", 1, true))
+            assert.is_truthy(local_text:find("next wall: 2023-11-14 22:13:20 UTC", 1, true))
+            press("p")
+        end)
+
+        it("keeps interval preview metadata unchanged and tolerates a missing interval_ms", function()
+            local interval = make_loop({ id = "prevint1", prompt = "interval", interval_ms = 300000 })
+            loops_by_session[session] = { interval }
+            Panel.open()
+            cursor_on_row(1)
+            press("p")
+            local _, preview_buf = find_win_by_ft("pi-loops-preview")
+            local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+            assert.is_truthy(text:find("interval: 5m", 1, true))
+            assert.is_nil(text:find("cron:", 1, true))
+            assert.is_nil(text:find("tz:", 1, true))
+            assert.is_nil(text:find("next wall:", 1, true))
+            press("p")
+
+            local missing = make_loop({ id = "prevnil1", prompt = "missing interval" })
+            missing.interval_ms = nil
+            loops_by_session[session] = { missing }
+            Panel._render()
+            cursor_on_row(1)
+            press("p")
+            local _, missing_buf = find_win_by_ft("pi-loops-preview")
+            local missing_text = table.concat(vim.api.nvim_buf_get_lines(missing_buf, 0, -1, false), "\n")
+            assert.is_truthy(missing_text:find("interval: 0s", 1, true))
+            press("p")
         end)
 
         it("renders, previews and formats snapshots without filesystem I/O", function()

@@ -102,6 +102,9 @@ describe("loop integration", function()
             assert.are.equal(3, cfg.max_consecutive_failures)
             assert.is_true(cfg.persist)
             assert.is_nil(cfg.persist_dir)
+            assert.is_table(cfg.cron)
+            assert.is_nil(cfg.cron.default_tz)
+            assert.are.equal(0, cfg.cron.jitter_ms)
             assert.are.same({
                 position = "right",
                 width = 0.2,
@@ -514,6 +517,339 @@ describe("loop integration", function()
             local stop, stop_err = Pi.loop_stop()
             assert.is_nil(stop)
             assert.are.equal("No active session", stop_err)
+        end)
+    end)
+
+    describe("cron, at and tz integration", function()
+        local wall
+        local clock
+        local notify_log
+        local saved_cron_cfg
+        local saved_persist
+        local saved_notify
+        local saved_manager
+        local current_session
+        local utc_provider
+        local shanghai_provider
+
+        local function days_from_civil(year, month, day)
+            local y = year
+            if month <= 2 then
+                y = y - 1
+            end
+            local era = math.floor(y / 400)
+            local yoe = y - era * 400
+            local mp = month > 2 and month - 3 or month + 9
+            local doy = math.floor((153 * mp + 2) / 5) + day - 1
+            local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        end
+
+        local function utc_epoch(year, month, day, hour, min, sec)
+            return days_from_civil(year, month, day) * 86400 + hour * 3600 + (min or 0) * 60 + (sec or 0)
+        end
+
+        local function fixed_provider(offset)
+            return {
+                zone = offset == 0 and "UTC" or "fixed",
+                offset_at = function()
+                    return offset
+                end,
+                epoch_to_local = function(epoch_sec)
+                    local dt = os.date("!*t", math.floor(epoch_sec) + offset)
+                    return {
+                        year = dt.year,
+                        month = dt.month,
+                        day = dt.day,
+                        hour = dt.hour,
+                        min = dt.min,
+                        sec = dt.sec,
+                    }
+                end,
+                local_to_epochs = function(year, month, day, hour, min, sec)
+                    return { utc_epoch(year, month, day, hour, min, sec or 0) - offset }
+                end,
+            }
+        end
+
+        local function install_provider()
+            Loop._set_tz_provider(function(zone)
+                if zone == nil or zone == "local" or zone == "UTC" then
+                    return utc_provider
+                end
+                if zone == "Asia/Shanghai" then
+                    return shanghai_provider
+                end
+                return nil, "unknown zone " .. tostring(zone)
+            end)
+        end
+
+        local function clear_notifications()
+            notify_log = {}
+        end
+
+        local function has_notification(fragment, kind)
+            for _, entry in ipairs(notify_log) do
+                if (kind == nil or entry.kind == kind) and entry.message:find(fragment, 1, true) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function last_error()
+            for i = #notify_log, 1, -1 do
+                if notify_log[i].kind == "error" then
+                    return notify_log[i].message
+                end
+            end
+            return nil
+        end
+
+        before_each(function()
+            wall = utc_epoch(2023, 11, 14, 22, 13, 0) * 1000
+            clock = 1000000
+            notify_log = {}
+            saved_notify = package.loaded["pi.notify"]
+            package.loaded["pi.notify"] = {
+                info = function(message)
+                    notify_log[#notify_log + 1] = { kind = "info", message = message }
+                end,
+                warn = function(message)
+                    notify_log[#notify_log + 1] = { kind = "warn", message = message }
+                end,
+                error = function(message)
+                    notify_log[#notify_log + 1] = { kind = "error", message = message }
+                end,
+            }
+            saved_manager = package.loaded["pi.sessions.manager"]
+            current_session = fake_session()
+            package.loaded["pi.sessions.manager"] = {
+                get = function()
+                    return current_session
+                end,
+                get_for_tab = function()
+                    return current_session
+                end,
+            }
+            saved_cron_cfg = vim.deepcopy(Config.options.loop.cron)
+            saved_persist = Config.options.loop.persist
+            Config.options.loop.cron = { default_tz = nil, jitter_ms = 0 }
+            Config.options.loop.persist = false
+            utc_provider = fixed_provider(0)
+            shanghai_provider = fixed_provider(8 * 3600)
+            install_provider()
+            Loop._set_clock(function()
+                return clock
+            end)
+            Loop._set_wall_clock(function()
+                return wall
+            end)
+        end)
+
+        after_each(function()
+            package.loaded["pi.notify"] = saved_notify
+            package.loaded["pi.sessions.manager"] = saved_manager
+            Config.options.loop.cron = saved_cron_cfg
+            Config.options.loop.persist = saved_persist
+            Loop._set_tz_provider(nil)
+            Loop._set_wall_clock(nil)
+            Loop._set_clock(nil)
+        end)
+
+        it("starts /loop cron with a quoted expression and tz without immediate submit", function()
+            assert.is_true(Loop.handle_slash(current_session, '/loop cron="0 9 * * 1-5" tz=Asia/Shanghai check deploy'))
+            local loops = Loop.list(current_session)
+            assert.are.equal(1, #loops)
+            local loop = loops[1]
+            assert.are.equal("0 9 * * 1,2,3,4,5", loop.cron)
+            assert.are.equal("Asia/Shanghai", loop.tz)
+            assert.are.equal("check deploy", loop.prompt)
+            assert.are.equal("literal", loop.prompt_source)
+            assert.are.equal("waiting", loop.state)
+            assert.is_nil(loop.interval_ms)
+            local expected = utc_epoch(2023, 11, 15, 1, 0, 0) * 1000
+            assert.are.equal(expected, loop.next_wall_ms)
+            assert.are.equal(clock + (expected - wall), loop.next_due_at)
+            assert.are.equal(0, current_session.submits)
+            assert.is_true(has_notification("Loop " .. loop.id .. " started", "info"))
+            local snap = assert(Loop.status(current_session, loop.id))
+            assert.are.equal("0 9 * * 1,2,3,4,5", snap.cron)
+            assert.are.equal("Asia/Shanghai", snap.tz)
+            assert.are.equal(expected, snap.next_wall_ms)
+            assert.is_nil(snap.interval_ms)
+        end)
+
+        it("starts /loop at=HH:MM with tz and keeps the literal prompt", function()
+            assert.is_true(Loop.handle_slash(current_session, "/loop at=09:00 tz=UTC run daily check"))
+            local loop = Loop.list(current_session)[1]
+            assert.is_not_nil(loop)
+            assert.are.equal("0 9 * * *", loop.cron)
+            assert.are.equal("UTC", loop.tz)
+            assert.are.equal("run daily check", loop.prompt)
+            assert.is_nil(loop.interval_ms)
+            local expected = utc_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            assert.are.equal(expected, loop.next_wall_ms)
+            assert.are.equal(clock + (expected - wall), loop.next_due_at)
+            assert.are.equal(0, current_session.submits)
+            local listed = Loop.list(current_session)
+            assert.are.equal("0 9 * * *", listed[1].cron)
+            assert.are.equal("UTC", listed[1].tz)
+            assert.are.equal(expected, listed[1].next_wall_ms)
+            assert.is_nil(listed[1].interval_ms)
+        end)
+
+        it("forwards cron/at/tz through :PiLoop start", function()
+            require("pi.commands").setup()
+            vim.cmd('PiLoop start cron="0 9 * * *" tz=UTC cmd cron check')
+            local first = Loop.list(current_session)[1]
+            assert.is_not_nil(first)
+            assert.are.equal("0 9 * * *", first.cron)
+            assert.are.equal("UTC", first.tz)
+            assert.are.equal("cmd cron check", first.prompt)
+            assert.are.equal(0, current_session.submits)
+            Loop.stop(current_session, first.id)
+
+            vim.cmd("PiLoop start at=09:00 tz=Asia/Shanghai cmd at check")
+            local second = Loop.list(current_session)[1]
+            assert.is_not_nil(second)
+            assert.are.equal("0 9 * * *", second.cron)
+            assert.are.equal("Asia/Shanghai", second.tz)
+            assert.are.equal("cmd at check", second.prompt)
+            assert.are.equal(0, current_session.submits)
+            local expected = utc_epoch(2023, 11, 15, 1, 0, 0) * 1000
+            assert.are.equal(expected, second.next_wall_ms)
+        end)
+
+        it("returns cron/at snapshot fields from pi.loop_start/status/list without interval_ms", function()
+            local Pi = require("pi")
+            local id, err = Pi.loop_start({ prompt = "api cron", cron = "0 9 * * *", tz = "UTC" })
+            assert.is_nil(err)
+            assert.is_not_nil(id)
+            local expected = utc_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local status = Pi.loop_status(id)
+            assert.are.equal(id, status.id)
+            assert.are.equal("0 9 * * *", status.cron)
+            assert.are.equal("UTC", status.tz)
+            assert.are.equal(expected, status.next_wall_ms)
+            assert.are.equal(clock + (expected - wall), status.next_due_at)
+            assert.is_nil(status.interval_ms)
+            local listed = Pi.loop_list()
+            assert.are.equal(1, #listed)
+            assert.are.equal(id, listed[1].id)
+            assert.are.equal("0 9 * * *", listed[1].cron)
+            assert.are.equal(expected, listed[1].next_wall_ms)
+            assert.is_nil(listed[1].interval_ms)
+            assert.are.equal(0, current_session.submits)
+
+            local at_id, at_err = Pi.loop_start({ prompt = "api at", at = "09:05", tz = "Asia/Shanghai" })
+            assert.is_nil(at_err)
+            assert.is_not_nil(at_id)
+            local at_status = Pi.loop_status(at_id)
+            assert.are.equal("5 9 * * *", at_status.cron)
+            assert.are.equal("Asia/Shanghai", at_status.tz)
+            assert.are.equal(utc_epoch(2023, 11, 15, 1, 5, 0) * 1000, at_status.next_wall_ms)
+            assert.is_nil(at_status.interval_ms)
+            assert.are.equal(0, current_session.submits)
+        end)
+
+        it("uses config loop.cron.default_tz when tz is omitted", function()
+            Config.options.loop.cron.default_tz = "Asia/Shanghai"
+            local Pi = require("pi")
+            local id, err = Pi.loop_start({ prompt = "default tz", cron = "0 9 * * *" })
+            assert.is_nil(err)
+            assert.is_not_nil(id)
+            local snap = Pi.loop_status(id)
+            assert.are.equal("Asia/Shanghai", snap.tz)
+            assert.are.equal(utc_epoch(2023, 11, 15, 1, 0, 0) * 1000, snap.next_wall_ms)
+            assert.are.equal(0, current_session.submits)
+
+            local slash_id = nil
+            assert.is_true(Loop.handle_slash(current_session, '/loop cron="0 9 * * *" slash default tz'))
+            for _, loop in ipairs(Loop.list(current_session)) do
+                if loop.prompt == "slash default tz" then
+                    slash_id = loop.id
+                    assert.are.equal("Asia/Shanghai", loop.tz)
+                    assert.are.equal(utc_epoch(2023, 11, 15, 1, 0, 0) * 1000, loop.next_wall_ms)
+                end
+            end
+            assert.is_not_nil(slash_id)
+
+            local explicit_id, explicit_err = Pi.loop_start({ prompt = "explicit tz", cron = "0 9 * * *", tz = "UTC" })
+            assert.is_nil(explicit_err)
+            assert.are.equal("UTC", Pi.loop_status(explicit_id).tz)
+
+            local local_id, local_err = Pi.loop_start({ prompt = "local tz", cron = "0 9 * * *", tz = "local" })
+            assert.is_nil(local_err)
+            local local_snap = Pi.loop_status(local_id)
+            assert.is_nil(local_snap.tz)
+            assert.are.equal(utc_epoch(2023, 11, 15, 9, 0, 0) * 1000, local_snap.next_wall_ms)
+        end)
+
+        it("surfaces synchronous errors and notifications for invalid schedules", function()
+            local Pi = require("pi")
+
+            clear_notifications()
+            assert.is_true(Loop.handle_slash(current_session, '/loop cron="bad" check'))
+            assert.are.equal(0, #Loop.list(current_session))
+            local msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("invalid cron", 1, true))
+            assert.are.equal(0, current_session.submits)
+
+            clear_notifications()
+            assert.is_true(Loop.handle_slash(current_session, '/loop cron="0 9 * * *" tz=Nowhere check'))
+            assert.are.equal(0, #Loop.list(current_session))
+            msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("invalid timezone", 1, true))
+
+            clear_notifications()
+            assert.is_true(Loop.handle_slash(current_session, '/loop 5m cron="0 9 * * *" check'))
+            assert.are.equal(0, #Loop.list(current_session))
+            msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("cannot be combined", 1, true))
+
+            clear_notifications()
+            assert.is_true(Loop.handle_slash(current_session, "/loop tz=UTC check"))
+            assert.are.equal(0, #Loop.list(current_session))
+            msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("tz= requires cron= or at=", 1, true))
+
+            require("pi.commands").setup()
+            clear_notifications()
+            vim.cmd('PiLoop start cron="bad" cmd check')
+            assert.are.equal(0, #Loop.list(current_session))
+            msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("invalid cron", 1, true))
+
+            local id, err = Pi.loop_start({ prompt = "x", cron = "bad" })
+            assert.is_nil(id)
+            assert.is_truthy(err)
+            assert.is_truthy(err:find("cron", 1, true))
+
+            id, err = Pi.loop_start({ prompt = "x", cron = "0 9 * * *", tz = "Nowhere" })
+            assert.is_nil(id)
+            assert.is_truthy(err)
+            assert.is_truthy(err:find("invalid timezone", 1, true))
+
+            id, err = Pi.loop_start({ prompt = "x", cron = "0 9 * * *", interval = "5m" })
+            assert.is_nil(id)
+            assert.are.equal("cron/at cannot be combined with an interval", err)
+
+            id, err = Pi.loop_start({ prompt = "x", tz = "UTC" })
+            assert.is_nil(id)
+            assert.are.equal("tz requires cron or at", err)
+
+            id, err = Pi.loop_start({ prompt = "x", cron = "0 9 * * *", at = "09:00" })
+            assert.is_nil(id)
+            assert.are.equal("cron and at cannot be combined", err)
+
+            assert.are.equal(0, #Loop.list(current_session))
+            assert.are.equal(0, current_session.submits)
         end)
     end)
 

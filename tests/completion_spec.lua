@@ -332,7 +332,7 @@ describe("completion matcher", function()
             assert.same({
                 {
                     name = "loop",
-                    description = "Repeat a prompt on an interval (default prompt / loop.md)",
+                    description = "Repeat a prompt on an interval or cron schedule",
                     source = "local",
                 },
             }, CommandsCache.match("loop"))
@@ -344,7 +344,7 @@ describe("completion matcher", function()
             assert.are.equal(1, #matches)
             assert.are.equal("loop", matches[1].name)
             assert.are.equal("local", matches[1].source)
-            assert.are.equal("Repeat a prompt on an interval (default prompt / loop.md)", matches[1].description)
+            assert.are.equal("Repeat a prompt on an interval or cron schedule", matches[1].description)
         end)
 
         it("dedupes loop when the backend also defines it", function()
@@ -358,5 +358,44 @@ describe("completion matcher", function()
             assert.same(expected, CommandsCache.match("LO"))
             assert.same(expected, CommandsCache.match(""))
         end)
+    end)
+end)
+
+describe(":PiLoop command completion", function()
+    local start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=" }
+
+    before_each(function()
+        if vim.fn.exists(":PiLoop") ~= 2 then
+            require("pi.commands").setup()
+        end
+    end)
+
+    it("offers start option prefixes after start and a partial option", function()
+        assert.same(start_options, vim.fn.getcompletion("PiLoop start ", "cmdline"))
+        assert.same(start_options, vim.fn.getcompletion("PiLoop start 5m ", "cmdline"))
+        assert.same({ "cron=" }, vim.fn.getcompletion("PiLoop start cr", "cmdline"))
+        assert.same({ "tz=" }, vim.fn.getcompletion("PiLoop start tz", "cmdline"))
+    end)
+
+    it("keeps quoting cron/tz values with spaces from breaking option completion", function()
+        assert.same(start_options, vim.fn.getcompletion('PiLoop start cron="0 9 * * *" ', "cmdline"))
+        assert.same(start_options, vim.fn.getcompletion("PiLoop start cron='0 9 * * *' ", "cmdline"))
+        assert.same(start_options, vim.fn.getcompletion('PiLoop start cron="0 9 * * *" tz=UTC ', "cmdline"))
+        assert.same(start_options, vim.fn.getcompletion('PiLoop start cron="0 9 * * *" tz="Asia/Shanghai" ', "cmdline"))
+        assert.same({ "tz=" }, vim.fn.getcompletion('PiLoop start cron="0 9 * * *" tz', "cmdline"))
+    end)
+
+    it("stops option completion inside an unclosed quote or after prompt text", function()
+        assert.same({}, vim.fn.getcompletion('PiLoop start cron="0 9 *', "cmdline"))
+        assert.same({}, vim.fn.getcompletion('PiLoop start cron="0 9 * * * ', "cmdline"))
+        assert.same({}, vim.fn.getcompletion("PiLoop start run the test ", "cmdline"))
+    end)
+
+    it("keeps subcommand completion working", function()
+        assert.same(
+            { "start", "list", "status", "pause", "resume", "run", "stop" },
+            vim.fn.getcompletion("PiLoop ", "cmdline")
+        )
+        assert.same({ "start", "status", "stop" }, vim.fn.getcompletion("PiLoop st", "cmdline"))
     end)
 end)

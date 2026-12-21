@@ -190,12 +190,15 @@ mixed); when the tab has no session it shows `no session in this tab` with `open
 :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop`
 and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
 truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
-plus paused/failure reason when relevant; a resolved prompt source adds a `source=<prompt_source>` metadata part.
+plus paused/failure reason when relevant; a resolved prompt source adds a `source=<prompt_source>` metadata part,
+and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts.
 In very narrow windows a row adapts to a compact status-dot
 + state/countdown line (dropping the id and prompt) so it never overflows the window. Preview metadata
 uses `PiLoopsPreviewMeta`: `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
-file, `prompt truncated` when truncated, id, state, interval, iterations, `until` when set, created/expires times,
-next due and last started/settled times, consecutive failures and paused reason.
+file, `prompt truncated` when truncated, id, state, `interval` for interval loops or `cron` plus optional `tz`
+for cron/at loops (cron previews omit `interval`), iterations, `until` when set, created/expires times,
+next due, `next wall` as an absolute UTC timestamp when the next wall occurrence is known, and last
+started/settled times, consecutive failures and paused reason.
 
 | Key | Action |
 | --- | --- |
