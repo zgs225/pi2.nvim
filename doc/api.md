@@ -56,6 +56,21 @@ pi.tasks()                    -- toggle the background tasks panel (:PiTasks): t
                               -- background bash tasks reported by the bg-tasks
                               -- extension, with status and durations (see
                               -- doc/usage.md#background-tasks)
+
+-- Loops
+pi.loop_start(opts)           -- start a timed loop in the current session
+                              -- (:PiLoop start …); opts: { prompt, interval?,
+                              -- interval_ms?, max_iterations?, duration?,
+                              -- expires_in_ms? }; returns the loop id, or nil, err
+pi.loop_list()                -- every loop of the current session as snapshots
+                              -- (empty table when there is no active session)
+pi.loop_status(id?)           -- a loop, a list of loops, or nil (id optional
+                              -- only when the session has one loop)
+pi.loop_pause(id?)            -- pause the loop (current round is not aborted)
+pi.loop_resume(id?)           -- resume the loop
+pi.loop_run(id?)              -- run the loop once now without moving next_due_at
+pi.loop_stop(id?)             -- remove the loop (current round is not aborted)
+pi.loops()                    -- toggle the Loops panel (:PiLoop)
 pi.session_stats(session?)  -- show the stats dashboard for a session: identity (title, file, ID), tokens, cost, cache
                               -- waste, context: current tab's session by default; `s` in :PiSessions
                               -- shows the stats of the session under the cursor (:PiSessionStats)
@@ -247,3 +262,24 @@ and switch to the other mode. The mode is per-session backend state, so — like
 thinking level, model, and auto-compaction — it applies to the current tab's
 session and is not cascaded to sub-sessions; a sub-session keeps its own mode
 and can be changed from its view.
+
+## Loops
+
+Timed loops are session-scoped: the plugin submits a saved prompt to the current session on an interval when the session is idle. There is no model-facing tool and no persistence across restarts or conversation replacement. State changes follow the rules in [Usage → Loops](usage.md#loops) and the options in [Configuration](configuration.md).
+
+All loop functions except `pi.loop_list` require an active session for the current tab and return `nil, "No active session"` when there is none (`pi.loop_start` also returns `nil, err` for validation/limit errors). `pi.loop_list()` returns an empty table instead. Returned `pi.Loop` tables and `pi.LoopSummary` tables are snapshot copies, never live internal state.
+
+| Function | Signature / returns |
+| --- | --- |
+| `pi.loop_start(opts)` | `-> string\|nil, string?` — starts a loop and returns its 8-character lowercase-hex id. `opts` accepts `prompt` (required string), `interval` (duration string or number of ms), `interval_ms` (integer ms), `max_iterations` (positive integer; `0` rejected), `duration` (duration string or number of ms for expiry) and `expires_in_ms` (integer ms). Defaults: `loop.default_interval_ms` (600000 ms), unlimited iterations, 30-day expiry; intervals below 60000 ms clamp to 60s, durations over 30 days and prompts starting with local control commands (`/loop`, `/new`, `/tree`, `/fork`, `/clone`) are rejected; at most 50 active loops per session. |
+| `pi.loop_list()` | `-> pi.Loop[]` — sorted snapshot copies: running first, then waiting by `next_due_at` ascending, then paused (creation order breaks ties). Empty table when there is no active session or no loops. |
+| `pi.loop_status(id?)` | `-> pi.Loop\|pi.Loop[]\|nil, string?` — with `id` (full id or unique prefix) returns that loop copy; without `id` returns the single loop when one exists, a list copy when several exist, or `nil, "no loops"` when none exist. Ambiguous or missing ids return an error. |
+| `pi.loop_pause(id?)` | `-> true\|nil, string?` — pauses the loop; cancels its next scheduled round, leaving a round already running in place. |
+| `pi.loop_resume(id?)` | `-> true\|nil, string?` — resumes a paused loop; starts the next round immediately if the session is idle, otherwise after the current round settles. |
+| `pi.loop_run(id?)` | `-> true\|nil, string?` — runs one extra round now without moving the loop's scheduled `next_due_at`; coalesced if busy and subject to `max_iterations`/expiry. |
+| `pi.loop_stop(id?)` | `-> true\|nil, string?` — removes the loop; does not abort a running turn. |
+| `pi.loops()` | Toggles the [Loops panel](usage.md#the-loops-panel), same as `:PiLoop` with no arguments. |
+
+The optional `id` in `pause`/`resume`/`run`/`stop` (and `loop_status`) may be omitted only when the session has exactly one loop; full ids and unique prefixes are accepted, while a missing or ambiguous id returns an error.
+
+`pi.Loop` snapshot fields: `id`, `prompt`, `interval_ms`, `created_at`, `expires_at`, `iterations`, `state` (`"waiting"` | `"running"` | `"paused"`), `consecutive_failures`, plus optional `max_iterations`, `next_due_at`, `paused_reason`, `last_started_at` and `last_settled_at`. `pi.LoopSummary` has `total`, `waiting`, `running`, `paused` and optional `next_due_at` (earliest waiting due time) — the statusline `loop` component renders it.

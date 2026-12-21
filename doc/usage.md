@@ -7,6 +7,7 @@ This page walks through how `pi2.nvim` actually works in practice. Each subsecti
 - [Aborting with double `<Esc>`](#aborting-with-double-esc)
 - [Direct bash mode (`!`)](#direct-bash-mode-)
 - [Background tasks](#background-tasks)
+- [Loops](#loops)
 - [Prompt history](#prompt-history)
 - [Draft persistence](#draft-persistence)
 - [Mentions](#mentions)
@@ -277,6 +278,105 @@ The line is **UI only**: it is derived from the `pi2_bg_task` message the model 
 
 Task state changes (`started`, `completed`, …) and every other custom extension message still render **nothing** in the chat: a note needs the extension's `[SYSTEM NOTIFICATION` banner and a `<background-task>` element, and a task *starting* is not a report — the panel is where that shows up, fed by extension entries that never enter the model's context. The one exception is the startup orphan summary, which carries the banner and a bracketed `[Background bash tasks …]` line but no element; it renders that summary as a single line. The note is styled by [`PiSystemNote`](highlight-groups.md#chat-history).
 
+## Loops
+
+A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes. Loops are local to π² (no extension, no model tool): the plugin only submits the prompt as an ordinary user message to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool.
+
+`/loop` appears in the prompt's `/` completion alongside the backend commands, with source metadata `local`.
+
+### Commands
+
+Start a loop from the prompt with `/loop` or from the command line with `:PiLoop start`:
+
+```
+/loop 5m run the test suite and fix the first failure
+:PiLoop start 5m run the test suite and fix the first failure
+```
+
+The start syntax is `[interval] [max=N] [for=DURATION] <prompt>`:
+
+| Part | Meaning |
+| --- | --- |
+| `interval` | Optional time between turns; units `s`, `m`, `h`, `d`, decimals allowed (e.g. `30s`, `1.5h`). Default `loop.default_interval_ms` (10 minutes). Values under one minute are clamped to 60 seconds with a warning. |
+| `max=N` | Optional positive integer cap on iterations (`max=0` is rejected). Default: unlimited. |
+| `for=DURATION` | Optional expiry from creation (`s`/`m`/`h`/`d`), must be positive; may shorten the default 30-day lifetime, durations over 30 days are rejected. |
+| `<prompt>` | Required; everything from the first non-option token on (trimmed). An empty prompt is rejected. It cannot start (first token) with the local control commands `/loop`, `/new`, `/tree`, `/fork` or `/clone` — those would never reach the backend. Other slash commands are sent to the backend as part of the prompt as usual. |
+
+`max=N` and `for=DURATION` may come in either order after the optional interval. Management commands:
+
+| Command | Action |
+| --- | --- |
+| `/loop list` | List active loops in the current session. |
+| `/loop status [id]` | Show all loops, the one loop when only one exists, or the loop identified by full id or unique id prefix. |
+| `/loop pause [id]` | Pause a loop (cancels its next scheduled turn; a round already running continues). |
+| `/loop resume [id]` | Resume a loop (starts the next round immediately when the session is idle, otherwise after the current round settles). |
+| `/loop run [id]` | Run one extra round now without moving the loop's scheduled `next_due_at`; coalesced if the session is busy, and still obeys `max`/expiry. |
+| `/loop stop [id]` | Remove a loop; a turn already running is not aborted. |
+
+`id` is optional only when the session has exactly one loop. It accepts the full 8-character id or a unique prefix; a missing or ambiguous id is an error.
+
+`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel). `:PiLoop start <args>` uses the same start grammar as above (this is the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`). The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
+
+A bare `/loop` does not start a loop; give a prompt or a management subcommand. Management subcommands are matched by their exact grammar; to start a loop whose prompt begins with `list`, `status`, `pause`, `resume`, `run` or `stop`, use `:PiLoop start …`.
+
+### Rules and limits
+
+- **At most 50 active loops per session.** Starting one past the cap is rejected.
+- **One loop-triggered turn at a time per session.** Serial execution; when several loops are due they are coalesced (no catch-up runs) and run in order of `next_due_at`, then creation order. A loop only starts when the session is idle and its RPC is alive — not while streaming, compacting, retrying or detached-busy.
+- **First turn starts immediately** when the session is idle. Each later turn is due `interval` after that loop's previous `agent_settled` time.
+- **Abort pauses the loop.** An aborted loop turn pauses that loop (reason `aborted`); it continues only after `resume`.
+- **Errors pause after consecutive failures.** A failed loop turn increments that loop's `consecutive_failures`; the loop pauses at `loop.max_consecutive_failures` (default 3). Any successful turn resets the count to 0.
+- **Expiry and max iterations.** A loop expires 30 days after creation by default (or sooner with `for=`); reaching expiry or `max=N` removes the loop with a notice.
+- **No token or cost budget.** Loops do not meter tokens or cost; pause or stop them yourself.
+- **Not persistent.** Loops live in memory for the current session only. Closing the session/tab, stopping its RPC process, restarting Neovim, or replacing the conversation (`/new`, `:PiResume` into the tab, `:PiFork`, `:PiClone`, etc.) clears them. Hiding the chat/UI (`:PiToggleChat`, closing the Loops panel) keeps them running.
+- **No new permission model.** Each loop turn is a normal prompt submission through the session's chat path; it inherits the session's model/thinking/tools and any installed diff-review/permission extension. No LLM tool is registered; the model cannot create, list or manage loops.
+
+Loop-submitted user messages render in the history with a loop tag (`  ↻ loop <id> · #<iteration>`, using `labels.loop_message`) highlighted as `PiLoopMessageLabel`.
+
+### Statusline
+
+When the current session has loops, the prompt statusline's `loop` component shows a summary (hidden when there are zero loops):
+
+- any running loop: `↻ <total> active · running` (e.g. `↻ 2 active · running`);
+- otherwise any waiting loop: `↻ <total> active` plus ` · <N> paused` when paused loops exist;
+- all loops paused: `⏸ <total> paused`.
+
+It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and its glyph comes from `labels.loop_message` (default `↻`). The default layout is `context`, `attention`, `queue`, `loop`, `compaction` on the left; configure it under `statusline.layout` (see [Configuration](configuration.md#statusline)).
+
+### The Loops panel
+
+`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop 5m <prompt>` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant. Preview metadata uses `PiLoopsPreviewMeta`.
+
+| Key | Action |
+| --- | --- |
+| `<CR>`, `o` | Return to this loop's session chat |
+| `a`, `i` | Return to chat and type at the prompt's end |
+| `<Space>` | Pause / resume the loop under the cursor |
+| `e` | Run the loop under the cursor once now |
+| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
+| `x` | Stop the loop under the cursor (confirms first; the current round continues) |
+| `R` | Refresh the list |
+| `q` | Close the panel |
+| `?` | Toggle the help overlay |
+
+The `?` help overlay lists exactly:
+
+```
+<CR>, o  Return to this loop's session chat
+a, i     Return to chat and type at the prompt's end
+<Space>  Pause / resume the loop under the cursor
+e        Run the loop under the cursor once now
+p        Preview loop details (read-only float)
+x        Stop the loop under the cursor (current round continues)
+R        Refresh the list
+q        Close the list
+?        Toggle this help
+```
+
+`p` opens a read-only preview float for the loop under the cursor: full prompt, id, state, interval, iterations (and `max` when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
+
+The panel lives in the **right column** by default (`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`, `loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's current session gets loops and the panel is not open; an auto-opened panel closes itself when the last loop is removed unless you are focused on it (deferred until focus leaves). `loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default `auto_open` still opens it when a loop appears.
+
 ## Prompt history
 
 Every prompt you submit is recorded (raw, before `@mention` expansion) so you can recall it later, readline-style. Multi-line prompts are stored intact.
@@ -415,7 +515,7 @@ Arguments, if the command takes any, follow on the same line:
 
 Only the first line is recognized as a command — everything else in the same message is treated as plain prompt text. This is a [pi backend convention](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md#get_commands), not a pi2.nvim restriction. If you want a command and a regular prompt to take effect together, send them as two separate messages.
 
-Three commands are handled locally instead of being sent: a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), and a bare `/clone` duplicates the current branch into a new session.
+Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, and `/loop` starts or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
 
 That said, this only applies to the explicit `/command` invocation path. Skills in particular are surfaced to the model as part of the system context: per the [Agent Skills spec](https://agentskills.io/specification), each skill's `name` and `description` are loaded at startup for _all_ available skills ("progressive disclosure"), and the full `SKILL.md` body is only loaded once the model decides to activate that skill. As a result, most models will pick up the right skill even when you _mention_ it inline ("please use the `commit` skill to write the message"), without you having to invoke `/skill:commit` explicitly. How reliably this works depends on the model and on how much other context it's juggling, so for anything load-bearing it's still safer to invoke the command explicitly on the first line.
 
@@ -457,9 +557,9 @@ The π prompt buffer ships with completion for both `@mentions` and `/commands` 
 This is the default Vim user-defined completion key. It will:
 
 - Complete `@path` mentions against the project files of the session's workspace (resolved relative to the session cwd, so a [worktree session](worktrees.md) completes against its checkout), plus [dynamic mention providers](#dynamic-mentions) (`@git-diff`, `@git-log`, `@lsp-errors`, `@quickfix`, and any custom `mention_providers`) ahead of file matches.
-- Complete `/commands` against the backend's command list — but only when the cursor is on the first line of the prompt and that line starts with `/`.
+- Complete `/commands` against the backend's command list plus the frontend-local `/loop` command — but only when the cursor is on the first line of the prompt and that line starts with `/`.
 
-The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`) and the command description when available.
+The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available.
 
 **2. `blink.cmp` source (optional).** If you use [blink.cmp](https://github.com/Saghen/blink.cmp), pi2.nvim ships a source at `pi.completion.blink` that integrates natively with the blink popup, including auto-trigger on `@`, `/`, and `.`. Scope it to the π prompt filetype with `per_filetype` so it doesn't interfere with completion in your regular files:
 
@@ -635,8 +735,9 @@ The **center** group is centered in the window and has placement priority: when 
 | `thinking` | `max` / `off` | The current model supports reasoning. Shows the active level as its full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default; no icon unless enabled |
 | `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While two or more concurrent tool calls are running it appends `· N tools` (`⠋ Working… 12s · 2 tools`) and pushes the change promptly rather than waiting for the next spinner tick; a lone running tool is left unannotated. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
 | `queue` | `⏵ 2` | There are pending steer/follow-up messages |
+| `loop` | `↻ 2 active · running` / `↻ 2 active · 1 paused` / `⏸ 2 paused` | Active timed loops in the current session ([Loops](#loops)): running loops win the label, otherwise waiting loops (with paused count appended), otherwise all paused. Hidden when there are no loops; glyph from `labels.loop_message` (`↻`), all-paused uses `⏸`. |
 
-Any component that has nothing to show returns `nil` and is silently skipped (along with its adjacent separator).
+The default left layout is `context`, `attention`, `queue`, `loop`, `compaction`. Any component that has nothing to show returns `nil` and is silently skipped (along with its adjacent separator).
 
 ### Component config
 

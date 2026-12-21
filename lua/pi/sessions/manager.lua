@@ -653,6 +653,47 @@ local function reset_todo_state(session)
     end
 end
 
+--- Clear a session's timed loops when the loop module is already loaded.
+--- Loop support is lazy (it loads on /loop, :PiLoop or pi.loop_*), so session
+--- teardown paths must never require it: sessions without loops pay nothing.
+--- Idempotent; the loop core owns timer shutdown and UI sync.
+---@param session pi.Session?
+local function clear_loop_state(session)
+    if type(session) ~= "table" then
+        return
+    end
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.clear_session) ~= "function" then
+        return
+    end
+    local ok, err = pcall(Loop.clear_session, session)
+    if not ok then
+        Notify.warn("loop cleanup failed: " .. tostring(err))
+    end
+end
+
+--- Hand an authoritative settle to the loop core when it is already loaded.
+--- Deferred one tick so a loop core that starts the next due round from this
+--- callback does not re-enter event routing.
+---@param session pi.Session
+---@param info { aborted?: boolean, error?: boolean, error_message?: string }
+local function notify_loop_settled(session, info)
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.on_session_settled) ~= "function" then
+        return
+    end
+    vim.schedule(function()
+        local current = package.loaded["pi.loop"]
+        if type(current) ~= "table" or type(current.on_session_settled) ~= "function" then
+            return
+        end
+        local ok, err = pcall(current.on_session_settled, session, info)
+        if not ok then
+            Notify.warn("loop settle handling failed: " .. tostring(err))
+        end
+    end)
+end
+
 --- Bind a tab's chat UI to a session process. Detaches any prior bindings on
 --- either side without stopping RPC processes.
 ---@param session pi.Session
@@ -727,6 +768,7 @@ local function detach_tab(tab)
             if not (session.rpc and session.rpc:is_running()) then
                 Attention.clear_session(session)
             end
+            clear_loop_state(session)
             session.attached_tab = nil
             session.tab = nil
             session.chat = nil
@@ -1723,6 +1765,13 @@ function M.handle_event(session, msg)
         if chat then
             chat:set_status(nil)
         end
+        if package.loaded["pi.loop"] then
+            notify_loop_settled(session, {
+                aborted = msg.aborted == true or session._last_stop_reason == "aborted",
+                error = session._last_stop_reason == "error",
+                error_message = session._last_error_message,
+            })
+        end
     elseif t == "message_update" then
         local event = msg.assistantMessageEvent
         if event then
@@ -2021,6 +2070,7 @@ function M.handle_event(session, msg)
         end
         -- The session object is gone from the registry; drop its todo state.
         prune_todo_state(session)
+        clear_loop_state(session)
         -- The process (and its cwd) is gone: hand the worktree back. The
         -- once-only guard makes this a no-op when close_session()/stop()
         -- already released it before the async exit dispatch arrived.
@@ -2413,6 +2463,7 @@ function M.close_session(session)
         remove_session_tasks(session.id)
     end
     Attention.clear_session(session)
+    clear_loop_state(session)
     -- Process first, worktree second: the backend's cwd must be gone before
     -- the directory is (see release_session_worktree's once-only guard, which
     -- also absorbs the later _process_exit dispatch).
@@ -2580,6 +2631,7 @@ function M.stop()
     end
 
     Attention.clear_session(session)
+    clear_loop_state(session)
     -- Same ordering/once-only contract as close_session: the process stops
     -- first, then its worktree is handed off for cleanup.
     session.rpc:stop()
@@ -2633,6 +2685,7 @@ local function start_new_session(session)
                 require("pi.ui.sessions").clear_flags(session)
                 require("pi.ui.sessions").request_refresh()
                 reset_todo_state(session)
+                clear_loop_state(session)
                 session.startup_announcements = {}
                 session.system_errors = {}
                 session.changed_files = {}
@@ -2976,6 +3029,9 @@ end
 --- backend moved the leaf and the active branch's context changed.
 ---@param session pi.Session
 function M.reload_messages(session)
+    -- A reload replaces the active conversation (fork / clone / tree branch):
+    -- timed loops belong to the old conversation epoch, so drop them.
+    clear_loop_state(session)
     vim.schedule(function()
         session.changed_files = {}
         session._pending_file_change_args = nil
@@ -3162,6 +3218,11 @@ function load_session(session, session_path, opts, callback)
         require("pi.ui.sessions").clear_flags(session)
         require("pi.ui.sessions").request_refresh()
         reset_todo_state(session)
+        if opts.rebind_parent_context ~= false then
+            -- A resume replaces the conversation file in place; view switches
+            -- (rebind_parent_context = false) keep the viewed session's loops.
+            clear_loop_state(session)
+        end
         -- The resumed session's model was restored from its session file by
         -- core; adopt it as this tab's pin.
         refresh_state_and_pin(session)
@@ -4562,6 +4623,7 @@ function M.setup_autocmds()
         callback = function()
             for _, session in pairs(registry) do
                 Attention.clear_session(session)
+                clear_loop_state(session)
                 session.rpc:stop()
             end
         end,

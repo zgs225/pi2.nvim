@@ -123,6 +123,7 @@
 ---@field vision_pending string
 ---@field thinking string
 ---@field compaction string
+---@field loop_message string
 ---@field attachment string
 ---@field attachments string
 ---@field error string
@@ -139,6 +140,7 @@
 ---| "model"
 ---| "thinking"
 ---| "queue"
+---| "loop"
 ---| "spinner"
 
 ---@class pi.StatusLineLayout
@@ -283,6 +285,19 @@
 ---@field auto_open? boolean Open the tasks panel when a background task starts in the current tab (default true)
 ---@field open_with_chat? boolean Open the panel together with the chat, so it is on screen the moment the session opens and survives a layout switch (default true). The all-tasks-finished auto-close is disabled then: the panel belongs to the chat UI, not to one task
 ---@field order? number Stacking order inside the shared side column, lower sorts first (default 3)
+
+---@class pi.LoopPanelConfig The Loops panel opened by `:PiLoop` (or automatically on loop start)
+---@field position "left"|"right" Side column (left/right) the panel lives in (default "right")
+---@field width number Column width when the panel opens a side column on its own: columns (>=1) or a fraction of the editor width (<1, default 0.2)
+---@field height number Stacked panel height: fraction of the shared column when < 1 (default 0.35), absolute lines when >= 1
+---@field order number Stacking order inside the shared side column, lower sorts first (default 1)
+---@field auto_open boolean Open the panel when a loop starts in the current tab's session (default true)
+---@field open_with_chat boolean Open the panel together with the chat and keep it through layout switches (default false)
+
+---@class pi.LoopConfig Session-scoped timed loops (`/loop`, `:PiLoop`, `pi.loop_*`)
+---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
+---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
+---@field panel pi.LoopPanelConfig
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
 ---@field enabled? boolean Bound the file lists before pi summarises (default true)
@@ -545,6 +560,7 @@
 ---@field search_tools pi.SearchToolsConfig
 ---@field sessions_list pi.SessionsListConfig
 ---@field tasks_panel pi.TasksPanelConfig
+---@field loop pi.LoopConfig Session-scoped timed loops (`/loop`, `:PiLoop`)
 ---@field background_tasks pi.BackgroundTasksConfig Completion-wake policy for the bundled background-bash extension (see doc/extensions.md#the-completion-wake-gate)
 ---@field compaction? pi.CompactionConfig Compaction observability (the :PiCompactions timeline, the statusline countdown) and the bundled pi2-compaction extension
 ---@field diff_review pi.DiffReviewConfig
@@ -645,6 +661,7 @@ local defaults = {
         vision_pending = "󰈈",
         thinking = "󰟶",
         compaction = "󰏗",
+        loop_message = "↻",
         attachment = "",
         attachments = "",
         error = "",
@@ -669,7 +686,7 @@ local defaults = {
     },
     statusline = {
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
         },
@@ -849,6 +866,18 @@ local defaults = {
         order = 3,
         auto_open = true,
         open_with_chat = true,
+    },
+    loop = {
+        default_interval_ms = 600000,
+        max_consecutive_failures = 3,
+        panel = {
+            position = "right",
+            width = 0.2,
+            height = 0.35,
+            order = 1,
+            auto_open = true,
+            open_with_chat = false,
+        },
     },
     background_tasks = {
         wake_on_completion = "never",

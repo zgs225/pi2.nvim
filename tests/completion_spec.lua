@@ -16,12 +16,13 @@ describe("completion matcher", function()
         end
     end
 
-    --- Install a fixed command list for complete_commands.
+    --- Install a fixed command list for complete_commands and CommandsCache.match.
     ---@param commands pi.SlashCommand[]
     local function with_commands(commands)
         CommandsCache.list = function()
             return commands
         end
+        CommandsCache.set(commands)
     end
 
     --- Run complete_files and collect (path|dir, kind, is_fuzzy) tuples.
@@ -39,6 +40,7 @@ describe("completion matcher", function()
     after_each(function()
         FilesCache.list = orig_list
         CommandsCache.list = orig_commands_list
+        CommandsCache.invalidate()
         -- Config is read at call time (G20); specs that flip a completion knob
         -- must not leak it into the next example.
         require("pi.config").setup({})
@@ -251,7 +253,55 @@ describe("completion matcher", function()
                 { "help", false },
                 { "compact", false },
                 { "skill:deploy-helper", false },
+                { "loop", false },
             }, run_commands(""))
+        end)
+
+        it("prefix-matches local loop even when the backend has no loop", function()
+            with_commands({})
+            assert.same({ { "loop", false } }, run_commands("l"))
+        end)
+
+        it("fuzzy-matches local loop", function()
+            with_commands({})
+            assert.same({ { "loop", true } }, run_commands("lp"))
+        end)
+
+        it("dedupes local loop in favor of the backend entry", function()
+            with_commands({
+                { name = "loop", description = "backend loop", source = "extension" },
+            })
+            local function run_detailed(prefix)
+                local out = {}
+                Matcher.complete_commands(prefix, function(cmd, is_fuzzy)
+                    out[#out + 1] = {
+                        name = cmd.name,
+                        description = cmd.description,
+                        source = cmd.source,
+                        is_fuzzy = is_fuzzy,
+                    }
+                    return { name = cmd.name }
+                end)
+                return out
+            end
+            for _, prefix in ipairs({ "", "l" }) do
+                assert.same({
+                    {
+                        name = "loop",
+                        description = "backend loop",
+                        source = "extension",
+                        is_fuzzy = false,
+                    },
+                }, run_detailed(prefix))
+            end
+            assert.same({
+                {
+                    name = "loop",
+                    description = "backend loop",
+                    source = "extension",
+                    is_fuzzy = true,
+                },
+            }, run_detailed("lp"))
         end)
 
         it("prefix matches on name and skill short name, case-insensitive", function()
@@ -273,6 +323,40 @@ describe("completion matcher", function()
                 { "help", false },
                 { "skill:deploy-helper", true },
             }, run_commands("he"))
+        end)
+    end)
+
+    describe("CommandsCache.match", function()
+        it("includes the built-in local loop command", function()
+            with_commands({})
+            assert.same({
+                {
+                    name = "loop",
+                    description = "Repeat a prompt on an interval",
+                    source = "local",
+                },
+            }, CommandsCache.match("loop"))
+        end)
+
+        it("matches local commands case-insensitively", function()
+            with_commands({})
+            local matches = CommandsCache.match("LO")
+            assert.are.equal(1, #matches)
+            assert.are.equal("loop", matches[1].name)
+            assert.are.equal("local", matches[1].source)
+            assert.are.equal("Repeat a prompt on an interval", matches[1].description)
+        end)
+
+        it("dedupes loop when the backend also defines it", function()
+            with_commands({
+                { name = "loop", description = "backend loop", source = "extension" },
+            })
+            local expected = {
+                { name = "loop", description = "backend loop", source = "extension" },
+            }
+            assert.same(expected, CommandsCache.match("loop"))
+            assert.same(expected, CommandsCache.match("LO"))
+            assert.same(expected, CommandsCache.match(""))
         end)
     end)
 end)

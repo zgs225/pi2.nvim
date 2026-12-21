@@ -304,6 +304,25 @@ local function set_defaults()
     -- Preview float: the command/metadata header lines stay dim so the output
     -- tail below them reads as the content.
     vim.api.nvim_set_hl(0, "PiTasksPreviewMeta", { default = true, link = "Comment" })
+    -- Timed loops: statusline summary, history loop-message label and the Loops
+    -- panel rows/preview. Running/active maps to the info hue, paused to warn,
+    -- failures to error; the current-row and float-title groups mirror the
+    -- tasks panel so both panels read alike.
+    vim.api.nvim_set_hl(0, "PiLoopStatus", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopStatusPaused", { default = true, link = "DiagnosticWarn" })
+    vim.api.nvim_set_hl(0, "PiLoopMessageLabel", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopsListRunning", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopsListWaiting", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopsListPaused", { default = true, link = "DiagnosticWarn" })
+    vim.api.nvim_set_hl(0, "PiLoopsListFailure", { default = true, link = "DiagnosticError" })
+    vim.api.nvim_set_hl(0, "PiLoopsListDotDim", { default = true, link = "Comment" })
+    if cursorline.bg then
+        vim.api.nvim_set_hl(0, "PiLoopsListCurrent", { default = true, bg = cursorline.bg, bold = true })
+    else
+        vim.api.nvim_set_hl(0, "PiLoopsListCurrent", { default = true, bold = true })
+    end
+    vim.api.nvim_set_hl(0, "PiLoopsListFloatTitle", { default = true, fg = title.fg, bold = true })
+    vim.api.nvim_set_hl(0, "PiLoopsPreviewMeta", { default = true, link = "Comment" })
     vim.api.nvim_set_hl(0, "PiDiffReviewFile", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiDiffReviewHint", { default = true, fg = comment.fg, italic = true })
     vim.api.nvim_set_hl(0, "PiDiffReviewWorktree", { default = true, fg = title.fg, bold = true, italic = true })

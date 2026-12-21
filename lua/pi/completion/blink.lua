@@ -39,6 +39,7 @@ local source_kinds = {
     extension = vim.lsp.protocol.CompletionItemKind.Event,
     prompt = vim.lsp.protocol.CompletionItemKind.Snippet,
     skill = vim.lsp.protocol.CompletionItemKind.Module,
+    ["local"] = vim.lsp.protocol.CompletionItemKind.Keyword,
 }
 
 local source = {}

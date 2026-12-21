@@ -7,6 +7,7 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | Group | Role |
 | --- | --- |
 | `PiUserMessageLabel` | Inline label in front of a user message |
+| `PiLoopMessageLabel` | Tag in front of a user message submitted by a timed loop (`  ↻ loop <id> · #<iteration>`; glyph from `labels.loop_message`) |
 | `PiUserBody` | Body text of user messages |
 | `PiAgentResponseLabel` | Inline label in front of an agent response |
 | `PiDebugLabel` | Inline label for debug entries |
@@ -165,6 +166,8 @@ Inspect what a block actually uses with `:Inspect` over the coloured text, or li
 | `PiStatusLineAttention` | Attention component highlight |
 | `PiStatusLineWarning` | `warn`-threshold highlight for `context` / `cost` components |
 | `PiStatusLineError` | `error`-threshold highlight for `context` / `cost` components |
+| `PiLoopStatus` | Statusline `loop` component while any loop is running or waiting |
+| `PiLoopStatusPaused` | Statusline `loop` component when every loop is paused (`⏸ N paused`) |
 | `PiThinkingOff` | Statusline thinking indicator: `off` level |
 | `PiThinkingMinimal` | Statusline thinking indicator: `minimal` level |
 | `PiThinkingLow` | Statusline thinking indicator: `low` level |
@@ -185,7 +188,7 @@ The dashboard reuses `PiToolHeader` for its section headers, `Comment` for dimme
 
 ## Side panels
 
-The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions` — rendered by `lua/pi/ui/panel_header.lua`).
+The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`, `:PiLoop` — rendered by `lua/pi/ui/panel_header.lua`).
 
 | Group | Role |
 | --- | --- |
@@ -223,6 +226,19 @@ The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`
 | `PiTasksListDotDim` | Dim phase of the running dot's blink, and the `id · status · duration` subtitle (links to `Comment`) |
 | `PiTasksListFloatTitle` | Float title for the tasks panel window |
 | `PiTasksPreviewMeta` | Dimmed metadata header of the preview float (command line stays Normal; the id/status/duration/output-path lines; links to `Comment`) |
+
+## Loops panel
+
+| Group | Role |
+| --- | --- |
+| `PiLoopsListRunning` | Status dot of a running loop row (animated) |
+| `PiLoopsListWaiting` | Status dot of a waiting/scheduled loop row |
+| `PiLoopsListPaused` | Status dot of a paused loop row |
+| `PiLoopsListFailure` | Failure marker / failure reason on a loop with consecutive error turns |
+| `PiLoopsListDotDim` | Dim phase of blinking dots and subdued secondary text in the Loops panel |
+| `PiLoopsListCurrent` | Window-local current-row marker under the status dot in the Loops panel |
+| `PiLoopsListFloatTitle` | Float title for the Loops panel window |
+| `PiLoopsPreviewMeta` | Dimmed metadata header of the loop preview float (`p` in the Loops panel) |
 
 ## Sub-session viewer
 

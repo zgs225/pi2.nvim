@@ -989,23 +989,27 @@ end
 ---@field tasks boolean
 ---@field todo boolean
 ---@field compactions boolean
+---@field loops boolean
 
 --- Which tab-level panels are open for this chat's tab.
 ---@return pi.ChatUiPanels
 function Chat:ui_snapshot()
     local tab = self._tab or vim.api.nvim_get_current_tabpage()
+    local Loops = package.loaded["pi.ui.loops"]
+    local loops_open = type(Loops) == "table" and type(Loops.win) == "function" and Loops.win(tab) ~= nil
     return {
         sessions = require("pi.ui.sessions").win(tab) ~= nil,
         tasks = require("pi.ui.tasks").win(tab) ~= nil,
         todo = require("pi.todo").win(tab) ~= nil,
         compactions = require("pi.ui.compactions").win(tab) ~= nil,
+        loops = loops_open == true,
     }
 end
 
 ---@param snap pi.ChatUiPanels
 ---@return boolean
 local function any_panel(snap)
-    return snap.sessions or snap.tasks or snap.todo or snap.compactions
+    return snap.sessions or snap.tasks or snap.todo or snap.compactions or snap.loops
 end
 
 --- Whether any part of this tab's π UI is on screen: the chat windows or one
@@ -1041,6 +1045,9 @@ function Chat:_restore_ui_panels()
     if snap.compactions then
         require("pi.ui.compactions").open()
     end
+    if snap.loops then
+        require("pi.ui.loops").open()
+    end
 end
 
 --- Show the whole π UI for this chat: the chat windows plus the panels that
@@ -1069,6 +1076,10 @@ function Chat:hide_ui()
     require("pi.ui.tasks").close_tab(tab)
     require("pi.todo").close_tab(tab)
     require("pi.ui.compactions").close_tab(tab)
+    local Loops = package.loaded["pi.ui.loops"]
+    if type(Loops) == "table" and type(Loops.close_tab) == "function" then
+        Loops.close_tab(tab)
+    end
     self:hide()
 end
 
@@ -1785,6 +1796,21 @@ function Chat:_send_message(queue_type)
         return
     end
 
+    -- `/loop ...` is handled locally (start / list / status / pause / resume /
+    -- run / stop timed loops). Like the other local commands, only the prompt
+    -- text is cleared; attachments are left untouched.
+    local trimmed = vim.trim(text)
+    if trimmed == "/loop" or trimmed:match("^/loop%s") then
+        self._prompt:clear_text()
+        local session = require("pi.sessions.manager").get()
+        if session then
+            require("pi.loop").handle_slash(session, trimmed)
+        else
+            Notify.warn("No active session")
+        end
+        return
+    end
+
     if text == "" and self._attachments:count() == 0 then
         return
     end
@@ -2054,6 +2080,50 @@ end
 ---@param image_count? integer
 function Chat:add_user_message(msg, timestamp, image_count)
     self._history:add_user_message(msg, timestamp, image_count)
+end
+
+--- Submit a loop-triggered prompt without touching the prompt buffer,
+--- attachments or vision state (only called when the session is idle).
+---@param text string
+---@param meta { loop_id: string, iteration: integer }
+---@param cb? fun(res: pi.RpcEvent)
+---@return boolean sent
+function Chat:submit_loop_prompt(text, meta, cb)
+    if not self._agent or type(self._agent.send) ~= "function" then
+        return false
+    end
+    local expanded = Mentions.expand(text, self._cwd)
+    self._history:add_user_message(text, nil, nil, nil, {
+        id = meta.loop_id,
+        iteration = meta.iteration,
+    })
+    ---@type pi.RpcCommand
+    local cmd = { type = "prompt", message = expanded }
+    local called = false
+    local sent = self._agent.send(cmd, function(res)
+        vim.schedule(function()
+            if called then
+                return
+            end
+            called = true
+            if cb then
+                cb(res)
+            end
+        end)
+    end)
+    return sent ~= false
+end
+
+--- Push the current loop summary to the statusline; `nil` clears it.
+---@param summary pi.LoopSummary?
+function Chat:set_loop_summary(summary)
+    if not self._prompt or type(self._prompt.statusline) ~= "function" then
+        return
+    end
+    local statusline = self._prompt:statusline()
+    if statusline then
+        statusline:set_loop_summary(summary)
+    end
 end
 
 --- Render a vision description block (replay path).

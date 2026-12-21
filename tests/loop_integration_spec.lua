@@ -1,0 +1,454 @@
+-- Integration tests for the timed-loop feature wiring:
+-- config defaults/highlights, statusline component, Chat submit/history label,
+-- `/loop` local interception, open_with_chat and the public pi.loop_* API.
+-- Hermetic: fake agents/sessions and temp paths only.
+
+local Config = require("pi.config")
+local Highlights = require("pi.ui.highlights")
+local Loop = require("pi.loop")
+local Loops = require("pi.ui.loops")
+local Sidebar = require("pi.ui.sidebar")
+local Layout = require("pi.ui.chat.layout")
+local StatusLine = require("pi.ui.chat.statusline")
+local Chat = require("pi.ui.chat")
+
+local TAB = 2401
+local ns = vim.api.nvim_create_namespace("pi-statusline")
+
+local function pump(ms)
+    vim.wait(ms or 60)
+end
+
+local function wait_for(pred, message)
+    local ok = vim.wait(2000, pred, 5)
+    assert.is_true(ok, message or "condition not met")
+end
+
+local function buffer_text(buf)
+    return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+end
+
+local function teardown_chat(chat)
+    pcall(vim.api.nvim_buf_delete, chat._history:buf(), { force = true })
+    pcall(vim.api.nvim_buf_delete, chat._prompt:buf(), { force = true })
+    pcall(vim.api.nvim_buf_delete, chat._attachments:buf(), { force = true })
+end
+
+local function fake_agent(sent, send_result)
+    return {
+        send = function(cmd, cb)
+            sent[#sent + 1] = { cmd = cmd, cb = cb }
+            if send_result == false then
+                return false
+            end
+            return true
+        end,
+    }
+end
+
+local function fake_session(opts)
+    opts = opts or {}
+    local session = {
+        _detached_busy = opts.busy == true,
+        rpc = {
+            is_running = function()
+                return opts.rpc_running ~= false
+            end,
+        },
+        submits = 0,
+        summaries = {},
+    }
+    session.chat = {
+        is_streaming = function()
+            return false
+        end,
+        is_compacting = function()
+            return false
+        end,
+        is_retrying = function()
+            return false
+        end,
+        set_loop_summary = function(_, summary)
+            session.summaries[#session.summaries + 1] = summary
+        end,
+        submit_loop_prompt = function(_, text, meta)
+            session.submits = session.submits + 1
+            session.last_submit = { text = text, meta = meta }
+            return true
+        end,
+    }
+    return session
+end
+
+describe("loop integration", function()
+    local saved_loop_cfg
+
+    before_each(function()
+        saved_loop_cfg = vim.deepcopy(Config.options.loop)
+        Loop._reset()
+    end)
+
+    after_each(function()
+        Loop._reset()
+        Config.options.loop = saved_loop_cfg
+    end)
+
+    describe("config defaults and highlights", function()
+        it("ships loop config, label, statusline slot and panel defaults", function()
+            local cfg = Config.options.loop
+            assert.is_table(cfg)
+            assert.are.equal(600000, cfg.default_interval_ms)
+            assert.are.equal(3, cfg.max_consecutive_failures)
+            assert.are.same({
+                position = "right",
+                width = 0.2,
+                height = 0.35,
+                order = 1,
+                auto_open = true,
+                open_with_chat = false,
+            }, cfg.panel)
+            assert.are.equal("↻", Config.options.labels.loop_message)
+            local left = Config.options.statusline.layout.left
+            local loop_index, queue_index, compaction_index
+            for i, item in ipairs(left) do
+                if item == "loop" then
+                    loop_index = i
+                elseif item == "queue" then
+                    queue_index = i
+                elseif item == "compaction" then
+                    compaction_index = i
+                end
+            end
+            assert.is_not_nil(loop_index)
+            assert.is_true(loop_index > queue_index)
+            assert.is_true(loop_index < compaction_index)
+        end)
+
+        it("defines all frozen loop highlight groups", function()
+            Highlights.setup()
+            local groups = {
+                "PiLoopStatus",
+                "PiLoopStatusPaused",
+                "PiLoopMessageLabel",
+                "PiLoopsListRunning",
+                "PiLoopsListWaiting",
+                "PiLoopsListPaused",
+                "PiLoopsListFailure",
+                "PiLoopsListDotDim",
+                "PiLoopsListCurrent",
+                "PiLoopsListFloatTitle",
+                "PiLoopsPreviewMeta",
+            }
+            for _, name in ipairs(groups) do
+                assert.are.equal(1, vim.fn.hlexists(name), "missing highlight group " .. name)
+            end
+        end)
+    end)
+
+    describe("statusline loop component", function()
+        local buf
+        local sl
+        local saved_statusline
+
+        local function status_row()
+            local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+            assert.are.equal(1, #marks, "expected one statusline extmark")
+            local virt_lines = marks[1][4].virt_lines
+            assert.is_table(virt_lines)
+            local text = ""
+            for _, chunk in ipairs(virt_lines[#virt_lines]) do
+                text = text .. chunk[1]
+            end
+            return text
+        end
+
+        before_each(function()
+            saved_statusline = Config.options.statusline
+            buf = vim.api.nvim_create_buf(false, true)
+            vim.api.nvim_win_set_buf(0, buf)
+            sl = StatusLine.new(buf, TAB, function()
+                return 0
+            end)
+        end)
+
+        after_each(function()
+            Config.options.statusline = saved_statusline
+            pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        end)
+
+        it("shows the summary for running, waiting/paused and all-paused loops", function()
+            assert.is_nil(status_row():find("↻", 1, true))
+            assert.is_nil(status_row():find("⏸", 1, true))
+
+            sl:set_loop_summary({ total = 2, waiting = 1, running = 1, paused = 0 })
+            local text = status_row()
+            assert.is_truthy(text:find("↻ 2 active · running", 1, true))
+
+            sl:set_loop_summary({ total = 2, waiting = 1, running = 0, paused = 1 })
+            text = status_row()
+            assert.is_truthy(text:find("↻ 2 active · 1 paused", 1, true))
+
+            sl:set_loop_summary({ total = 2, waiting = 0, running = 0, paused = 2 })
+            text = status_row()
+            assert.is_truthy(text:find("⏸ 2 paused", 1, true))
+
+            sl:set_loop_summary(nil)
+            text = status_row()
+            assert.is_nil(text:find("↻", 1, true))
+            assert.is_nil(text:find("⏸", 1, true))
+        end)
+
+        it("uses the configured labels.loop_message glyph", function()
+            local saved = Config.options.labels.loop_message
+            Config.options.labels.loop_message = "L"
+            sl:set_loop_summary({ total = 1, waiting = 1, running = 0, paused = 0 })
+            assert.is_truthy(status_row():find("L 1 active", 1, true))
+            Config.options.labels.loop_message = saved
+        end)
+    end)
+
+    describe("Chat loop submission and history label", function()
+        local chat
+        local sent
+
+        before_each(function()
+            sent = {}
+            chat = Chat.new(TAB, "side", fake_agent(sent))
+            vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "keep my draft" })
+        end)
+
+        after_each(function()
+            teardown_chat(chat)
+        end)
+
+        it("submits a prompt without touching the draft or attachments and tags the history message", function()
+            local got
+            local result = chat:submit_loop_prompt(
+                "check deploy",
+                { loop_id = "ab12cd34", iteration = 2 },
+                function(res)
+                    got = res
+                end
+            )
+            assert.is_true(result)
+            assert.are.equal(1, #sent)
+            assert.are.equal("prompt", sent[1].cmd.type)
+            assert.are.equal("check deploy", sent[1].cmd.message)
+            assert.are.equal("keep my draft", chat._prompt:text())
+            assert.are.equal(0, chat._attachments:count())
+
+            wait_for(function()
+                return buffer_text(chat._history:buf()):find("check deploy", 1, true) ~= nil
+            end, "loop user message was not rendered")
+            local text = buffer_text(chat._history:buf())
+            assert.is_truthy(text:find("loop ab12cd34 · #2", 1, true), "missing loop tag in history")
+
+            sent[1].cb({ success = true, data = { disposition = "started" } })
+            wait_for(function()
+                return got ~= nil
+            end, "loop submission callback did not run")
+            assert.are.equal("started", got.data.disposition)
+        end)
+
+        it("returns false when the agent cannot send", function()
+            teardown_chat(chat)
+            sent = {}
+            chat = Chat.new(TAB, "side", fake_agent(sent, false))
+            local called = false
+            local ok = chat:submit_loop_prompt("check", { loop_id = "deadbeef", iteration = 1 }, function()
+                called = true
+            end)
+            assert.is_false(ok)
+            assert.is_false(called)
+        end)
+
+        it("pushes loop summary to the prompt statusline", function()
+            local captured = "unset"
+            chat._prompt.statusline = function()
+                return {
+                    set_loop_summary = function(_, summary)
+                        captured = summary
+                    end,
+                }
+            end
+            local summary = { total = 1, waiting = 1, running = 0, paused = 0 }
+            chat:set_loop_summary(summary)
+            assert.are.same(summary, captured)
+            chat:set_loop_summary(nil)
+            assert.is_nil(captured)
+        end)
+    end)
+
+    describe("/loop local interception", function()
+        local chat
+        local sent
+        local saved_manager, saved_loop
+        local captured
+
+        before_each(function()
+            sent = {}
+            chat = Chat.new(TAB, "side", fake_agent(sent))
+            saved_manager = package.loaded["pi.sessions.manager"]
+            saved_loop = package.loaded["pi.loop"]
+            captured = {}
+            local fake = fake_session()
+            package.loaded["pi.sessions.manager"] = {
+                get = function()
+                    return fake
+                end,
+                get_for_tab = function()
+                    return fake
+                end,
+                list_all = function()
+                    return {}
+                end,
+                list = function()
+                    return {}
+                end,
+            }
+            package.loaded["pi.loop"] = {
+                handle_slash = function(session, text)
+                    captured[#captured + 1] = { session = session, text = text }
+                    return true
+                end,
+            }
+        end)
+
+        after_each(function()
+            package.loaded["pi.sessions.manager"] = saved_manager
+            package.loaded["pi.loop"] = saved_loop
+            teardown_chat(chat)
+        end)
+
+        it("intercepts /loop locally, clears the prompt and never sends a prompt", function()
+            vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "  /loop 5m check" })
+            chat:_send_message(nil)
+            pump()
+            assert.are.equal("", chat._prompt:text())
+            assert.are.equal(0, #sent)
+            assert.are.equal(1, #captured)
+            assert.are.equal("/loop 5m check", captured[1].text)
+            assert.is_not_nil(captured[1].session)
+        end)
+
+        it("still sends a prompt that merely starts with /loopx", function()
+            vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "/loopx check" })
+            chat:_send_message(nil)
+            pump()
+            assert.are.equal(1, #sent)
+            assert.are.equal("prompt", sent[1].cmd.type)
+            assert.are.equal("/loopx check", sent[1].cmd.message)
+            assert.are.equal(0, #captured)
+        end)
+    end)
+
+    describe("open_with_chat wiring", function()
+        local saved_tasks, saved_todo, saved_loop
+
+        before_each(function()
+            saved_tasks = Config.options.tasks_panel.open_with_chat
+            saved_todo = Config.options.todo.panel.open_with_chat
+            saved_loop = Config.options.loop.panel.open_with_chat
+            Config.options.tasks_panel.open_with_chat = false
+            Config.options.todo.panel.open_with_chat = false
+            Loops._reset()
+            Sidebar._reset()
+        end)
+
+        after_each(function()
+            Loops._reset()
+            Sidebar._reset()
+            Config.options.tasks_panel.open_with_chat = saved_tasks
+            Config.options.todo.panel.open_with_chat = saved_todo
+            Config.options.loop.panel.open_with_chat = saved_loop
+        end)
+
+        it("opens the Loops panel only when loop.panel.open_with_chat is enabled", function()
+            Config.options.loop.panel.open_with_chat = false
+            assert.is_false(Layout._open_with_chat_panels())
+            assert.is_nil(Loops.win(vim.api.nvim_get_current_tabpage()))
+
+            Config.options.loop.panel.open_with_chat = true
+            assert.is_true(Layout._open_with_chat_panels())
+            local win = Loops.win(vim.api.nvim_get_current_tabpage())
+            assert.is_not_nil(win)
+            assert.is_true(Layout._open_with_chat_panels())
+            assert.are.equal(win, Loops.win(vim.api.nvim_get_current_tabpage()))
+        end)
+    end)
+
+    describe("public pi.loop_* API", function()
+        local Pi
+        local saved_manager, saved_panel
+        local current_session
+        local panel_toggle_calls
+
+        before_each(function()
+            Pi = require("pi")
+            saved_manager = package.loaded["pi.sessions.manager"]
+            saved_panel = package.loaded["pi.ui.loops"]
+            current_session = fake_session({ busy = true })
+            package.loaded["pi.sessions.manager"] = {
+                get = function()
+                    return current_session
+                end,
+                get_for_tab = function()
+                    return current_session
+                end,
+            }
+            panel_toggle_calls = 0
+            package.loaded["pi.ui.loops"] = {
+                toggle = function()
+                    panel_toggle_calls = panel_toggle_calls + 1
+                end,
+            }
+        end)
+
+        after_each(function()
+            package.loaded["pi.sessions.manager"] = saved_manager
+            package.loaded["pi.ui.loops"] = saved_panel
+        end)
+
+        it("wraps start/list/status/pause/resume/run/stop and panel toggle", function()
+            local id, err = Pi.loop_start({ prompt = "check", interval = "5m" })
+            assert.is_nil(err)
+            assert.is_truthy(id:match("^%x%x%x%x%x%x%x%x$"))
+            assert.are.equal(1, #Pi.loop_list())
+
+            local one = Pi.loop_status(id)
+            assert.are.equal(id, one.id)
+            assert.are.equal("waiting", one.state)
+            local all = Pi.loop_status()
+            assert.are.equal(id, all.id)
+
+            assert.is_true(Pi.loop_pause(id))
+            assert.are.equal("paused", Pi.loop_status(id).state)
+            assert.is_true(Pi.loop_resume(id))
+            assert.are.equal("waiting", Pi.loop_status(id).state)
+            assert.is_true(Pi.loop_run(id))
+            assert.is_true(Pi.loop_stop(id))
+            assert.are.equal(0, #Pi.loop_list())
+            assert.is_nil(Pi.loop_status())
+
+            Pi.loops()
+            assert.are.equal(1, panel_toggle_calls)
+        end)
+
+        it("returns explicit errors and empty list without an active session", function()
+            current_session = nil
+            local id, err = Pi.loop_start({ prompt = "check" })
+            assert.is_nil(id)
+            assert.are.equal("No active session", err)
+            assert.are.same({}, Pi.loop_list())
+            local status, status_err = Pi.loop_status()
+            assert.is_nil(status)
+            assert.are.equal("No active session", status_err)
+            local ok, pause_err = Pi.loop_pause()
+            assert.is_nil(ok)
+            assert.are.equal("No active session", pause_err)
+            local stop, stop_err = Pi.loop_stop()
+            assert.is_nil(stop)
+            assert.are.equal("No active session", stop_err)
+        end)
+    end)
+end)
