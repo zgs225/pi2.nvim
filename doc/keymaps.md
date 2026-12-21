@@ -51,6 +51,7 @@ What π² does bind on its own:
 - The [sessions overview](sessions.md#sessions-overview-pisessions) keys inside the list, including `x` to close the sub-session under the cursor, the session's π tab, or every π tab of a worktree group (each scope asks first unless its `sessions_list.confirm_close_*` switch is off), `n` for a fresh session in the row's checkout and `N` to open the row's main checkout or pick/create one of its worktrees (both insert the new tab next to that checkout's worktree group instead of at the end of the tabline), and `S` to reorder the tabline into the list's order (same as `:PiSessionsSync`).
 - The [background tasks](#background-tasks-panel-pitasks) panel keys inside the list.
 - The [compactions timeline](#compactions-panel-picompactions) keys inside the list.
+- The [Loops panel](#loops-panel-piloop) keys inside the list.
 
 ## Background tasks panel (`:PiTasks`)
 
@@ -83,6 +84,24 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 | `r` | Request a new compaction with this one's focus instructions |
 | `q` | Close the panel |
 | `?` | Toggle a help overlay listing these keys |
+
+## Loops panel (`:PiLoop`)
+
+`:PiLoop` with no arguments toggles the Loops panel for the current tab's session (see [Usage → The Loops panel](usage.md#the-loops-panel)). All mappings are **buffer-local** on the shared list buffer (filetype `pi-loops`):
+
+| Key | Action |
+| --- | --- |
+| `<CR>`, `o` | Return to this loop's session chat |
+| `a`, `i` | Return to chat and type at the prompt's end |
+| `<Space>` | Pause / resume the loop under the cursor |
+| `e` | Run the loop under the cursor once now |
+| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
+| `x` | Stop the loop under the cursor (confirms first; the current round continues) |
+| `R` | Refresh the list |
+| `q` | Close the panel |
+| `?` | Toggle the help overlay |
+
+The read-only preview float (filetype `pi-loops-preview`) carries buffer-local `p` and `q` mappings that close it.
 
 ## Ask float
 
@@ -140,6 +159,8 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-todo` | The [`:PiTodo` panel](usage.md#the-pitodo-panel) list |
 | `pi-tasks` | The [background tasks](#background-tasks-panel-pitasks) panel (`:PiTasks`) |
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
+| `pi-loops` | The [Loops panel](#loops-panel-piloop) list (`:PiLoop`) |
+| `pi-loops-preview` | The read-only loop details preview float (`p` in the Loops panel) |
 | `pi-diff-review` | The `:PiDiff` session diff review file list (left area of the panel) |
 
 ## Recommended extras

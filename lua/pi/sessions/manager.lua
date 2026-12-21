@@ -694,6 +694,27 @@ local function notify_loop_settled(session, info)
     end)
 end
 
+--- Tell the loop core that a session-level busy state (compaction/retry)
+--- ended, when it is already loaded. Deferred one tick so a loop core that
+--- starts a due round from this callback does not re-enter event routing.
+---@param session pi.Session
+local function notify_loop_idle(session)
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) ~= "table" or type(Loop.on_session_idle) ~= "function" then
+        return
+    end
+    vim.schedule(function()
+        local current = package.loaded["pi.loop"]
+        if type(current) ~= "table" or type(current.on_session_idle) ~= "function" then
+            return
+        end
+        local ok, err = pcall(current.on_session_idle, session)
+        if not ok then
+            Notify.warn("loop idle handling failed: " .. tostring(err))
+        end
+    end)
+end
+
 --- Bind a tab's chat UI to a session process. Detaches any prior bindings on
 --- either side without stopping RPC processes.
 ---@param session pi.Session
@@ -1911,6 +1932,7 @@ function M.handle_event(session, msg)
         warn_budget_once(session, push_budget(session))
         warn_thrash(session)
         notify_terminal_status()
+        notify_loop_idle(session)
     elseif t == "auto_retry_start" then
         session._detached_retrying = true
         mark_run_start(session)
@@ -1941,6 +1963,7 @@ function M.handle_event(session, msg)
             end
         end
         notify_terminal_status()
+        notify_loop_idle(session)
     elseif t == "summarization_retry_scheduled" then
         -- Transient error while generating a compaction or branch summary.
         -- Compaction retries are already covered by the ongoing compaction
@@ -2195,6 +2218,7 @@ finish_compaction_rebuild = function(session, flush_queue, will_retry)
         for _, queued_msg in ipairs(queued) do
             M.handle_event(session, queued_msg)
         end
+        notify_loop_idle(session)
         return
     end
     chat:set_compacting(false)
@@ -2214,6 +2238,7 @@ finish_compaction_rebuild = function(session, flush_queue, will_retry)
         end
         M.handle_event(session, queued_msg)
     end
+    notify_loop_idle(session)
 end
 
 ---@param session pi.Session
@@ -3369,17 +3394,37 @@ end
 ---@param session pi.Session
 ---@return boolean active
 ---@return string? what "working"|"compacting"|"retrying"
-local function run_in_flight(session)
+function M.is_run_in_flight(session)
+    if type(session) ~= "table" then
+        return false, nil
+    end
     local chat = session.chat
     if chat then
-        if chat.is_compacting and chat:is_compacting() then
+        if type(chat.is_compacting) == "function" then
+            if chat:is_compacting() then
+                return true, "compacting"
+            end
+        elseif session._detached_compacting then
             return true, "compacting"
         end
-        if chat.is_retrying and chat:is_retrying() then
+        if type(chat.is_retrying) == "function" then
+            if chat:is_retrying() then
+                return true, "retrying"
+            end
+        elseif session._detached_retrying then
             return true, "retrying"
         end
-        if chat.is_streaming and chat:is_streaming() then
-            return true, "working"
+        if type(chat.is_streaming) == "function" then
+            if chat:is_streaming() then
+                return true, "working"
+            end
+        end
+    else
+        if session._detached_compacting then
+            return true, "compacting"
+        end
+        if session._detached_retrying then
+            return true, "retrying"
         end
     end
     if session._detached_busy then
@@ -3417,7 +3462,7 @@ local function open_resume_target(session_path, opts, new_tab, resume)
         do_open_resume_target(session_path, opts, new_tab, resume)
         return
     end
-    local active, what = run_in_flight(current)
+    local active, what = M.is_run_in_flight(current)
     if not active then
         do_open_resume_target(session_path, opts, new_tab, resume)
         return

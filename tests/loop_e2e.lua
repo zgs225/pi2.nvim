@@ -154,6 +154,15 @@ local ok_body, err = pcall(function()
         )
     end
 
+    ---@return string
+    local function panel_text()
+        local win = Loops.win(tab)
+        if not win or not vim.api.nvim_win_is_valid(win) then
+            return ""
+        end
+        return buffer_text(vim.api.nvim_win_get_buf(win))
+    end
+
     -- Complete the first RPC response and settle through the real manager hook.
     callbacks[1]({ success = true, data = { disposition = "started" } })
     vim.wait(50)
@@ -172,6 +181,30 @@ local ok_body, err = pcall(function()
         "next due is interval after settle",
         waiting.next_due_at == clock + 300000,
         ("got=%s want=%s"):format(tostring(waiting.next_due_at), tostring(clock + 300000))
+    )
+    check(
+        "panel row uses the injected loop clock (next in 5m)",
+        wait_until(function()
+            return panel_text():find("next in 5m", 1, true) ~= nil
+        end),
+        "panel=" .. panel_text()
+    )
+    check(
+        "panel row does not report the waiting loop as due now",
+        panel_text():find("due now", 1, true) == nil,
+        "panel=" .. panel_text()
+    )
+
+    -- Advance the injected clock without sleeping: the panel countdown must
+    -- follow the same clock the core loop uses.
+    clock = clock + 60000
+    Loops.request_refresh(tab)
+    check(
+        "panel countdown follows the injected clock after advance",
+        wait_until(function()
+            return panel_text():find("next in 4m", 1, true) ~= nil
+        end),
+        "panel=" .. panel_text()
     )
 
     -- Advance the injected clock to the due time and start round 2.

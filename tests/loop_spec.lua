@@ -7,8 +7,13 @@ local DAY_MS = 86400000
 local MIN_MS = 60000
 local now = 1000000
 
+local uv = vim.uv or vim.loop
 local original_notify = package.loaded["pi.notify"]
 local original_loops_ui = package.loaded["pi.ui.loops"]
+local original_manager
+local manager_stubbed = false
+local original_new_timer
+local new_timer_stubbed = false
 local notify_log = {}
 local panel_events = {}
 
@@ -33,9 +38,100 @@ local function install_stubs()
     }
 end
 
+local function restore_manager_stub()
+    if manager_stubbed then
+        package.loaded["pi.sessions.manager"] = original_manager
+        manager_stubbed = false
+        original_manager = nil
+    end
+end
+
+local function restore_timer_stub()
+    if new_timer_stubbed then
+        uv.new_timer = original_new_timer
+        new_timer_stubbed = false
+        original_new_timer = nil
+    end
+end
+
 local function restore_stubs()
     package.loaded["pi.notify"] = original_notify
     package.loaded["pi.ui.loops"] = original_loops_ui
+    restore_manager_stub()
+    restore_timer_stub()
+end
+
+local function stub_manager(manager)
+    if not manager_stubbed then
+        original_manager = package.loaded["pi.sessions.manager"]
+        manager_stubbed = true
+    end
+    package.loaded["pi.sessions.manager"] = manager
+end
+
+local function stub_new_timer(factory)
+    if not new_timer_stubbed then
+        original_new_timer = uv.new_timer
+        new_timer_stubbed = true
+    end
+    uv.new_timer = factory
+end
+
+local function make_fake_timer(opts)
+    opts = opts or {}
+    local timer = {
+        starts = {},
+        stop_calls = 0,
+        close_calls = 0,
+        closed = false,
+    }
+    function timer:start(delay, repeat_ms, cb)
+        if opts.start_error then
+            error(opts.start_error)
+        end
+        self.starts[#self.starts + 1] = { delay = delay, repeat_ms = repeat_ms, cb = cb }
+    end
+    function timer:stop()
+        self.stop_calls = self.stop_calls + 1
+    end
+    function timer:is_closing()
+        return self.closed
+    end
+    function timer:close()
+        self.close_calls = self.close_calls + 1
+        self.closed = true
+    end
+    return timer
+end
+
+local function is_valid_utf8(text)
+    local i, n = 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        local len
+        if b < 0x80 then
+            len = 1
+        elseif b >= 0xc2 and b <= 0xdf then
+            len = 2
+        elseif b >= 0xe0 and b <= 0xef then
+            len = 3
+        elseif b >= 0xf0 and b <= 0xf4 then
+            len = 4
+        else
+            return false
+        end
+        if i + len - 1 > n then
+            return false
+        end
+        for j = i + 1, i + len - 1 do
+            local c = text:byte(j)
+            if c < 0x80 or c > 0xbf then
+                return false
+            end
+        end
+        i = i + len
+    end
+    return true
 end
 
 local function make_session(opts)
@@ -765,6 +861,210 @@ describe("pi.loop", function()
             session._detached_busy = false
             Loop._tick(now + 10)
             assert.are.equal(1, #session.submissions)
+        end)
+    end)
+
+    describe("event-driven scheduling and robustness", function()
+        it("uses a 30s low-frequency fallback timer while the session is busy", function()
+            local fake = make_fake_timer()
+            stub_new_timer(function()
+                return fake
+            end)
+            local session = make_session({ busy = true })
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal("waiting", loop.state)
+            assert.are.equal(1, #fake.starts)
+            assert.are.equal(30000, fake.starts[1].delay)
+            assert.is_true(fake.starts[1].delay >= 30000)
+            assert.are_not.equal(1000, fake.starts[1].delay)
+
+            -- _reset must stop/close the fake timer without error.
+            Loop._reset()
+            assert.are.equal(1, fake.close_calls)
+        end)
+
+        it("timer callbacks process their own session from the current clock", function()
+            local fake = make_fake_timer()
+            stub_new_timer(function()
+                return fake
+            end)
+            local session = make_session()
+            local loop = start(session, { interval = "1m" })
+            respond(session.submissions[1])
+            settle(session)
+            assert.is_true(#fake.starts >= 1)
+            local armed = fake.starts[#fake.starts]
+            assert.are.equal(60000, armed.delay)
+            assert.is_function(armed.cb)
+
+            set_now(now + 60000)
+            armed.cb()
+            vim.wait(50, function()
+                return #session.submissions >= 2
+            end)
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal(loop.id, session.submissions[2].meta.loop_id)
+        end)
+
+        it("on_session_idle starts a due loop without _tick and does not catch up extra rounds", function()
+            local session = make_session({ busy = true })
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal(0, #session.submissions)
+            advance(5 * 60000)
+            session._detached_busy = false
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+            assert.are.equal(1, Loop.status(session, loop.id).iterations)
+
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #session.submissions, "active run blocks another idle trigger")
+
+            respond(session.submissions[1])
+            settle(session)
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal(now + 60000, Loop.status(session, loop.id).next_due_at)
+        end)
+
+        it("is_idle delegates to manager.is_run_in_flight when available", function()
+            local session = make_session()
+            local busy = true
+            local calls = 0
+            stub_manager({
+                is_run_in_flight = function(s)
+                    calls = calls + 1
+                    assert.are.equal(session, s)
+                    if busy then
+                        return true, "working"
+                    end
+                    return false, nil
+                end,
+            })
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal(0, #session.submissions)
+            assert.are.equal("waiting", Loop.status(session, loop.id).state)
+            assert.is_true(calls >= 1)
+
+            busy = false
+            advance(60000)
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+        end)
+
+        it("falls back to chat and detached probes when the manager probe fails", function()
+            stub_manager({
+                is_run_in_flight = function()
+                    error("manager probe failed")
+                end,
+            })
+            local session = make_session()
+            session._detached_compacting = true
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal(0, #session.submissions)
+            session._detached_compacting = false
+            advance(60000)
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+        end)
+
+        it("notifies an error when timer creation fails and recovers once available", function()
+            stub_new_timer(function()
+                error("timer factory down")
+            end)
+            local session = make_session({ busy = true })
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal("waiting", loop.state)
+            assert.is_true(has_notification("timer creation failed", "error"))
+
+            restore_timer_stub()
+            local working = make_fake_timer()
+            stub_new_timer(function()
+                return working
+            end)
+            advance(1000)
+            Loop._tick()
+            assert.are.equal(0, #session.submissions)
+            assert.are.equal(1, #working.starts)
+            assert.are.equal(30000, working.starts[1].delay)
+
+            session._detached_busy = false
+            advance(60000)
+            Loop._tick()
+            assert.are.equal(1, #session.submissions)
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+        end)
+
+        it("notifies an error when timer.start throws and recovers with a fresh timer", function()
+            local failing = make_fake_timer({ start_error = "timer start exploded" })
+            stub_new_timer(function()
+                return failing
+            end)
+            local session = make_session({ busy = true })
+            local loop = start(session, { interval = "1m" })
+            assert.are.equal("waiting", loop.state)
+            assert.is_true(has_notification("timer start failed", "error"))
+            assert.is_true(failing.closed)
+
+            restore_timer_stub()
+            local working = make_fake_timer()
+            stub_new_timer(function()
+                return working
+            end)
+            advance(1000)
+            Loop._tick()
+            assert.are.equal(0, #session.submissions)
+            assert.are.equal(1, #working.starts)
+            assert.are.equal(30000, working.starts[1].delay)
+        end)
+
+        it("truncates long Chinese/emoji prompts by display width in list and status notifications", function()
+            local session = make_session({ busy = true })
+            local prompt = string.rep("中文🚀", 30)
+            local loop = start(session, { prompt = prompt, interval = "5m" })
+            assert.are.equal(0, #session.submissions)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            local list_msg
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    list_msg = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(list_msg)
+            assert.is_true(is_valid_utf8(list_msg))
+            assert.is_truthy(list_msg:find("…", 1, true))
+            local list_prompt = list_msg:match(" every 5m (.*)$")
+            assert.is_not_nil(list_prompt)
+            assert.is_true(vim.fn.strdisplaywidth(list_prompt) <= 80)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            local status_msg
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    status_msg = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(status_msg)
+            assert.is_true(is_valid_utf8(status_msg))
+            assert.is_truthy(status_msg:find("…", 1, true))
+            local status_prompt = status_msg:match(" prompt=(.-) next_due_at=")
+            assert.is_not_nil(status_prompt)
+            assert.is_true(vim.fn.strdisplaywidth(status_prompt) <= 120)
+        end)
+
+        it("now_ms reflects the injected clock and returns a number without one", function()
+            set_now(123456)
+            assert.are.equal(123456, Loop.now_ms())
+            Loop._set_clock(nil)
+            local value = Loop.now_ms()
+            assert.are.equal("number", type(value))
+            assert.is_true(value == math.floor(value))
         end)
     end)
 end)

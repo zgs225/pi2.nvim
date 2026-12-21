@@ -77,14 +77,17 @@ A session owns its tab, and the three columns fill it:
   switches to `panels.prompt.bash_title` (`bash`) while the prompt starts with `!`.
 - **Side columns** exist only while at least one panel holds them; a closing panel gives its width
   back to the chat column. Each panel picks its column with `position` (`sessions_list.position`,
-  `todo.panel.position`, `tasks_panel.position`); `"top"` / `"bottom"` are legacy rows, not columns.
-- **Stacking order** inside a column is `order`: `sessions_list.order = 1`, `todo.panel.order = 2`,
-  `tasks_panel.order = 3`, `compaction.panel.order = 4`. Lower sits first (the top of a left/right
-  column), which is why the plan sits *above* the background tasks on the right.
+  `todo.panel.position`, `tasks_panel.position`, `loop.panel.position`); `"top"` / `"bottom"` are
+  legacy rows, not columns.
+- **Stacking order** inside a column is `order`: `sessions_list.order = 1`, `loop.panel.order = 1`,
+  `todo.panel.order = 2`, `tasks_panel.order = 3`, `compaction.panel.order = 4`. Lower sits first
+  (the top of a left/right column), which is why the plan sits *above* the background tasks on the
+  right.
 - **Column width** is owned by the first panel of that column in stacking order: the left column is
-  `sessions_list.width` (`0.2`), the right one is `todo.panel.width` (`0.2`) because the todo panel
-  comes first there. `0.55 + 0.2 + 0.2 = 0.95` leaves room for separators and winbars. Column height
-  is shared among its panels proportionally; `todo.panel.height` (`0.5`) is the todo panel's share.
+  `sessions_list.width` (`0.2`), the right one is `todo.panel.width` (`0.2`), or `loop.panel.width`
+  (`0.2`) when the Loops panel is on top, because the first panel of a column owns it.
+  `0.55 + 0.2 + 0.2 = 0.95` leaves room for separators and winbars. Column height is shared among
+  its panels proportionally; `todo.panel.height` (`0.5`) is the todo panel's share.
 
 There is no editor column beside them: the tab belongs to the agent while it is open (see
 [Where the chat opens](#taking-over-the-tab-fulltab)), and the buffer the tab held comes back when
@@ -111,10 +114,10 @@ deliberate, and the answer is never to shrink the agent. Code comes to you when 
 
 ## Panels
 
-All four panels are toggled by their command and share one rule: `:PiToggleChat` hides and
+All five panels are toggled by their command and share one rule: `:PiToggleChat` hides and
 re-shows the chat *and* the panels that were open, and reopening is per panel — a panel you closed
 stays closed. Each panel is a window on a shared buffer with a stable filetype (`pi-sessions`,
-`pi-todo`, `pi-tasks`, `pi-compactions`) that your own `FileType` autocmds can target.
+`pi-todo`, `pi-tasks`, `pi-compactions`, `pi-loops`) that your own `FileType` autocmds can target.
 
 ### Sessions (`:PiSessions`)
 
@@ -178,6 +181,36 @@ compaction, `y` copies it, `r` re-runs it with the same focus, `q` closes, `?` s
 opens as a float by default (`compaction.panel.mode = "float"`, 100 × 22); `mode = "side"` puts it
 in the right column at `compaction.panel.order = 4`.
 
+### Loops (`:PiLoop`)
+
+`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current
+tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per
+tab. The panel uses the shared side-panel header (`Loops · N active`, `N paused`, or both when
+mixed); when the tab has no session it shows `no session in this tab` with `open one from
+:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop 5m <prompt>`
+and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id,
+truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
+plus paused/failure reason when relevant. Preview metadata uses `PiLoopsPreviewMeta`.
+
+| Key | Action |
+| --- | --- |
+| `<CR>`, `o` | Return to this loop's session chat |
+| `a`, `i` | Return to chat and type at the prompt's end |
+| `<Space>` | Pause / resume the loop under the cursor |
+| `e` | Run the loop under the cursor once now |
+| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
+| `x` | Stop the loop under the cursor (confirms first; the current round continues) |
+| `R` | Refresh the list |
+| `q` | Close the panel |
+| `?` | Toggle the help overlay |
+
+All keys are buffer-local on the `pi-loops` list buffer. Options: `loop.panel.position` (`"right"`),
+`width` (`0.2`), `height` (`0.35`), `order` (`1`), `auto_open` (`true` — opens when the current
+tab's current session gets loops; an auto-opened panel closes when the last loop is removed unless
+focused), and `open_with_chat` (`false` — also open it together with the chat). See
+[Usage → The Loops panel](usage.md#the-loops-panel) and
+[Configuration → Layout and panels](configuration.md#layout-and-panels).
+
 ## Statusline
 
 The statusline is pinned to the bottom of the prompt buffer, in three groups:
@@ -186,13 +219,14 @@ literal separators (any other string), or custom component functions. A componen
 show is skipped **together with its separator**. The center group is centered and has priority: on
 a narrow window the left and right groups are truncated into what remains.
 
-The shipped groups are `left = { context, attention, queue, compaction }`, `center = { spinner }`,
+The shipped groups are `left = { context, attention, queue, loop, compaction }`, `center = { spinner }`,
 `right = { model, " · ", thinking }`, so a busy turn reads
 `63.9%/200k  ⏵ 1  󰏗 37k   ⠋ Working… 12s   deepseek-flash@cpa · max`.
 | Component | Config keys (`statusline.components.*`) | Shows |
 | --- | --- | --- |
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
 | `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
+| `loop` | — (glyph from `labels.loop_message`) | Active timed loops: hidden with no loops; any running loop `↻ N active · running`, otherwise waiting loops `↻ N active` plus ` · N paused` when paused loops exist, all paused `⏸ N paused`. Highlighted `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused; glyph from `labels.loop_message` (default `↻`). See [Usage → Loops](usage.md#loops) and [Usage → Statusline](usage.md#statusline) |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
 | `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status. When two or more tool calls are running concurrently it appends a `· N tools` suffix (`⠋ Working… 12s · 2 tools`); a single running tool is left unannotated. The suffix is pushed as soon as the running count changes, not on the next spinner tick |
 | `model` / `thinking` | `icon = false`, `provider = "ambiguous"`, `provider_aliases = { cliproxyapi = "cpa" }` / `icon = false`, `colored = true`, `levels.<level>.{icon,text,hl}` | Active model with the provider suffix attached under the default `provider = "ambiguous"` (`@<alias>`, e.g. `deepseek-flash@cpa`; `@<alias>:<host>` for endpoint ambiguity) — soft-dropped on narrow windows; `"always"` attaches `@<alias>` unconditionally and `"never"` hides it — and the active thinking level as a full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default |
@@ -488,7 +522,7 @@ require("pi").setup({
     render = { engine = "render-markdown" },
     statusline = {
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
         },

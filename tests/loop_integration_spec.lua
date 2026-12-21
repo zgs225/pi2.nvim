@@ -11,6 +11,7 @@ local Sidebar = require("pi.ui.sidebar")
 local Layout = require("pi.ui.chat.layout")
 local StatusLine = require("pi.ui.chat.statusline")
 local Chat = require("pi.ui.chat")
+local Manager = require("pi.sessions.manager")
 
 local TAB = 2401
 local ns = vim.api.nvim_create_namespace("pi-statusline")
@@ -449,6 +450,200 @@ describe("loop integration", function()
             local stop, stop_err = Pi.loop_stop()
             assert.is_nil(stop)
             assert.are.equal("No active session", stop_err)
+        end)
+    end)
+
+    describe("manager run-in-flight probe and idle handoff", function()
+        local CompactionSettings
+        local saved_compaction_resolve
+        local saved_sessions_ui
+        local saved_terminal_status
+
+        before_each(function()
+            saved_terminal_status = package.loaded["pi.terminal_status"]
+            package.loaded["pi.terminal_status"] = {
+                schedule = function() end,
+                on_run_start = function() end,
+                on_run_settle = function() end,
+            }
+            saved_sessions_ui = package.loaded["pi.ui.sessions"]
+            package.loaded["pi.ui.sessions"] = {
+                request_refresh = function() end,
+                mark_error = function() end,
+            }
+            CompactionSettings = require("pi.compaction.settings")
+            saved_compaction_resolve = CompactionSettings.resolve
+            CompactionSettings.resolve = function()
+                return { reserve = 16384, keep = 20000, enabled = true, source = "settings" }
+            end
+        end)
+
+        after_each(function()
+            if CompactionSettings and saved_compaction_resolve then
+                CompactionSettings.resolve = saved_compaction_resolve
+            end
+            package.loaded["pi.ui.sessions"] = saved_sessions_ui
+            package.loaded["pi.terminal_status"] = saved_terminal_status
+        end)
+
+        ---@param flags table
+        ---@return table
+        local function fake_chat(flags)
+            return {
+                is_streaming = function()
+                    return flags.streaming == true
+                end,
+                is_compacting = function()
+                    return flags.compacting == true
+                end,
+                is_retrying = function()
+                    return flags.retrying == true
+                end,
+            }
+        end
+
+        ---@param fields? table
+        ---@return table session
+        ---@return table[] submitted
+        local function make_loop_session(fields)
+            local submitted = {}
+            local session = {
+                id = "fake-loop-session",
+                rpc = {
+                    is_running = function()
+                        return true
+                    end,
+                },
+                chat = {
+                    set_retrying = function() end,
+                    set_compacting = function() end,
+                    set_status = function() end,
+                    active_verb = function()
+                        return nil
+                    end,
+                    flush_compaction_queue = function() end,
+                    submit_loop_prompt = function(_, text, meta)
+                        submitted[#submitted + 1] = { text = text, meta = meta }
+                        return true
+                    end,
+                },
+            }
+            for key, value in pairs(fields or {}) do
+                session[key] = value
+            end
+            return session, submitted
+        end
+
+        it("classifies chat compacting, retrying and streaming as busy with the matching what", function()
+            local active, what = Manager.is_run_in_flight({
+                chat = fake_chat({ compacting = true, retrying = true, streaming = true }),
+            })
+            assert.is_true(active)
+            assert.are.equal("compacting", what)
+
+            active, what = Manager.is_run_in_flight({
+                chat = fake_chat({ retrying = true, streaming = true }),
+            })
+            assert.is_true(active)
+            assert.are.equal("retrying", what)
+
+            active, what = Manager.is_run_in_flight({ chat = fake_chat({ streaming = true }) })
+            assert.is_true(active)
+            assert.are.equal("working", what)
+
+            active, what = Manager.is_run_in_flight({ chat = fake_chat({}) })
+            assert.is_false(active)
+            assert.is_nil(what)
+        end)
+
+        it("falls back to detached flags when chat is nil or lacks the probe methods", function()
+            local cases = {
+                { field = "_detached_compacting", what = "compacting" },
+                { field = "_detached_retrying", what = "retrying" },
+                { field = "_detached_busy", what = "working" },
+            }
+            for _, case in ipairs(cases) do
+                local nil_chat = { [case.field] = true }
+                local active, what = Manager.is_run_in_flight(nil_chat)
+                assert.is_true(active, case.field .. " with chat=nil must be busy")
+                assert.are.equal(case.what, what)
+
+                local partial_chat = { chat = {}, [case.field] = true }
+                active, what = Manager.is_run_in_flight(partial_chat)
+                assert.is_true(active, case.field .. " with a method-less chat must be busy")
+                assert.are.equal(case.what, what)
+            end
+
+            local active, what = Manager.is_run_in_flight({
+                chat = fake_chat({}),
+                _detached_busy = true,
+            })
+            assert.is_true(active)
+            assert.are.equal("working", what)
+        end)
+
+        it("reports idle when nothing is in flight", function()
+            local active, what = Manager.is_run_in_flight({})
+            assert.is_false(active)
+            assert.is_nil(what)
+            active, what = Manager.is_run_in_flight({ chat = {} })
+            assert.is_false(active)
+            assert.is_nil(what)
+            active, what = Manager.is_run_in_flight(false)
+            assert.is_false(active)
+            assert.is_nil(what)
+        end)
+
+        it("starts a due loop from manager auto_retry_end without a timer tick", function()
+            local clock = 1000000
+            Loop._set_clock(function()
+                return clock
+            end)
+            local session, submitted = make_loop_session({ _detached_retrying = true })
+            local loop = assert(Loop.start(session, { prompt = "retry loop", interval = "1m" }))
+            assert.are.equal("waiting", Loop.status(session, loop.id).state)
+            assert.are.equal(0, #submitted)
+
+            clock = clock + 60000
+            Manager.handle_event(session, { type = "auto_retry_end", success = true, attempt = 1 })
+            assert.is_false(session._detached_retrying)
+            assert.are.equal(0, #submitted, "on_session_idle must be scheduled, not re-entrant")
+            assert.is_true(
+                vim.wait(1000, function()
+                    return #submitted == 1
+                end, 5),
+                "scheduled on_session_idle did not start the due loop"
+            )
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+            assert.are.equal("retry loop", submitted[1].text)
+            assert.are.equal(loop.id, submitted[1].meta.loop_id)
+            assert.are.equal(1, submitted[1].meta.iteration)
+        end)
+
+        it("starts a due loop from manager compaction_end without a timer tick", function()
+            local clock = 2000000
+            Loop._set_clock(function()
+                return clock
+            end)
+            local session, submitted = make_loop_session({ _detached_compacting = true })
+            local loop = assert(Loop.start(session, { prompt = "compaction loop", interval = "1m" }))
+            assert.are.equal("waiting", Loop.status(session, loop.id).state)
+            assert.are.equal(0, #submitted)
+
+            clock = clock + 120000
+            Manager.handle_event(session, { type = "compaction_end", reason = "threshold" })
+            assert.is_false(session._detached_compacting)
+            assert.are.equal(0, #submitted, "on_session_idle must be scheduled, not re-entrant")
+            assert.is_true(
+                vim.wait(1000, function()
+                    return #submitted == 1
+                end, 5),
+                "scheduled on_session_idle did not start the due loop"
+            )
+            assert.are.equal("running", Loop.status(session, loop.id).state)
+            assert.are.equal("compaction loop", submitted[1].text)
+            assert.are.equal(loop.id, submitted[1].meta.loop_id)
+            assert.are.equal(1, submitted[1].meta.iteration)
         end)
     end)
 end)

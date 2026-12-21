@@ -11,6 +11,8 @@ local Sidebar = require("pi.ui.sidebar")
 
 -- Stub session manager + core before the panel is required (the panel itself
 -- lazy-requires both, but specs should never reach the real implementations).
+local saved_manager = package.loaded["pi.sessions.manager"]
+local saved_loop = package.loaded["pi.loop"]
 local sessions_by_tab = {}
 local manager_stub = {
     get_for_tab = function(tab)
@@ -20,6 +22,17 @@ local manager_stub = {
 local loops_by_session = {}
 local api_calls = {}
 local core_stub = {}
+local now = 0
+
+local function install_stubs()
+    package.loaded["pi.sessions.manager"] = manager_stub
+    package.loaded["pi.loop"] = core_stub
+end
+
+local function restore_stubs()
+    package.loaded["pi.sessions.manager"] = saved_manager
+    package.loaded["pi.loop"] = saved_loop
+end
 
 local function find_loop(session, id)
     for _, loop in ipairs(loops_by_session[session] or {}) do
@@ -32,6 +45,9 @@ end
 
 --- Install the default stub core methods (each test starts from these).
 local function install_core_defaults()
+    core_stub.now_ms = function()
+        return now
+    end
     core_stub.list = function(session)
         return loops_by_session[session] or {}
     end
@@ -48,7 +64,7 @@ local function install_core_defaults()
         local loop = find_loop(session, id)
         if loop then
             loop.state = "waiting"
-            loop.next_due_at = vim.uv.now()
+            loop.next_due_at = now
         end
         return loop
     end
@@ -69,8 +85,8 @@ local function install_core_defaults()
     end
 end
 
-package.loaded["pi.sessions.manager"] = manager_stub
-package.loaded["pi.loop"] = core_stub
+install_stubs()
+install_core_defaults()
 local Panel = require("pi.ui.loops")
 
 ---@type [string, string][] expected help table (the contract's exact lines)
@@ -89,6 +105,10 @@ local EXPECTED_HELP = {
 describe("loops panel", function()
     local original_loop_config = Config.options.loop
     local original_confirm = vim.fn.confirm
+    local original_notify = vim.notify
+    local original_set_lines = vim.api.nvim_buf_set_lines
+    local original_new_timer = vim.uv.new_timer
+    local original_win_get_width = vim.api.nvim_win_get_width
 
     ---@type pi.TabId
     local tab
@@ -96,7 +116,6 @@ describe("loops panel", function()
     local session
     ---@type any[]
     local chat_calls = {}
-    local now = 0
 
     ---@param id string?
     ---@return table
@@ -211,7 +230,13 @@ describe("loops panel", function()
 
     before_each(function()
         Panel._reset()
+        install_stubs()
+        install_core_defaults()
         vim.fn.confirm = original_confirm
+        vim.notify = original_notify
+        vim.api.nvim_buf_set_lines = original_set_lines
+        vim.uv.new_timer = original_new_timer
+        vim.api.nvim_win_get_width = original_win_get_width
         Config.options.loop = {
             default_interval_ms = 600000,
             max_consecutive_failures = 3,
@@ -224,19 +249,22 @@ describe("loops panel", function()
                 open_with_chat = false,
             },
         }
-        now = vim.uv.now()
+        now = 1000000
         tab = current_tab()
         session = new_session("sess-loops")
         sessions_by_tab = { [tab] = session }
         loops_by_session = {}
         api_calls = {}
         chat_calls = session._calls
-        install_core_defaults()
     end)
 
     after_each(function()
         Panel._reset()
         vim.fn.confirm = original_confirm
+        vim.notify = original_notify
+        vim.api.nvim_buf_set_lines = original_set_lines
+        vim.uv.new_timer = original_new_timer
+        vim.api.nvim_win_get_width = original_win_get_width
         Config.options.loop = original_loop_config
         sessions_by_tab = {}
         loops_by_session = {}
@@ -258,6 +286,7 @@ describe("loops panel", function()
                 break
             end
         end
+        restore_stubs()
     end)
 
     describe("rendering and empty state", function()
@@ -369,23 +398,49 @@ describe("loops panel", function()
             assert.is_true(hls_on_line(header + 3).PiLoopsListFailure)
             assert.is_true(hls_on_line(header + 2).PiLoopsListDotDim)
 
-            -- Only the running row gets the window-local current marker on its dot.
-            local matches = vim.api.nvim_win_call(panel_win(), function()
-                return vim.fn.getmatches()
-            end)
-            local marked_lines = {}
-            for _, m in ipairs(matches) do
-                if m.group == "PiLoopsListCurrent" then
-                    for _, pos in pairs(m) do
-                        if type(pos) == "table" then
-                            marked_lines[pos[1]] = true
-                        end
-                    end
+            -- Only the running row gets the PiLoopsListCurrent extmark on its dot.
+            local current_ns = vim.api.nvim_create_namespace("pi-loops-current")
+            local function current_marks_on(lnum)
+                return vim.api.nvim_buf_get_extmarks(
+                    panel_buf(),
+                    current_ns,
+                    { lnum - 1, 0 },
+                    { lnum - 1, -1 },
+                    { details = true }
+                )
+            end
+            local running_marks = current_marks_on(header + 1)
+            assert.equals(1, #running_marks)
+            assert.equals("PiLoopsListCurrent", running_marks[1][4].hl_group)
+            assert.is_true(running_marks[1][4].end_col > running_marks[1][3])
+            assert.equals(0, #current_marks_on(header + 2))
+            assert.equals(0, #current_marks_on(header + 3))
+            assert.equals(3, #Panel._rows())
+        end)
+
+        it("truncates UTF-8 and emoji summaries by display width with clamped chunks", function()
+            local row = {
+                loop = make_loop({
+                    id = "utf80001",
+                    prompt = string.rep("你好👩‍💻", 20),
+                    state = "running",
+                    last_started_at = now - 3000,
+                    next_due_at = nil,
+                }),
+            }
+            for _, width in ipairs({ 24, 42, 48, 60 }) do
+                local line, chunks = Panel.format_line(row, 0, width, now)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                assert.is_truthy(line:find("…", 1, true), "wide summary is truncated with an ellipsis")
+                for _, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
                 end
             end
-            assert.is_true(marked_lines[header + 1])
-            assert.is_nil(marked_lines[header + 2])
-            assert.equals(3, #Panel._rows())
         end)
 
         it("formats a row within the width budget and animates the spinner", function()
@@ -418,6 +473,37 @@ describe("loops panel", function()
             assert.equals("PiLoopsListFailure", Panel.dot_hl({ loop = failed }))
             local running = make_loop({ state = "running", consecutive_failures = 2 })
             assert.equals("PiLoopsListRunning", Panel.dot_hl({ loop = running }))
+        end)
+    end)
+
+    describe("buffer safety", function()
+        it("sets undolevels=-1 on the shared buffer", function()
+            Panel.open()
+            assert.equals(-1, vim.bo[panel_buf()].undolevels)
+        end)
+
+        it("restores modifiable and notifies when rendering fails", function()
+            loops_by_session[session] = { make_loop() }
+            Panel.open()
+            local b = panel_buf()
+            assert.is_false(vim.bo[b].modifiable)
+
+            local notified = {}
+            vim.notify = function(msg, level, opts)
+                notified[#notified + 1] = { msg = msg, level = level, opts = opts }
+            end
+            vim.api.nvim_buf_set_lines = function()
+                error("simulated set_lines failure")
+            end
+            local ok, err = pcall(Panel._render)
+            vim.api.nvim_buf_set_lines = original_set_lines
+            vim.notify = original_notify
+
+            assert.is_true(ok, tostring(err))
+            assert.is_false(vim.bo[b].modifiable)
+            assert.equals(1, #notified)
+            assert.equals(vim.log.levels.WARN, notified[1].level)
+            assert.is_truthy(notified[1].msg:find("Loops panel render failed", 1, true))
         end)
     end)
 
@@ -795,6 +881,107 @@ describe("loops panel", function()
             Panel.close_tab(999999)
         end)
 
+        it("renders each tab's own loops and keeps background changes off the shared buffer", function()
+            loops_by_session[session] = { make_loop({ id = "taba0001", prompt = "tab A prompt" }) }
+            Panel.open()
+            local tab_a = current_tab()
+            local win_a = panel_win()
+            assert.is_truthy(panel_text():find("tab A prompt", 1, true))
+
+            vim.cmd("tabnew")
+            local tab_b = current_tab()
+            local session_b = new_session("sess-tab-b")
+            sessions_by_tab[tab_b] = session_b
+            loops_by_session[session_b] = {
+                make_loop({ id = "tabb0001", prompt = "tab B prompt", next_due_at = now + 60000 }),
+            }
+            Panel.open()
+            local win_b = panel_win()
+            assert.is_not_nil(win_b)
+            assert.equals(vim.api.nvim_win_get_buf(win_a), vim.api.nvim_win_get_buf(win_b))
+            assert.is_truthy(panel_text():find("tab B prompt", 1, true))
+            assert.is_nil(panel_text():find("tab A prompt", 1, true))
+            assert.equals(1, #Panel._rows(tab_b))
+            assert.equals("tabb0001", Panel._rows(tab_b)[1].loop.id)
+
+            -- A change in background tab A must not overwrite shared buffer tab B.
+            loops_by_session[session] = { make_loop({ id = "taba0002", prompt = "tab A updated" }) }
+            Panel.on_loop_change(session)
+            vim.wait(200, function()
+                return false
+            end)
+            assert.is_truthy(panel_text():find("tab B prompt", 1, true))
+            assert.is_nil(panel_text():find("tab A updated", 1, true))
+            assert.equals("taba0001", Panel._rows(tab_a)[1].loop.id, "background rows wait for TabEnter")
+
+            -- Switching back refreshes the shared buffer from tab A's session.
+            vim.api.nvim_set_current_tabpage(tab_a)
+            assert.is_true(vim.wait(2000, function()
+                return panel_text():find("tab A updated", 1, true) ~= nil
+            end, 10))
+            assert.is_nil(panel_text():find("tab B prompt", 1, true))
+            assert.equals("taba0002", Panel._rows(tab_a)[1].loop.id)
+
+            -- Tab B's panel actions target tab B's session and loop.
+            vim.api.nvim_set_current_tabpage(tab_b)
+            assert.is_true(vim.wait(2000, function()
+                return panel_text():find("tab B prompt", 1, true) ~= nil
+            end, 10))
+            cursor_on_row(1)
+            press("e")
+            assert.equals(1, #api_calls)
+            assert.equals("run_now", api_calls[1].name)
+            assert.equals(session_b, api_calls[1].session)
+            assert.equals("tabb0001", api_calls[1].id)
+        end)
+
+        it("refreshes the current tab on TabEnter/VimResized and truncates to window width", function()
+            loops_by_session[session] = { make_loop({ id = "evt00001", prompt = "before event" }) }
+            Panel.open()
+            assert.is_truthy(panel_text():find("before event", 1, true))
+
+            loops_by_session[session] = {
+                make_loop({
+                    id = "evt00002",
+                    prompt = string.rep("宽字符", 30),
+                    state = "waiting",
+                    next_due_at = now + 300000,
+                }),
+            }
+            vim.api.nvim_exec_autocmds("TabEnter", { group = "PiLoopsPanel" })
+            assert.is_true(vim.wait(2000, function()
+                return panel_text():find("宽字符", 1, true) ~= nil
+            end, 10))
+
+            local win = panel_win()
+            local original_get_width = vim.api.nvim_win_get_width
+            local mocked_width = 120
+            vim.api.nvim_win_get_width = function(w)
+                if w == win then
+                    return mocked_width
+                end
+                return original_get_width(w)
+            end
+            vim.api.nvim_exec_autocmds("VimResized", { group = "PiLoopsPanel" })
+            local wide_ok = vim.wait(2000, function()
+                local lines = panel_lines()
+                local row_line = lines[Panel._header_lines() + 1]
+                return row_line ~= nil and vim.fn.strdisplaywidth(row_line) > 90
+            end, 10)
+            mocked_width = 90
+            vim.api.nvim_exec_autocmds("VimResized", { group = "PiLoopsPanel" })
+            local narrow_ok = vim.wait(2000, function()
+                local lines = panel_lines()
+                local row_line = lines[Panel._header_lines() + 1]
+                return row_line ~= nil
+                    and vim.fn.strdisplaywidth(row_line) <= 90
+                    and row_line:find("…", 1, true) ~= nil
+            end, 10)
+            vim.api.nvim_win_get_width = original_get_width
+            assert.is_true(wide_ok)
+            assert.is_true(narrow_ok)
+        end)
+
         it("toggles open and closed", function()
             Panel.toggle()
             assert.is_not_nil(panel_win())
@@ -886,6 +1073,47 @@ describe("loops panel", function()
             vim.api.nvim_win_close(win, true)
             assert.is_false(Panel._timer_active())
             assert.is_nil(Panel.win(current_tab()))
+        end)
+
+        it("notifies instead of throwing when uv.new_timer fails or returns nil", function()
+            for _, factory in ipairs({
+                function()
+                    error("timer boom")
+                end,
+                function()
+                    return nil
+                end,
+            }) do
+                Panel._reset()
+                loops_by_session[session] = { make_loop({ state = "waiting" }) }
+                local notified = {}
+                vim.notify = function(msg, level)
+                    notified[#notified + 1] = { msg = msg, level = level }
+                end
+                vim.uv.new_timer = factory
+                local ok, err = pcall(Panel.open)
+                vim.uv.new_timer = original_new_timer
+                vim.notify = original_notify
+
+                assert.is_true(ok, tostring(err))
+                assert.is_false(Panel._timer_active())
+                assert.is_true(#notified >= 1, "timer failure notifies")
+                local found = false
+                for _, item in ipairs(notified) do
+                    if item.level == vim.log.levels.ERROR and item.msg:find("timer", 1, true) then
+                        found = true
+                    end
+                end
+                assert.is_true(found, "timer failure reports an error notification")
+            end
+        end)
+
+        it("stops the timer on VimLeavePre", function()
+            loops_by_session[session] = { make_loop({ state = "waiting" }) }
+            Panel.open()
+            assert.is_true(Panel._timer_active())
+            vim.api.nvim_exec_autocmds("VimLeavePre", { group = "PiLoopsPanel" })
+            assert.is_false(Panel._timer_active())
         end)
     end)
 

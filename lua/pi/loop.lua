@@ -13,7 +13,7 @@ local DEFAULT_INTERVAL_MS = 600000
 local MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000
 local MAX_ACTIVE_LOOPS = 50
 local DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
-local RETRY_MS = 1000
+local BUSY_FALLBACK_MS = 30000
 
 local UNIT_MS = {
     s = 1000,
@@ -109,9 +109,6 @@ local listeners = {}
 
 ---@type { fn?: fun(): integer|nil }
 local clock = { fn = nil }
-
----@type integer
-local generation = 0
 
 ---@type fun(state: pi.LoopSessionState, session: pi.Session, now: integer)|nil
 local process_session = nil
@@ -436,15 +433,22 @@ local function is_idle(session)
     if session == nil then
         return false
     end
-    if session._detached_busy then
-        return false
-    end
     local rpc = session.rpc
     if not rpc or type(rpc.is_running) ~= "function" then
         return false
     end
     local ok, running = pcall(rpc.is_running, rpc)
     if not ok or not running then
+        return false
+    end
+    local Manager = package.loaded["pi.sessions.manager"]
+    if type(Manager) == "table" and type(Manager.is_run_in_flight) == "function" then
+        local probe_ok, active = pcall(Manager.is_run_in_flight, session)
+        if probe_ok then
+            return not active
+        end
+    end
+    if session._detached_busy or session._detached_compacting or session._detached_retrying then
         return false
     end
     local chat = session.chat
@@ -495,9 +499,30 @@ local function ensure_timer_policy(state)
     end
     if not state.timer then
         local ok, timer = pcall(uv.new_timer)
-        if ok and timer then
+        if not ok then
+            notify("error", "Loop timer creation failed: " .. tostring(timer))
+        elseif not timer then
+            notify("error", "Loop timer creation failed: uv.new_timer returned nil")
+        else
             state.timer = timer
         end
+    end
+end
+
+--- Process one session from a timer callback, guarded against stale handles.
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param epoch integer
+local function tick_state(state, session, epoch)
+    if not state or state._invalid or sessions[session] ~= state or state.epoch ~= epoch then
+        return
+    end
+    local now = current_ms()
+    if process_session then
+        process_session(state, session, now)
+    end
+    if commit then
+        commit(state, session, now)
     end
 end
 
@@ -542,19 +567,20 @@ arm_timer = function(state, now)
     end
     local delay = earliest - now
     if delay <= 0 then
-        delay = RETRY_MS
+        delay = BUSY_FALLBACK_MS
     end
     if delay < 1 then
         delay = 1
     end
-    pcall(timer.start, timer, delay, 0, function()
+    local ok, err = pcall(timer.start, timer, delay, 0, function()
         vim.schedule(function()
-            if state._invalid or sessions[session] ~= state or state.epoch ~= epoch then
-                return
-            end
-            M._tick()
+            tick_state(state, session, epoch)
         end)
     end)
+    if not ok then
+        notify("error", "Loop timer start failed: " .. tostring(err))
+        stop_and_close_timer(state)
+    end
 end
 
 commit = function(state, session, now)
@@ -1061,14 +1087,44 @@ local function format_duration(ms)
     return string.format("%.1fs", ms / 1000)
 end
 
+--- Length in bytes of the UTF-8 character starting at byte `b`.
+---@param b integer
+---@return integer
+local function utf8_char_len(b)
+    if b < 0x80 then
+        return 1
+    elseif b < 0xe0 then
+        return 2
+    elseif b < 0xf0 then
+        return 3
+    end
+    return 4
+end
+
+--- Truncate `text` to at most `max_width` display columns, appending `…`.
 ---@param text string
----@param max_chars integer
+---@param max_width integer
 ---@return string
-local function truncate_text(text, max_chars)
-    if #text <= max_chars then
+local function truncate_text(text, max_width)
+    if vim.fn.strdisplaywidth(text) <= max_width then
         return text
     end
-    return text:sub(1, math.max(1, max_chars - 1)) .. "…"
+    if max_width <= 1 then
+        return "…"
+    end
+    local target = max_width - 1
+    local acc, end_byte, i, n = 0, 0, 1, #text
+    while i <= n do
+        local len = utf8_char_len(text:byte(i))
+        local char_width = vim.fn.strdisplaywidth(text:sub(i, i + len - 1))
+        if acc + char_width > target then
+            break
+        end
+        acc = acc + char_width
+        end_byte = i + len - 1
+        i = i + len
+    end
+    return text:sub(1, end_byte) .. "…"
 end
 
 ---@param loop pi.Loop
@@ -1815,6 +1871,19 @@ function M.on_session_settled(session, info)
     commit(state, session, now)
 end
 
+--- Handle a session-level busy state ending (compaction/retry): start any due
+--- loop once the session is idle, without waiting for a timer poll.
+---@param session pi.Session
+function M.on_session_idle(session)
+    local state = get_state(session)
+    if not state or state._invalid or state.active_run then
+        return
+    end
+    local now = current_ms()
+    process_session(state, session, now)
+    commit(state, session, now)
+end
+
 --- Clear all loop state for a session (close/idle/restart/conversation switch).
 ---@param session pi.Session
 function M.clear_session(session)
@@ -1881,9 +1950,14 @@ function M._sync_ui(session)
     end
 end
 
+--- Current clock in milliseconds (injected test clock or monotonic uv.hrtime).
+---@return integer
+function M.now_ms()
+    return current_ms()
+end
+
 --- Test hook: reset all sessions/timers/listeners and restore the default clock.
 function M._reset()
-    generation = generation + 1
     local previous = sessions
     sessions = {}
     for _, state in pairs(previous) do

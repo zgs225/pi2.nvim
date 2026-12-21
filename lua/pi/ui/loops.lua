@@ -8,8 +8,10 @@
 --- row with the same 2-space indent. An empty list keeps the bare `Loops`
 --- title and shows the composed empty state instead of rows.
 --- The buffer is global and shared across tabs; each tab that opens the panel
---- gets its own window via `Workspace.claim_panel`, so a single redraw updates
---- every view at once. Window geometry and placement are per-tab.
+--- gets its own window via `Workspace.claim_panel`. The shared buffer reflects
+--- only the current tab: every tab keeps its own `rows_by_tab`, and
+--- TabEnter/VimResized re-render the tab being viewed. Window geometry and
+--- placement are per-tab.
 ---
 --- Rows come from `pi.loop.list(session)` for the current tab's session (see
 --- `pi.sessions.manager.get_for_tab`). The panel never owns loop state; core
@@ -29,6 +31,7 @@ local Ansi = require("pi.ui.chat.ansi")
 
 local ns = vim.api.nvim_create_namespace("pi-loops-list")
 local preview_ns = vim.api.nvim_create_namespace("pi-loops-preview")
+local current_ns = vim.api.nvim_create_namespace("pi-loops-current")
 
 local uv = vim.uv or vim.loop
 
@@ -61,8 +64,9 @@ local buf = nil
 ---@type table<pi.TabId, integer> list window per tab
 local wins = {}
 
----@type pi.LoopsRow[] rows of the last render (buffer line = index + HEADER_LINES)
-local rows = {}
+---@type table<pi.TabId, pi.LoopsRow[]> rows of the last render per tab
+--- (buffer line = index + HEADER_LINES)
+local rows_by_tab = {}
 
 ---@type boolean
 local refresh_scheduled = false
@@ -110,23 +114,20 @@ local EMPTY_NO_LOOPS = {
     hint = EMPTY_HINT,
 }
 
---- Frozen contract defaults used when config has not landed yet.
----@type pi.LoopPanelConfig
-local DEFAULT_PANEL = {
-    position = "right",
-    width = 0.2,
-    height = 0.35,
-    order = 1,
-    auto_open = true,
-    open_with_chat = false,
-}
-
---- Panel configuration with defensive defaults.
+--- Panel configuration read live; the authoritative defaults live in
+--- pi.config (G19). Only fields the panel actually uses are filled
+--- defensively when config has not landed yet.
 ---@return table
 local function panel_cfg()
     local loop = Config.options.loop
     local panel = type(loop) == "table" and type(loop.panel) == "table" and loop.panel or {}
-    return vim.tbl_deep_extend("keep", panel, DEFAULT_PANEL)
+    return vim.tbl_deep_extend("keep", panel, {
+        position = "right",
+        width = 0.2,
+        height = 0.35,
+        order = 1,
+        auto_open = true,
+    })
 end
 
 --- Resolve a panel width spec into cells: a column count when >= 1, a fraction
@@ -213,6 +214,20 @@ local function loop_api()
     return nil
 end
 
+--- Panel clock: prefer the core loop clock (which respects an injected test
+--- clock), falling back to the monotonic high-resolution timer.
+---@return number
+local function now_ms()
+    local Loop = loop_api()
+    if Loop and type(Loop.now_ms) == "function" then
+        local ok, value = pcall(Loop.now_ms)
+        if ok and type(value) == "number" then
+            return math.floor(value)
+        end
+    end
+    return math.floor(uv.hrtime() / 1e6)
+end
+
 ---@param session pi.Session?
 ---@return pi.Loop[]
 local function list_loops(session)
@@ -241,8 +256,16 @@ end
 local function notify(level, msg)
     local ok, Notify = pcall(require, "pi.notify")
     if ok and type(Notify) == "table" and type(Notify[level]) == "function" then
-        pcall(Notify[level], msg)
+        if pcall(Notify[level], msg) then
+            return
+        end
     end
+    local levels = {
+        info = vim.log.levels.INFO,
+        warn = vim.log.levels.WARN,
+        error = vim.log.levels.ERROR,
+    }
+    pcall(vim.notify, msg, levels[level] or vim.log.levels.INFO)
 end
 
 -- Row lookup ------------------------------------------------------------------
@@ -254,6 +277,7 @@ local function row_under_cursor()
     if not ok then
         return nil
     end
+    local rows = rows_by_tab[current_tab()] or {}
     return rows[cursor[1] - HEADER_LINES]
 end
 
@@ -360,19 +384,50 @@ local function format_meta(loop, now_ms)
     return table.concat(parts, " · ")
 end
 
+--- Truncate `text` to at most `max_width` display cells, appending an
+--- ellipsis when anything is dropped.
+---@param text string
+---@param max_width integer
+---@return string
+local function truncate_to_width(text, max_width)
+    if max_width <= 0 then
+        return ""
+    end
+    if vim.fn.strdisplaywidth(text) <= max_width then
+        return text
+    end
+    local budget = max_width - 1
+    if budget <= 0 then
+        return "…"
+    end
+    local out = {}
+    local used = 0
+    local len = vim.fn.strchars(text)
+    for i = 0, len - 1 do
+        local ch = vim.fn.strcharpart(text, i, 1)
+        local w = vim.fn.strdisplaywidth(ch)
+        if used + w > budget then
+            break
+        end
+        out[#out + 1] = ch
+        used = used + w
+    end
+    return table.concat(out) .. "…"
+end
+
 --- Format one loop row: status dot/spinner, loop id, truncated prompt summary
 --- and state metadata. Chunks are 0-based byte ranges relative to the
 --- un-indented line; the shared shell applies the 2-space indent.
 ---@param row pi.LoopsRow
 ---@param tick integer
 ---@param width integer? window display width (defaults to 80)
----@param now_ms integer? reference time (defaults to uv.now())
+---@param now integer? reference time (defaults to the panel clock)
 ---@return string line
 ---@return [integer, integer, string][] chunks
-function M.format_line(row, tick, width, now_ms)
+function M.format_line(row, tick, width, now)
     tick = tick or 0
     width = width or 80
-    now_ms = now_ms or uv.now()
+    now = tonumber(now) or now_ms()
     local loop = row and row.loop or row or {}
     local hl = loop_dot_hl(loop)
     local dot = loop_dot(loop)
@@ -383,34 +438,51 @@ function M.format_line(row, tick, width, now_ms)
     if summary == "" then
         summary = "(empty prompt)"
     end
-    local meta = format_meta(loop, now_ms)
+    local meta = format_meta(loop, now)
     local sep = " · "
     -- Budget for the prompt summary: width minus the row's 2-space indent
     -- and everything except the summary itself (id + both separators + meta).
     local fixed = prefix .. id .. sep .. sep .. meta
     local budget = width - 2 - vim.fn.strdisplaywidth(fixed)
-    if budget < 1 then
-        budget = 1
-    end
     if vim.fn.strdisplaywidth(summary) > budget then
-        summary = vim.fn.strcharpart(summary, 0, math.max(1, budget - 1)) .. "…"
+        summary = truncate_to_width(summary, budget)
     end
 
     local line = prefix .. id .. sep .. summary .. sep .. meta
+    local max_line_width = width - 2
+    if max_line_width <= 0 then
+        line = ""
+    elseif vim.fn.strdisplaywidth(line) > max_line_width then
+        -- The fixed fields alone can exceed a very narrow panel; keep the
+        -- width guarantee by truncating the whole row as a last resort.
+        line = truncate_to_width(line, max_line_width)
+    end
+    local line_len = #line
+
+    ---@param start_col integer
+    ---@param end_col integer
+    ---@param group string
+    ---@return [integer, integer, string]
+    local function chunk(start_col, end_col, group)
+        start_col = math.max(0, math.min(line_len, math.floor(start_col)))
+        end_col = math.max(start_col, math.min(line_len, math.floor(end_col)))
+        return { start_col, end_col, group }
+    end
+
     local chunks = {
-        { 0, #dot, hl },
+        chunk(0, #dot, hl),
     }
     if spinner then
-        chunks[#chunks + 1] = { #dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning" }
+        chunks[#chunks + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
     end
     local id_start = #prefix
     local id_end = id_start + #id
-    chunks[#chunks + 1] = { id_start, id_end, "PiLoopsListDotDim" }
+    chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
     local summary_start = id_end + #sep
     local summary_end = summary_start + #summary
-    chunks[#chunks + 1] = { summary_start, summary_end, "Normal" }
+    chunks[#chunks + 1] = chunk(summary_start, summary_end, "Normal")
     local meta_start = summary_end + #sep
-    chunks[#chunks + 1] = { meta_start, #line, hl }
+    chunks[#chunks + 1] = chunk(meta_start, #line, hl)
     return line, chunks
 end
 
@@ -451,10 +523,13 @@ local function any_win_visible()
     return false
 end
 
---- Whether any rendered row is running or waiting (spinner/countdown ticks).
+--- Whether any rendered row of `tab` is running or waiting (spinner/countdown
+--- ticks).
+---@param tab pi.TabId?
 ---@return boolean
-local function rows_need_tick()
-    for _, row in ipairs(rows) do
+local function rows_need_tick(tab)
+    tab = tab or current_tab()
+    for _, row in ipairs(rows_by_tab[tab] or {}) do
         local state = row.loop and row.loop.state
         if state == "running" or state == "waiting" then
             return true
@@ -463,39 +538,62 @@ local function rows_need_tick()
     return false
 end
 
+---@param t uv.uv_timer_t
+---@return boolean
+local function timer_is_closing(t)
+    if not t then
+        return true
+    end
+    local ok, closing = pcall(t.is_closing, t)
+    return not ok or closing == true
+end
+
 local function stop_timer()
-    if not timer then
+    local t = timer
+    timer = nil
+    if not t then
         return
     end
-    pcall(timer.stop, timer)
-    if not timer:is_closing() then
-        pcall(timer.close, timer)
+    pcall(t.stop, t)
+    if not timer_is_closing(t) then
+        pcall(t.close, t)
     end
-    timer = nil
 end
 
 -- Forward declaration: assigned after the close/auto-close helpers exist.
 local flush_pending_auto_close
 
---- Run the 1s animation/countdown timer only while a panel window is visible
---- and at least one row is running or waiting; stop it otherwise.
+--- Run the 1s animation/countdown timer only while the current tab's panel
+--- window is visible and at least one row is running or waiting; stop it
+--- otherwise.
 local function ensure_timer()
-    if not any_win_visible() or not rows_need_tick() then
+    local tab = current_tab()
+    if not win_for(tab) or not rows_need_tick(tab) then
         stop_timer()
         return
     end
-    if timer and not timer:is_closing() then
+    if timer and not timer_is_closing(timer) then
         return
     end
-    timer = assert(uv.new_timer())
-    timer:start(
+    if timer then
+        timer = nil
+    end
+    local ok_new, candidate = pcall(uv.new_timer)
+    if not ok_new or not candidate then
+        notify("error", "Loops panel timer unavailable: " .. tostring(candidate))
+        return
+    end
+    local ok_start, start_err = pcall(
+        candidate.start,
+        candidate,
         TIMER_MS,
         TIMER_MS,
         vim.schedule_wrap(function()
-            if not timer or timer:is_closing() then
+            if not timer or timer_is_closing(timer) then
                 return
             end
-            if not any_win_visible() or not rows_need_tick() then
+            local cur = current_tab()
+            if not win_for(cur) or not rows_need_tick(cur) then
                 stop_timer()
                 flush_pending_auto_close()
                 return
@@ -505,6 +603,14 @@ local function ensure_timer()
             flush_pending_auto_close()
         end)
     )
+    if not ok_start then
+        if not timer_is_closing(candidate) then
+            pcall(candidate.close, candidate)
+        end
+        notify("error", "Loops panel timer failed to start: " .. tostring(start_err))
+        return
+    end
+    timer = candidate
 end
 
 -- Help overlay (?) ------------------------------------------------------------
@@ -592,6 +698,7 @@ local function toggle_help(list_win)
         group = augroup,
         pattern = tostring(win),
         once = true,
+        desc = "pi: clear loops help float state",
         callback = function()
             help_wins[list_win] = nil
         end,
@@ -600,6 +707,7 @@ local function toggle_help(list_win)
         group = augroup,
         pattern = tostring(list_win),
         once = true,
+        desc = "pi: close loops help with list window",
         callback = function()
             close_help(list_win)
         end,
@@ -708,6 +816,7 @@ local function watch_list_win(list_win)
         group = augroup,
         pattern = tostring(list_win),
         once = true,
+        desc = "pi: close loops preview with list window",
         callback = function()
             watched_list_wins[list_win] = nil
             close_preview(list_win, false)
@@ -733,7 +842,7 @@ local function toggle_preview(list_win)
         return
     end
 
-    local lines, meta_lines = preview_content(loop, uv.now())
+    local lines, meta_lines = preview_content(loop, now_ms())
     local b = vim.api.nvim_create_buf(false, true)
     pcall(vim.api.nvim_buf_set_name, b, "pi://loops-preview/" .. tostring(loop.id or "loop"))
     vim.bo[b].buftype = "nofile"
@@ -792,6 +901,7 @@ local function toggle_preview(list_win)
         group = augroup,
         pattern = tostring(win),
         once = true,
+        desc = "pi: clear loops preview state",
         callback = function()
             local state = previews[list_win]
             if state and state.win == win then
@@ -824,12 +934,13 @@ end
 
 ---@return pi.Loop?, pi.Session?
 local function loop_under_cursor()
+    local tab = current_tab()
     local row = row_under_cursor()
     if not row or not row.loop then
         notify("info", "No loop on this line")
         return nil, nil
     end
-    local session = current_session()
+    local session = session_for_tab(tab)
     if not session then
         notify("warn", "No active session")
         return nil, nil
@@ -867,7 +978,7 @@ local function pause_or_resume_under_cursor()
     end
     local name = loop.state == "paused" and "resume" or "pause"
     if invoke_loop_action(name, session, loop) then
-        M.request_refresh()
+        M.request_refresh(current_tab())
     end
 end
 
@@ -878,7 +989,7 @@ local function run_action_under_cursor(name)
         return
     end
     if invoke_loop_action(name, session, loop) then
-        M.request_refresh()
+        M.request_refresh(current_tab())
     end
 end
 
@@ -893,11 +1004,32 @@ local function stop_under_cursor()
         return
     end
     if invoke_loop_action("stop", session, loop) then
-        M.request_refresh()
+        M.request_refresh(current_tab())
     end
 end
 
 -- Buffer & windows ------------------------------------------------------------
+
+--- Toggle `target`'s modifiable flag around `fn`, always restoring the
+--- original value; returns pcall-like `ok, err` without raising.
+---@param target integer
+---@param fn fun()
+---@return boolean ok
+---@return any err
+local function with_modifiable(target, fn)
+    local prev = vim.bo[target].modifiable
+    vim.bo[target].modifiable = true
+    local ok, err = xpcall(fn, function(e)
+        return e
+    end)
+    pcall(function()
+        vim.bo[target].modifiable = prev
+    end)
+    if not ok then
+        return false, err
+    end
+    return true
+end
 
 ---@return integer
 local function ensure_buf()
@@ -911,6 +1043,7 @@ local function ensure_buf()
     vim.bo[buf].swapfile = false
     vim.bo[buf].buflisted = false
     vim.bo[buf].filetype = "pi-loops"
+    vim.bo[buf].undolevels = -1
     vim.bo[buf].modifiable = false
 
     local map_opts = { buffer = buf, nowait = true }
@@ -1009,10 +1142,12 @@ local function open_panel(how)
         group = augroup,
         pattern = tostring(win),
         once = true,
+        desc = "pi: clear loops panel window state",
         callback = function()
             for open_tab, w in pairs(wins) do
                 if w == win then
                     wins[open_tab] = nil
+                    rows_by_tab[open_tab] = nil
                     auto_opened[open_tab] = nil
                     pending_auto_close[open_tab] = nil
                 end
@@ -1025,8 +1160,8 @@ local function open_panel(how)
         end,
     })
 
-    M._render()
-    if #rows > 0 and vim.api.nvim_win_is_valid(win) then
+    M._render(tab)
+    if #(rows_by_tab[tab] or {}) > 0 and vim.api.nvim_win_is_valid(win) then
         local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
         if ok and cursor[1] <= HEADER_LINES then
             pcall(vim.api.nvim_win_set_cursor, win, { HEADER_LINES + 1, 0 })
@@ -1050,6 +1185,7 @@ function M.close_tab(tab)
     tab = tab or current_tab()
     local win = win_for(tab)
     wins[tab] = nil
+    rows_by_tab[tab] = nil
     auto_opened[tab] = nil
     pending_auto_close[tab] = nil
     if win then
@@ -1144,51 +1280,73 @@ vim.api.nvim_create_autocmd({ "WinLeave", "WinClosed" }, {
     end,
 })
 
+vim.api.nvim_create_autocmd({ "TabEnter", "VimResized" }, {
+    group = augroup,
+    desc = "pi: refresh the loops panel for the entered or resized tab",
+    callback = function()
+        vim.schedule(function()
+            if not buf or not vim.api.nvim_buf_is_valid(buf) then
+                return
+            end
+            local tab = current_tab()
+            if win_for(tab) then
+                M._render(tab)
+            end
+            flush_pending_auto_close()
+        end)
+    end,
+})
+
+vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    desc = "pi: stop the loops panel timer on exit",
+    callback = function()
+        stop_timer()
+    end,
+})
+
 -- Rendering -------------------------------------------------------------------
 
----@type table<integer, integer> matchaddpos id per list window
-local current_matches = {}
-
---- Window-local marker under the status dot of the running loop row.
-local function refresh_current_markers()
-    for win, old_id in pairs(current_matches) do
-        if old_id and vim.api.nvim_win_is_valid(win) then
-            pcall(vim.fn.matchdelete, old_id, win)
-        end
-        current_matches[win] = nil
-    end
-
-    local positions = {}
-    for i, row in ipairs(rows) do
-        if row.loop and row.loop.state == "running" then
-            positions[#positions + 1] = { i + HEADER_LINES, row.marker_col or 3, row.marker_len or 1 }
-        end
-    end
-    if #positions == 0 then
+--- Mark the status dot of every running row with PiLoopsListCurrent in the
+--- dedicated `pi-loops-current` namespace.
+---@param rows pi.LoopsRow[]
+local function refresh_current_markers(rows)
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then
         return
     end
-
-    for _, win in pairs(wins) do
-        if win and vim.api.nvim_win_is_valid(win) then
-            local ok, id = pcall(vim.api.nvim_win_call, win, function()
-                return vim.fn.matchaddpos("PiLoopsListCurrent", positions, 20)
-            end)
-            if ok then
-                current_matches[win] = id
+    pcall(vim.api.nvim_buf_clear_namespace, buf, current_ns, 0, -1)
+    for i, row in ipairs(rows) do
+        if row.loop and row.loop.state == "running" then
+            local lnum = i + HEADER_LINES
+            local start_col = math.max(0, (row.marker_col or 3) - 1)
+            local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+            local end_col = math.min(#line, start_col + (row.marker_len or 1))
+            if end_col > start_col then
+                pcall(vim.api.nvim_buf_set_extmark, buf, current_ns, lnum - 1, start_col, {
+                    end_col = end_col,
+                    hl_group = "PiLoopsListCurrent",
+                    priority = 20,
+                })
             end
         end
     end
 end
 
---- Rebuild the shared buffer from the current tab session's live loop list.
-function M._render()
+--- Rebuild the shared buffer from `tab`'s session live loop list (defaults to
+--- the current tab so the shared buffer always reflects the tab being viewed).
+---@param tab? pi.TabId
+function M._render(tab)
     if not buf or not vim.api.nvim_buf_is_valid(buf) then
         return
     end
+    tab = tab or current_tab()
+    if not vim.api.nvim_tabpage_is_valid(tab) then
+        tab = current_tab()
+    end
 
-    local session = current_session()
+    local session = session_for_tab(tab)
     local list = list_loops(session)
-    rows = {}
+    local rows = {}
     local active, paused = 0, 0
     for _, loop in ipairs(list) do
         if type(loop) == "table" then
@@ -1200,6 +1358,7 @@ function M._render()
             end
         end
     end
+    rows_by_tab[tab] = rows
 
     local metric = nil
     if #rows > 0 then
@@ -1217,22 +1376,16 @@ function M._render()
         empty = session == nil and EMPTY_NO_SESSION or EMPTY_NO_LOOPS
     end
 
-    local width = 80
-    local empty_width = nil
-    for _, win in pairs(wins) do
-        if win and vim.api.nvim_win_is_valid(win) then
-            local win_width = vim.api.nvim_win_get_width(win)
-            width = math.max(width, win_width)
-            empty_width = math.max(empty_width or 0, win_width)
-        end
-    end
-    empty_width = empty_width or resolve_panel_width(panel_cfg().width)
+    local win = win_for(tab)
+    local win_width = win and vim.api.nvim_win_get_width(win) or resolve_panel_width(panel_cfg().width or 0.2)
+    local width = math.max(80, win_width)
+    local empty_width = math.max(1, win_width)
 
-    local now_ms = uv.now()
+    local now = now_ms()
     ---@type pi.PanelRow[]
     local row_specs = {}
     for i, row in ipairs(rows) do
-        local line, chunks = M.format_line(row, tick, width, now_ms)
+        local line, chunks = M.format_line(row, tick, width, now)
         row_specs[i] = { line = line, chunks = chunks }
     end
 
@@ -1242,20 +1395,6 @@ function M._render()
     )
     local lines = header.lines
     local line_chunks = header.chunks
-
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    for lnum, chunks in pairs(line_chunks) do
-        for _, chunk in ipairs(chunks) do
-            pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum - 1, chunk[1], {
-                end_col = chunk[2],
-                hl_group = chunk[3],
-                priority = 10,
-            })
-        end
-    end
-    vim.bo[buf].modifiable = false
 
     -- Marker column of each row's first chunk (the status dot after the
     -- panel shell's 2-space indent).
@@ -1267,34 +1406,55 @@ function M._render()
         end
     end
 
+    local ok, err = with_modifiable(buf, function()
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+        vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+        for lnum, chunks in pairs(line_chunks) do
+            for _, chunk in ipairs(chunks) do
+                pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum - 1, chunk[1], {
+                    end_col = chunk[2],
+                    hl_group = chunk[3],
+                    priority = 10,
+                })
+            end
+        end
+        refresh_current_markers(rows)
+    end)
+    if not ok then
+        notify("warn", "Loops panel render failed: " .. tostring(err))
+        return
+    end
+
     -- Keep cursors inside the (possibly shrunk) buffer.
-    for _, win in pairs(wins) do
-        if win and vim.api.nvim_win_is_valid(win) then
-            local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
-            if ok and cursor[1] > #lines then
-                pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #lines), 0 })
+    for _, tab_win in pairs(wins) do
+        if tab_win and vim.api.nvim_win_is_valid(tab_win) then
+            local cursor_ok, cursor = pcall(vim.api.nvim_win_get_cursor, tab_win)
+            if cursor_ok and cursor[1] > #lines then
+                pcall(vim.api.nvim_win_set_cursor, tab_win, { math.max(1, #lines), 0 })
             end
         end
     end
 
     ensure_timer()
-    refresh_current_markers()
 end
 
---- Coalesced live redraw; no-op unless a list window is visible.
-function M.request_refresh()
+--- Coalesced live redraw for `tab` (defaults to the current tab); no-op
+--- unless that tab is current and its list window is visible.
+---@param tab? pi.TabId
+function M.request_refresh(tab)
     if refresh_scheduled then
         return
     end
     refresh_scheduled = true
     local gen = generation
+    local target = tab or current_tab()
     vim.schedule(function()
         if gen ~= generation then
             return
         end
         refresh_scheduled = false
-        if any_win_visible() then
-            M._render()
+        if target == current_tab() and win_for(target) then
+            M._render(target)
         end
     end)
 end
@@ -1308,14 +1468,8 @@ local function handle_loop_change(session)
     local is_current = same_session(current, session)
     local has_loops = session_has_loops(session)
 
-    local viewed = false
-    for open_tab, win in pairs(wins) do
-        if win and vim.api.nvim_win_is_valid(win) and same_session(session_for_tab(open_tab), session) then
-            viewed = true
-        end
-    end
-    if viewed then
-        M.request_refresh()
+    if is_current then
+        M.request_refresh(tab)
     end
 
     local cfg = panel_cfg()
@@ -1356,10 +1510,10 @@ local function handle_loop_change(session)
     end
 end
 
---- Called by core `pi.loop` after every loop state change. Refreshes open
---- panels that view `session`, auto-opens the current tab's panel when enabled,
---- and auto-closes an auto-opened panel once its last loop is gone (deferring
---- while focused, flushed on WinLeave/WinClosed).
+--- Called by core `pi.loop` after every loop state change. Refreshes the
+--- current tab's panel when `session` is its session, auto-opens the current
+--- tab's panel when enabled, and auto-closes an auto-opened panel once its
+--- last loop is gone (deferring while focused, flushed on WinLeave/WinClosed).
 ---@param session pi.Session
 function M.on_loop_change(session)
     if type(session) ~= "table" then
@@ -1382,10 +1536,12 @@ function M._header_lines()
     return HEADER_LINES
 end
 
---- Test hook: rows of the last render (buffer line = index + HEADER_LINES).
+--- Test hook: rows of the last render for `tab` (defaults to current tab).
+---@param tab? pi.TabId
 ---@return pi.LoopsRow[]
-function M._rows()
-    return rows
+function M._rows(tab)
+    tab = tab or current_tab()
+    return rows_by_tab[tab] or {}
 end
 
 --- Test hook: the help-overlay shortcut table.
@@ -1404,7 +1560,7 @@ end
 --- Test hook: whether the animation/countdown timer is currently armed.
 ---@return boolean
 function M._timer_active()
-    return timer ~= nil and not timer:is_closing()
+    return timer ~= nil and not timer_is_closing(timer)
 end
 
 --- Test hook: set the animation tick (drives spinner frame selection).
@@ -1462,11 +1618,10 @@ function M._reset()
         pcall(vim.api.nvim_buf_delete, buf, { force = true })
     end
     buf = nil
-    rows = {}
+    rows_by_tab = {}
     refresh_scheduled = false
     tick = 0
     session_resolver = nil
-    current_matches = {}
 end
 
 return M
