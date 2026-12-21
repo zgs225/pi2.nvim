@@ -297,6 +297,8 @@
 ---@class pi.LoopConfig Session-scoped timed loops (`/loop`, `:PiLoop`, `pi.loop_*`)
 ---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
 ---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
+---@field persist? boolean Persist loops to disk per session file and restore them when the session is reopened (default: true)
+---@field persist_dir? string Directory for per-session loop state (default nil: `stdpath("data")/pi/loops`)
 ---@field panel pi.LoopPanelConfig
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
@@ -870,6 +872,8 @@ local defaults = {
     loop = {
         default_interval_ms = 600000,
         max_consecutive_failures = 3,
+        persist = true,
+        persist_dir = nil,
         panel = {
             position = "right",
             width = 0.2,

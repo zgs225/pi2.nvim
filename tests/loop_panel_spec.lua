@@ -989,6 +989,30 @@ describe("loops panel", function()
             assert.is_nil(panel_win())
         end)
 
+        it("suppresses auto-open with opts.no_auto_open while still refreshing rows", function()
+            Config.options.loop.panel.auto_open = true
+            loops_by_session[session] = { make_loop({ id = "quiet001", prompt = "quiet restore" }) }
+            Panel.on_loop_change(session, { no_auto_open = true })
+            vim.wait(200, function()
+                return false
+            end)
+            assert.is_nil(panel_win(), "no_auto_open suppresses the panel for a newly appearing loop")
+
+            -- The same call without opts still auto-opens.
+            Panel.on_loop_change(session)
+            assert.is_true(vim.wait(10000, function()
+                return panel_win() ~= nil
+            end, 5))
+            assert.is_truthy(panel_text():find("quiet restore", 1, true))
+
+            -- An already-open panel still receives row updates with no_auto_open.
+            loops_by_session[session] = { make_loop({ id = "quiet002", prompt = "quiet update" }) }
+            Panel.on_loop_change(session, { no_auto_open = true })
+            assert.is_true(vim.wait(10000, function()
+                return panel_text():find("quiet update", 1, true) ~= nil
+            end, 5))
+        end)
+
         it("refreshes an open panel when the viewed session's loops change", function()
             loops_by_session[session] = { make_loop({ id = "first001", prompt = "first prompt" }) }
             Panel.open()

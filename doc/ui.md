@@ -214,7 +214,9 @@ All keys are buffer-local on the `pi-loops` list buffer. Options: `loop.panel.po
 tab's current session gets loops; an auto-opened panel closes when the last loop is removed unless
 focused), and `open_with_chat` (`false` — also open it together with the chat). See
 [Usage → The Loops panel](usage.md#the-loops-panel) and
-[Configuration → Layout and panels](configuration.md#layout-and-panels).
+[Configuration → Layout and panels](configuration.md#layout-and-panels). Loops restored for a
+reopened session appear in the panel when opened but do not auto-open it; `auto_open` still applies
+when a loop starts.
 
 ## Statusline
 

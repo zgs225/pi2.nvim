@@ -100,6 +100,8 @@ describe("loop integration", function()
             assert.is_table(cfg)
             assert.are.equal(600000, cfg.default_interval_ms)
             assert.are.equal(3, cfg.max_consecutive_failures)
+            assert.is_true(cfg.persist)
+            assert.is_nil(cfg.persist_dir)
             assert.are.same({
                 position = "right",
                 width = 0.2,

@@ -1559,7 +1559,8 @@ end
 -- Loop change hook ------------------------------------------------------------
 
 ---@param session pi.Session
-local function handle_loop_change(session)
+---@param no_auto_open? boolean
+local function handle_loop_change(session, no_auto_open)
     local tab = current_tab()
     local current = session_for_tab(tab)
     local is_current = same_session(current, session)
@@ -1573,7 +1574,7 @@ local function handle_loop_change(session)
     if has_loops then
         if is_current then
             pending_auto_close[tab] = nil
-            if not win_for(tab) and cfg.auto_open then
+            if not win_for(tab) and cfg.auto_open and not no_auto_open then
                 local prev = vim.api.nvim_get_current_win()
                 local win = open_panel("auto")
                 if win then
@@ -1611,17 +1612,21 @@ end
 --- current tab's panel when `session` is its session, auto-opens the current
 --- tab's panel when enabled, and auto-closes an auto-opened panel once its
 --- last loop is gone (deferring while focused, flushed on WinLeave/WinClosed).
+--- `opts.no_auto_open = true` still refreshes rows/state but suppresses
+--- auto-opening the panel for a newly appearing loop (used by restore).
 ---@param session pi.Session
-function M.on_loop_change(session)
+---@param opts? { no_auto_open?: boolean }
+function M.on_loop_change(session, opts)
     if type(session) ~= "table" then
         return
     end
+    local no_auto_open = type(opts) == "table" and opts.no_auto_open == true
     local gen = generation
     vim.schedule(function()
         if gen ~= generation then
             return
         end
-        handle_loop_change(session)
+        handle_loop_change(session, no_auto_open)
     end)
 end
 

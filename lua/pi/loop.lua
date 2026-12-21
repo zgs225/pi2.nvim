@@ -1,8 +1,10 @@
 --- Session-scoped timed loops (core state machine, scheduling and parsing).
 ---
---- Pure Lua module: no top-level UI/manager requires, no persistence, no LLM
---- tools and no backend extension. All state is kept per session object in a
---- module-local registry; returned loop tables are snapshots/copies.
+--- Pure Lua module: no top-level UI/manager requires, no LLM tools and no
+--- backend extension. Persistence I/O lives in `pi.loop_store`, which is
+--- required lazily only when persistence is actually used. All state is kept per
+--- session object in a module-local registry; returned loop tables are
+--- snapshots/copies.
 
 local M = {}
 
@@ -103,6 +105,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field timer? uv.uv_timer_t
 ---@field active_run? pi.LoopActiveRun
 ---@field running_loop_id? string
+---@field owner_key? string Persistence key this state was last saved to or restored from
 ---@field dirty boolean
 ---@field processing boolean
 ---@field process_pending boolean
@@ -117,6 +120,14 @@ local listeners = {}
 
 ---@type { fn?: fun(): integer|nil }
 local clock = { fn = nil }
+
+---@type { fn?: fun(): integer|nil }
+local wall_clock = { fn = nil }
+
+local sweep_started = false
+
+---@type table<string, boolean>
+local persist_warned = {}
 
 ---@type fun(state: pi.LoopSessionState, session: pi.Session, now: integer)|nil
 local process_session = nil
@@ -144,6 +155,32 @@ local function current_ms()
         end
     end
     return default_now_ms()
+end
+
+---@return integer
+local function default_wall_ms()
+    if type(uv.gettimeofday) == "function" then
+        local ok, sec, usec = pcall(uv.gettimeofday)
+        if ok and type(sec) == "number" and type(usec) == "number" then
+            return math.floor(sec * 1000 + usec / 1000)
+        end
+    end
+    local ok, seconds = pcall(os.time)
+    if ok and type(seconds) == "number" then
+        return math.floor(seconds) * 1000
+    end
+    return 0
+end
+
+---@return integer
+local function wall_now_ms()
+    if wall_clock.fn then
+        local ok, value = pcall(wall_clock.fn)
+        if ok and type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge then
+            return math.floor(value)
+        end
+    end
+    return default_wall_ms()
 end
 
 ---@return table
@@ -558,6 +595,459 @@ local function stop_and_close_timer(state)
     end
 end
 
+-- ---------------------------------------------------------------------------
+-- Persistence helpers (lazy `pi.loop_store` access; never required at load)
+-- ---------------------------------------------------------------------------
+
+---@return table?
+local function get_store()
+    local ok, Store = pcall(require, "pi.loop_store")
+    if ok and type(Store) == "table" then
+        return Store
+    end
+    return nil
+end
+
+---@param Store table?
+local function mark_persist_activity(Store)
+    if sweep_started then
+        return
+    end
+    sweep_started = true
+    if Store and type(Store.schedule_sweep) == "function" then
+        pcall(Store.schedule_sweep)
+    end
+end
+
+---@param key string
+---@param message string
+local function warn_persist_once(key, message)
+    if persist_warned[key] then
+        return
+    end
+    persist_warned[key] = true
+    notify("warn", message)
+end
+
+---@param keys table<string, boolean>
+---@param values string|string[]|nil
+local function add_persist_keys(keys, values)
+    if type(values) == "string" and values ~= "" then
+        keys[values] = true
+    elseif type(values) == "table" then
+        for _, value in pairs(values) do
+            if type(value) == "string" and value ~= "" then
+                keys[value] = true
+            end
+        end
+    end
+end
+
+---@param keys table<string, boolean>
+---@return string[]
+local function sorted_persist_keys(keys)
+    local list = {}
+    for key in pairs(keys) do
+        list[#list + 1] = key
+    end
+    table.sort(list)
+    return list
+end
+
+---@param Store table
+---@param session any
+---@param extra string|string[]|nil
+---@return table<string, boolean>
+local function collect_persist_keys(Store, session, extra)
+    local keys = {}
+    add_persist_keys(keys, extra)
+    if session ~= nil and type(Store.keys_for_session) == "function" then
+        local session_keys = Store.keys_for_session(session)
+        if type(session_keys) == "table" then
+            if type(session_keys.file) == "string" and session_keys.file ~= "" then
+                keys[session_keys.file] = true
+            end
+            if type(session_keys.fallback) == "string" and session_keys.fallback ~= "" then
+                keys[session_keys.fallback] = true
+            end
+        end
+    end
+    return keys
+end
+
+---@param session pi.Session|nil
+---@param state pi.LoopSessionState|nil
+---@param old_keys string|string[]|nil
+---@return boolean
+local function delete_persisted(session, state, old_keys)
+    local ok_call, result = pcall(function()
+        local Store = get_store()
+        if not Store then
+            return false
+        end
+        if type(Store.enabled) ~= "function" or not Store.enabled() then
+            return false
+        end
+        local keys = collect_persist_keys(Store, session, old_keys)
+        if state and type(state.owner_key) == "string" and state.owner_key ~= "" then
+            keys[state.owner_key] = true
+        end
+        if next(keys) == nil then
+            return false
+        end
+        mark_persist_activity(Store)
+        local all_ok = true
+        for _, key in ipairs(sorted_persist_keys(keys)) do
+            if type(Store.delete) == "function" then
+                local call_ok, deleted = pcall(Store.delete, key)
+                if not call_ok or deleted == false then
+                    all_ok = false
+                end
+            else
+                all_ok = false
+            end
+        end
+        return all_ok
+    end)
+    if state then
+        state.owner_key = nil
+    end
+    if not ok_call then
+        warn_persist_once("delete", "pi.loop: persistence delete failed: " .. tostring(result))
+        return false
+    end
+    return result == true
+end
+
+---@param Store table
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@param m0 integer
+---@param w0 integer
+---@return table
+local function build_persist_record(Store, state, session, m0, w0)
+    ---@param t integer|nil
+    ---@return integer|nil
+    local function to_wall(t)
+        if t == nil then
+            return nil
+        end
+        return Store.mono_to_wall(t, m0, w0)
+    end
+    local loops = {}
+    for id, loop in pairs(state.loops) do
+        local item = {
+            id = loop.id,
+            prompt = loop.prompt,
+            prompt_source = prompt_source_of(loop),
+            interval_ms = loop.interval_ms,
+            created_at = to_wall(loop.created_at),
+            expires_at = to_wall(loop.expires_at),
+            iterations = loop.iterations,
+            consecutive_failures = loop.consecutive_failures or 0,
+        }
+        if type(loop.prompt_path) == "string" and loop.prompt_path ~= "" then
+            item.prompt_path = loop.prompt_path
+        end
+        if loop.prompt_truncated == true then
+            item.prompt_truncated = true
+        end
+        if loop.max_iterations ~= nil then
+            item.max_iterations = loop.max_iterations
+        end
+        local saved_state = loop.state
+        local saved_due = nil
+        if saved_state == "running" then
+            saved_state = "waiting"
+            if loop.next_due_at ~= nil then
+                saved_due = loop.next_due_at
+            else
+                saved_due = m0
+            end
+        elseif saved_state == "waiting" then
+            saved_due = loop.next_due_at
+            if loop.pending_extra then
+                local extra_due = loop.pending_extra_at or m0
+                if saved_due == nil or extra_due < saved_due then
+                    saved_due = extra_due
+                end
+            end
+        elseif saved_state == "paused" then
+            saved_state = "paused"
+            saved_due = nil
+            if type(loop.paused_reason) == "string" and loop.paused_reason ~= "" then
+                item.paused_reason = loop.paused_reason
+            end
+        else
+            saved_state = "waiting"
+        end
+        item.state = saved_state
+        if saved_due ~= nil then
+            item.next_due_at = to_wall(saved_due)
+        end
+        if loop.last_started_at ~= nil then
+            item.last_started_at = to_wall(loop.last_started_at)
+        end
+        if loop.last_settled_at ~= nil then
+            item.last_settled_at = to_wall(loop.last_settled_at)
+        end
+        if type(loop.until_marker) == "string" and loop.until_marker ~= "" then
+            item.until_marker = loop.until_marker
+        end
+        loops[id] = item
+    end
+    local record = {
+        version = Store.VERSION or 1,
+        saved_at = w0,
+        loops = loops,
+    }
+    if type(session.session_file) == "string" and session.session_file ~= "" then
+        record.session_file = session.session_file
+    end
+    if type(session.id) == "string" and session.id ~= "" then
+        record.session_id = session.id
+    end
+    if type(session.cwd) == "string" and session.cwd ~= "" then
+        record.cwd = session.cwd
+    end
+    return record
+end
+
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@return boolean
+local function save_persisted_impl(state, session)
+    local Store = get_store()
+    if not Store then
+        return false
+    end
+    if type(Store.enabled) ~= "function" or not Store.enabled() then
+        return false
+    end
+    if next(state.loops) == nil then
+        return false
+    end
+    if type(Store.mono_to_wall) ~= "function" or type(Store.write) ~= "function" then
+        return false
+    end
+    local current_key = nil
+    if type(Store.key_for_session) == "function" then
+        current_key = Store.key_for_session(session)
+    end
+    local key = current_key
+    if type(key) ~= "string" or key == "" then
+        key = state.owner_key
+    end
+    if type(key) ~= "string" or key == "" then
+        return false
+    end
+    local m0 = current_ms()
+    local w0 = wall_now_ms()
+    local record = build_persist_record(Store, state, session, m0, w0)
+    mark_persist_activity(Store)
+    local ok_write = Store.write(key, record)
+    if not ok_write then
+        return false
+    end
+    local previous_owner = state.owner_key
+    state.owner_key = key
+    if
+        type(current_key) == "string"
+        and current_key ~= ""
+        and type(previous_owner) == "string"
+        and previous_owner ~= ""
+        and current_key ~= previous_owner
+    then
+        if type(Store.delete) == "function" then
+            pcall(Store.delete, previous_owner)
+        end
+    end
+    return true
+end
+
+---@param state pi.LoopSessionState
+---@param session pi.Session
+---@return boolean
+local function save_persisted(state, session)
+    if not state or state._invalid then
+        return false
+    end
+    local ok_call, result = pcall(save_persisted_impl, state, session)
+    if not ok_call then
+        warn_persist_once("save", "pi.loop: persistence save failed: " .. tostring(result))
+        return false
+    end
+    return result == true
+end
+
+---@param value any
+---@return boolean
+local function is_finite_number(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+---@param value any
+---@return integer|nil
+local function validate_nonneg_integer(value)
+    if not is_finite_number(value) or value < 0 or value ~= math.floor(value) then
+        return nil
+    end
+    return math.floor(value)
+end
+
+---@param Store table
+---@param wall_t any
+---@param m1 integer
+---@param w1 integer
+---@return integer|nil
+local function restore_wall_to_mono(Store, wall_t, m1, w1)
+    if not is_finite_number(wall_t) or type(Store.wall_to_mono) ~= "function" then
+        return nil
+    end
+    local ok, value = pcall(Store.wall_to_mono, wall_t, m1, w1)
+    if ok and is_finite_number(value) then
+        return math.floor(value)
+    end
+    return nil
+end
+
+---@param Store table
+---@param id any
+---@param raw any
+---@param m1 integer
+---@param w1 integer
+---@return pi.LoopInternal|nil
+local function decode_persisted_loop(Store, id, raw, m1, w1)
+    if type(id) ~= "string" or #id ~= 8 or not id:match("^[0-9a-f]+$") then
+        return nil
+    end
+    if type(raw) ~= "table" then
+        return nil
+    end
+    if raw.id ~= id then
+        return nil
+    end
+    if type(raw.prompt) ~= "string" then
+        return nil
+    end
+    if validate_prompt(raw.prompt) then
+        return nil
+    end
+    local prompt_source = prompt_source_of(raw)
+    local prompt_path = nil
+    if raw.prompt_path ~= nil then
+        if type(raw.prompt_path) ~= "string" then
+            return nil
+        end
+        if raw.prompt_path ~= "" then
+            prompt_path = raw.prompt_path
+        end
+    end
+    local prompt_truncated = raw.prompt_truncated == true or nil
+    local interval_ms, interval_err = validate_positive_ms(raw.interval_ms, "interval_ms")
+    if interval_err or interval_ms == nil then
+        return nil
+    end
+    if interval_ms < MIN_INTERVAL_MS then
+        interval_ms = MIN_INTERVAL_MS
+    end
+    if not is_finite_number(raw.created_at) or not is_finite_number(raw.expires_at) then
+        return nil
+    end
+    local ttl = raw.expires_at - raw.created_at
+    if ttl <= 0 or ttl > MAX_TTL_MS then
+        return nil
+    end
+    local created_at = restore_wall_to_mono(Store, raw.created_at, m1, w1)
+    local expires_at = restore_wall_to_mono(Store, raw.expires_at, m1, w1)
+    if created_at == nil or expires_at == nil then
+        return nil
+    end
+    if expires_at <= m1 then
+        return nil
+    end
+    if expires_at - m1 > MAX_TTL_MS then
+        expires_at = m1 + MAX_TTL_MS
+    end
+    local iterations = validate_nonneg_integer(raw.iterations)
+    if iterations == nil then
+        return nil
+    end
+    local max_iterations = nil
+    if raw.max_iterations ~= nil then
+        local max_val, max_err = validate_max_iterations(raw.max_iterations)
+        if max_err or max_val == nil then
+            return nil
+        end
+        max_iterations = max_val
+        if iterations >= max_iterations then
+            return nil
+        end
+    end
+    if raw.state ~= "waiting" and raw.state ~= "running" and raw.state ~= "paused" then
+        return nil
+    end
+    local state = raw.state == "running" and "waiting" or raw.state
+    local consecutive_failures = 0
+    if raw.consecutive_failures ~= nil then
+        local failures = validate_nonneg_integer(raw.consecutive_failures)
+        if failures == nil then
+            return nil
+        end
+        consecutive_failures = failures
+    end
+    local until_marker = nil
+    if raw.until_marker ~= nil then
+        if type(raw.until_marker) ~= "string" or vim.trim(raw.until_marker) == "" then
+            return nil
+        end
+        until_marker = raw.until_marker
+    end
+    local last_started_at = nil
+    if raw.last_started_at ~= nil then
+        last_started_at = restore_wall_to_mono(Store, raw.last_started_at, m1, w1)
+    end
+    local last_settled_at = nil
+    if raw.last_settled_at ~= nil then
+        last_settled_at = restore_wall_to_mono(Store, raw.last_settled_at, m1, w1)
+    end
+    local next_due_at = nil
+    local paused_reason = nil
+    if state == "paused" then
+        if type(raw.paused_reason) == "string" and raw.paused_reason ~= "" then
+            paused_reason = raw.paused_reason
+        end
+    else
+        local due = restore_wall_to_mono(Store, raw.next_due_at, m1, w1)
+        if due == nil or due < m1 then
+            due = m1
+        end
+        next_due_at = due
+    end
+    return {
+        id = id,
+        prompt = raw.prompt,
+        prompt_source = prompt_source,
+        prompt_path = prompt_path,
+        prompt_truncated = prompt_truncated,
+        interval_ms = interval_ms,
+        created_at = created_at,
+        expires_at = expires_at,
+        max_iterations = max_iterations,
+        iterations = iterations,
+        state = state,
+        next_due_at = next_due_at,
+        paused_reason = paused_reason,
+        last_started_at = last_started_at,
+        last_settled_at = last_settled_at,
+        consecutive_failures = consecutive_failures,
+        until_marker = until_marker,
+        _seq = 0,
+        pending_extra = false,
+        pending_extra_at = nil,
+    }
+end
+
 ---@param state pi.LoopSessionState
 local function ensure_timer_policy(state)
     if not has_active_loops(state) then
@@ -672,7 +1162,11 @@ commit = function(state, session, now)
         return
     end
     local dirty = state.dirty
-    if not state.active_run and next(state.loops) == nil then
+    local loops_empty = next(state.loops) == nil
+    if not state.active_run and loops_empty then
+        if dirty or state.owner_key ~= nil then
+            delete_persisted(session, state, nil)
+        end
         state.dirty = false
         state._invalid = true
         state.epoch = (state.epoch or 0) + 1
@@ -684,6 +1178,13 @@ commit = function(state, session, now)
             M._sync_ui(session)
         end
         return
+    end
+    if loops_empty then
+        if dirty or state.owner_key ~= nil then
+            delete_persisted(session, state, nil)
+        end
+    elseif dirty then
+        save_persisted(state, session)
     end
     arm_timer(state, now or current_ms())
     if dirty then
@@ -2045,21 +2546,186 @@ function M.on_session_idle(session)
     commit(state, session, now)
 end
 
---- Clear all loop state for a session (close/idle/restart/conversation switch).
+--- Suspend a session: flush its persisted state (or delete it when no loops
+--- remain), then clear memory and stop scheduling. Synchronous and idempotent;
+--- safe for VimLeavePre. A missing state is a no-op with no I/O.
 ---@param session pi.Session
-function M.clear_session(session)
+function M.suspend(session)
     local state = get_state(session)
-    if not state then
+    if not state or state._invalid then
         return
     end
+    if next(state.loops) ~= nil then
+        save_persisted(state, session)
+    else
+        delete_persisted(session, state, nil)
+    end
+    state.dirty = false
     state._invalid = true
     state.epoch = (state.epoch or 0) + 1
     stop_and_close_timer(state)
     state.loops = {}
     state.active_run = nil
     state.running_loop_id = nil
-    sessions[session] = nil
+    if sessions[session] == state then
+        sessions[session] = nil
+    end
     M._sync_ui(session)
+end
+
+--- Discard a session's loops and persisted records. `old_keys` (string or array)
+--- covers records written under a previous session identity; works with or
+--- without an in-memory state and obeys the persistence enabled guard.
+---@param session pi.Session
+---@param old_keys? string|string[]
+function M.discard(session, old_keys)
+    local state = get_state(session)
+    local owner_key = nil
+    if state then
+        owner_key = state.owner_key
+        state._invalid = true
+        state.epoch = (state.epoch or 0) + 1
+        stop_and_close_timer(state)
+        state.loops = {}
+        state.active_run = nil
+        state.running_loop_id = nil
+        state.owner_key = nil
+        if sessions[session] == state then
+            sessions[session] = nil
+        end
+    end
+    local combined = {}
+    add_persist_keys(combined, old_keys)
+    if type(owner_key) == "string" and owner_key ~= "" then
+        combined[owner_key] = true
+    end
+    local key_list = sorted_persist_keys(combined)
+    if session ~= nil or #key_list > 0 then
+        delete_persisted(session, nil, key_list)
+    end
+    if session ~= nil then
+        M._sync_ui(session)
+    end
+end
+
+--- Whether a valid in-memory loop state exists for the session.
+---@param session pi.Session
+---@return boolean
+function M.has_state(session)
+    if session == nil then
+        return false
+    end
+    local state = sessions[session]
+    return state ~= nil and not state._invalid
+end
+
+--- Restore loops from a persisted record into `session` without starting them
+--- synchronously. Invalid/expired loops are dropped and counted; the scheduled
+--- idle hook processes due loops after the caller's replay/work finishes.
+---@param session pi.Session
+---@param record table|nil
+---@param key? string
+---@return integer|nil, integer, string|nil
+function M.restore(session, record, key)
+    if session == nil then
+        return nil, 0, "No active session"
+    end
+    local Store = get_store()
+    if not Store or type(Store.wall_to_mono) ~= "function" then
+        return nil, 0, "loop store unavailable"
+    end
+    if type(Store.enabled) == "function" and Store.enabled() then
+        mark_persist_activity(Store)
+    end
+    if type(record) ~= "table" or type(record.loops) ~= "table" then
+        return nil, 0, "invalid loop record"
+    end
+    local ok_decode, loops_or_err, restored_count, dropped_count = pcall(function()
+        local m1 = current_ms()
+        local w1 = wall_now_ms()
+        local ids = {}
+        local dropped = 0
+        for raw_id in pairs(record.loops) do
+            if type(raw_id) == "string" then
+                ids[#ids + 1] = raw_id
+            else
+                dropped = dropped + 1
+            end
+        end
+        table.sort(ids)
+        local loops = {}
+        local restored = 0
+        for _, raw_id in ipairs(ids) do
+            local loop = decode_persisted_loop(Store, raw_id, record.loops[raw_id], m1, w1)
+            if not loop then
+                dropped = dropped + 1
+            elseif restored >= MAX_ACTIVE_LOOPS then
+                dropped = dropped + 1
+            else
+                restored = restored + 1
+                loop._seq = restored
+                loops[raw_id] = loop
+            end
+        end
+        return loops, restored, dropped
+    end)
+    if not ok_decode then
+        warn_persist_once("restore", "pi.loop: persistence restore failed: " .. tostring(loops_or_err))
+        return nil, 0, "invalid loop record"
+    end
+    local loops = loops_or_err
+    local restored = restored_count
+    local dropped = dropped_count
+    if restored == 0 then
+        if type(key) == "string" and key ~= "" and type(Store.enabled) == "function" and Store.enabled() then
+            if type(Store.delete) == "function" then
+                pcall(Store.delete, key)
+            end
+        end
+        return 0, dropped, nil
+    end
+    local existing = get_state(session)
+    if existing and existing._invalid then
+        existing = nil
+    end
+    if existing and next(existing.loops) ~= nil then
+        return nil, 0, "session already has loops"
+    end
+    if existing then
+        existing._invalid = true
+        existing.epoch = (existing.epoch or 0) + 1
+        stop_and_close_timer(existing)
+        existing.active_run = nil
+        existing.running_loop_id = nil
+        existing.loops = {}
+        if sessions[session] == existing then
+            sessions[session] = nil
+        end
+    end
+    local state = create_state(session)
+    state.loops = loops
+    state.next_seq = restored + 1
+    state.owner_key = type(key) == "string" and key ~= "" and key or nil
+    state.dirty = true
+    M._sync_ui(session, { no_auto_open = true })
+    local message = string.format("Restored %d loop(s)", restored)
+    if dropped > 0 then
+        message = message .. string.format("; dropped %d invalid/expired", dropped)
+    end
+    notify("info", message)
+    vim.schedule(function()
+        if sessions[session] == state and not state._invalid then
+            M.on_session_idle(session)
+        end
+    end)
+    return restored, dropped, nil
+end
+
+--- Clear all loop state for a session and delete its persisted records.
+--- Compatibility wrapper for `M.discard`.
+---@param session pi.Session
+function M.clear_session(session)
+    M.discard(session)
 end
 
 --- Subscribe to loop state changes; returns an unsubscribe function.
@@ -2087,7 +2753,8 @@ end
 
 --- Sync chat summary, listeners and the lazily loaded panel.
 ---@param session pi.Session
-function M._sync_ui(session)
+---@param opts? { no_auto_open?: boolean }
+function M._sync_ui(session, opts)
     if session == nil then
         return
     end
@@ -2106,7 +2773,7 @@ function M._sync_ui(session)
     local ok, Loops = pcall(require, "pi.ui.loops")
     if ok and type(Loops) == "table" and type(Loops.on_loop_change) == "function" then
         if M.summary(session) ~= nil or package.loaded["pi.ui.loops"] then
-            pcall(Loops.on_loop_change, session)
+            pcall(Loops.on_loop_change, session, opts)
         end
     end
 end
@@ -2117,7 +2784,8 @@ function M.now_ms()
     return current_ms()
 end
 
---- Test hook: reset all sessions/timers/listeners and restore the default clock.
+--- Test hook: reset all sessions/timers/listeners/clocks and the lazy
+--- LoopPrompt/LoopStore test state (overrides, warn-once, sweep state).
 function M._reset()
     local previous = sessions
     sessions = {}
@@ -2131,9 +2799,16 @@ function M._reset()
     end
     listeners = {}
     clock.fn = nil
+    wall_clock.fn = nil
+    sweep_started = false
+    persist_warned = {}
     local ok_prompt, LoopPrompt = pcall(require, "pi.loop_prompt")
     if ok_prompt and type(LoopPrompt) == "table" and type(LoopPrompt._reset) == "function" then
         pcall(LoopPrompt._reset)
+    end
+    local ok_store, LoopStore = pcall(require, "pi.loop_store")
+    if ok_store and type(LoopStore) == "table" and type(LoopStore._reset) == "function" then
+        pcall(LoopStore._reset)
     end
 end
 
@@ -2148,6 +2823,19 @@ function M._set_clock(fn)
         error("pi.loop._set_clock expects a function or nil")
     end
     clock.fn = fn
+end
+
+--- Test hook: override the wall clock (returns epoch milliseconds); nil restores default.
+---@param fn fun(): integer|nil
+function M._set_wall_clock(fn)
+    if fn == nil then
+        wall_clock.fn = nil
+        return
+    end
+    if type(fn) ~= "function" then
+        error("pi.loop._set_wall_clock expects a function or nil")
+    end
+    wall_clock.fn = fn
 end
 
 --- Test hook: process due loops/timers deterministically at `now_ms` (or the clock).
