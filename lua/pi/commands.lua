@@ -60,8 +60,85 @@ local loop_commands = { "start", "list", "status", "pause", "resume", "run", "st
 ---@type table<string, boolean>
 local loop_id_commands = { status = true, pause = true, resume = true, run = true, stop = true }
 
---- Complete `:PiLoop` arguments: subcommands, and active loop ids for the
---- management subcommands that accept an optional id.
+---@type string[]
+local loop_start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=" }
+
+--- Split a command argument string on unquoted whitespace. Quotes are kept in
+--- the returned tokens and may span spaces (e.g. `cron="0 9 * * *"`); an
+--- unclosed quote keeps consuming the rest of the input so it is not mistaken
+--- for several prompt tokens.
+---@param body string
+---@return string[] words
+---@return boolean ended_with_space
+---@return boolean unclosed_quote
+local function split_loop_words(body)
+    ---@type string[]
+    local words = {}
+    ---@type string[]
+    local current = {}
+    ---@type string?
+    local quote = nil
+    local ended_with_space = false
+    local i = 1
+    while i <= #body do
+        local ch = body:sub(i, i)
+        if quote then
+            current[#current + 1] = ch
+            if ch == quote then
+                quote = nil
+            end
+            ended_with_space = false
+        elseif ch == '"' or ch == "'" then
+            quote = ch
+            current[#current + 1] = ch
+            ended_with_space = false
+        elseif ch:match("%s") then
+            if #current > 0 then
+                words[#words + 1] = table.concat(current)
+                current = {}
+            end
+            ended_with_space = true
+        else
+            current[#current + 1] = ch
+            ended_with_space = false
+        end
+        i = i + 1
+    end
+    if #current > 0 then
+        words[#words + 1] = table.concat(current)
+    end
+    return words, ended_with_space, quote ~= nil
+end
+
+--- Complete start option prefixes for `:PiLoop start …`, while the argument
+--- area still contains only option tokens or a leading duration (a bare prompt
+--- token stops option completion). Values may be quoted and contain spaces
+--- (`cron="0 9 * * *"`, `tz="Asia/Shanghai"`).
+---@param words string[]
+---@param ended_with_space boolean
+---@param arg_lead string
+---@return string[]
+local function complete_loop_start_options(words, ended_with_space, arg_lead)
+    local last_complete = ended_with_space and #words or (#words - 1)
+    for i = 2, last_complete do
+        local token = words[i]
+        local is_option = token:match("^[%a_]+=") ~= nil
+        local is_duration = token:match("^%d+%.?%d*[smhd]$") ~= nil
+        if not (is_option or is_duration) then
+            return {}
+        end
+    end
+    local prefix = arg_lead
+    if not ended_with_space and #words >= 2 and prefix == "" then
+        prefix = words[#words]
+    end
+    return vim.tbl_filter(function(option)
+        return vim.startswith(option, prefix)
+    end, loop_start_options)
+end
+
+--- Complete `:PiLoop` arguments: subcommands, start option prefixes, and
+--- active loop ids for the management subcommands that accept an optional id.
 ---@param arg_lead string
 ---@param cmd_line string
 ---@param cursor_pos integer
@@ -69,18 +146,19 @@ local loop_id_commands = { status = true, pause = true, resume = true, run = tru
 local function complete_loop_command(arg_lead, cmd_line, cursor_pos)
     local before = cmd_line:sub(1, cursor_pos)
     local body = before:match("^%s*:?%S+%s+(.*)$") or ""
-    ---@type string[]
-    local words = {}
-    for word in body:gmatch("%S+") do
-        words[#words + 1] = word
-    end
-    local ended_with_space = body:match("%s$") ~= nil
+    local words, ended_with_space, unclosed_quote = split_loop_words(body)
     if #words == 0 or (#words == 1 and not ended_with_space) then
         return vim.tbl_filter(function(name)
             return vim.startswith(name, arg_lead)
         end, loop_commands)
     end
     local verb = words[1]
+    if verb == "start" then
+        if unclosed_quote then
+            return {}
+        end
+        return complete_loop_start_options(words, ended_with_space, arg_lead)
+    end
     if not loop_id_commands[verb] then
         return {}
     end

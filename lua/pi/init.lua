@@ -654,7 +654,12 @@ end
 --- builtin at start and again before every round; an explicit prompt is
 --- literal. Snapshots record `prompt_source` plus optional `prompt_path` and
 --- `prompt_truncated`.
----@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string }
+--- Optional `cron` (5-field expression) or `at` (strict HH:MM) schedules on wall
+--- clock instead of an interval and cannot be combined with `interval` /
+--- `interval_ms`; `tz` selects an IANA zone (or nil/"local") and requires
+--- `cron`/`at`. `duration` is an alias for `expires_in_ms` (loop TTL), not an
+--- interval.
+---@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, cron?: string, at?: string, tz?: string, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string }
 ---@return string|nil id loop id when started
 ---@return string|nil err error when there is no session or the opts are invalid
 function M.loop_start(opts)

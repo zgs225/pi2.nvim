@@ -15,6 +15,43 @@ local MAX_TTL_MS = 30 * DAY_MS
 local WALL0 = 1700000000000
 local MONO0 = 5000000
 
+local function persist_days_from_civil(year, month, day)
+    local y = year
+    if month <= 2 then
+        y = y - 1
+    end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local mp = month + (month > 2 and -3 or 9)
+    local doy = math.floor((153 * mp + 2) / 5) + day - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+end
+
+local function persist_epoch(year, month, day, hour, min, sec)
+    return persist_days_from_civil(year, month, day) * 86400 + hour * 3600 + (min or 0) * 60 + (sec or 0)
+end
+
+local function persist_offset_value(offset_sec)
+    if type(offset_sec) == "table" then
+        return offset_sec.value
+    end
+    return offset_sec
+end
+
+local function make_persist_tz(offset_sec)
+    return {
+        zone = "fake",
+        epoch_to_local = function(epoch_sec)
+            local dt = os.date("!*t", math.floor(epoch_sec) + persist_offset_value(offset_sec))
+            return { year = dt.year, month = dt.month, day = dt.day, hour = dt.hour, min = dt.min, sec = dt.sec }
+        end,
+        local_to_epochs = function(year, month, day, hour, min, sec)
+            return { persist_epoch(year, month, day, hour, min, sec or 0) - persist_offset_value(offset_sec) }
+        end,
+    }
+end
+
 local IO_FUNCS = {
     "fs_open",
     "fs_close",
@@ -1323,6 +1360,392 @@ describe("pi.loop persistence", function()
             local record = record_at(path_of(key))
             assert.is_true(record.saved_at > 1000000000000)
             assert.is_not_nil(record.loops[loop.id])
+        end)
+    end)
+
+    describe("cron/at/tz persistence", function()
+        local saved_cron_cfg
+        local zone_calls
+        local zone_providers
+        local local_offset_ref
+
+        local function start_cron(session, overrides)
+            local opts =
+                vim.tbl_extend("force", { prompt = "cron check", cron = "0 9 * * *", tz = "UTC" }, overrides or {})
+            local loop, err = Loop.start(session, opts)
+            assert.is_nil(err)
+            assert.is_not_nil(loop)
+            return loop
+        end
+
+        local function make_cron_item(id, overrides)
+            local item = {
+                id = id,
+                prompt = "cron check",
+                prompt_source = "literal",
+                cron = "0 9 * * *",
+                tz = "UTC",
+                created_at = wall - 10000,
+                expires_at = wall + DAY_MS,
+                iterations = 0,
+                state = "waiting",
+            }
+            for key, value in pairs(overrides or {}) do
+                item[key] = value
+            end
+            return item
+        end
+
+        before_each(function()
+            saved_cron_cfg = vim.deepcopy(Config.options.loop.cron)
+            Config.options.loop.cron = { default_tz = nil, jitter_ms = 0 }
+            zone_calls = {}
+            zone_providers = {
+                UTC = make_persist_tz(0),
+                ["Asia/Shanghai"] = make_persist_tz(8 * 3600),
+                ["America/New_York"] = make_persist_tz(-5 * 3600),
+            }
+            local_offset_ref = { value = 0 }
+            local local_provider = make_persist_tz(local_offset_ref)
+            Loop._set_tz_provider(function(zone)
+                zone_calls[#zone_calls + 1] = zone
+                if zone == nil or zone == "local" then
+                    return local_provider
+                end
+                local provider = zone_providers[zone]
+                if provider then
+                    return provider
+                end
+                return nil, "unknown zone " .. tostring(zone)
+            end)
+        end)
+
+        after_each(function()
+            Config.options.loop.cron = saved_cron_cfg
+            Loop._set_random(nil)
+            Loop._set_tz_provider(nil)
+        end)
+
+        it("roundtrips cron/tz/next_wall_ms without interval_ms and keeps future wall on restore", function()
+            local expected = persist_epoch(2023, 11, 15, 1, 0, 0) * 1000
+            local session = make_session({ file_name = "cron-roundtrip.jsonl" })
+            local key = key_of(session)
+            local loop = start_cron(session, { tz = "Asia/Shanghai" })
+            assert.are.equal(expected, loop.next_wall_ms)
+            assert.are.equal("Asia/Shanghai", loop.tz)
+            assert.is_nil(loop.interval_ms)
+
+            local record = record_at(path_of(key))
+            assert.are.equal(1, Store.VERSION)
+            assert.are.equal(1, record.version)
+            local item = record.loops[loop.id]
+            assert.are.equal("0 9 * * *", item.cron)
+            assert.are.equal("Asia/Shanghai", item.tz)
+            assert.are.equal(expected, item.next_wall_ms)
+            assert.are.same({ year = 2023, month = 11, day = 15, hour = 9, min = 0, sec = 0 }, item.next_local)
+            assert.are.equal(0, item.next_jitter_ms)
+            assert.is_nil(item.interval_ms)
+            assert.is_nil(item.next_due_at)
+            assert.are.equal("waiting", item.state)
+            assert.is_true(#zone_calls > 0)
+
+            Loop.suspend(session)
+            local persisted = Store.read(key)
+            assert.is_not_nil(persisted)
+            local restored_session = make_session({ file_name = "cron-roundtrip.jsonl" })
+            local restored, dropped, err = Loop.restore(restored_session, persisted, key)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(restored_session, loop.id))
+            assert.are.equal("0 9 * * *", snap.cron)
+            assert.are.equal("Asia/Shanghai", snap.tz)
+            assert.are.equal(expected, snap.next_wall_ms)
+            assert.are.equal(MONO0 + (expected - WALL0), snap.next_due_at)
+            assert.are.equal("waiting", snap.state)
+            assert.is_nil(snap.interval_ms)
+            assert.are.equal(0, #restored_session.submissions)
+            vim.wait(30, function()
+                return false
+            end, 5)
+            assert.are.equal(0, #restored_session.submissions)
+        end)
+
+        it("remaps persisted local cron targets after a timezone change and preserves unchanged targets", function()
+            local old_target = persist_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local new_base = persist_epoch(2023, 11, 15, 7, 0, 0) * 1000
+            Config.options.loop.cron.jitter_ms = 500
+            Loop._set_random(function()
+                return 200
+            end)
+            local save_session = make_session({ file_name = "cron-local-save.jsonl" })
+            local save_key = key_of(save_session)
+            local saved = start_cron(save_session, { prompt = "local check", tz = "local" })
+            assert.is_nil(saved.tz)
+            assert.are.equal(old_target + 200, saved.next_wall_ms)
+
+            local record = record_at(path_of(save_key))
+            assert.are.equal(1, Store.VERSION)
+            assert.are.equal(1, record.version)
+            local item = record.loops[saved.id]
+            assert.are.equal(old_target + 200, item.next_wall_ms)
+            assert.are.same({ year = 2023, month = 11, day = 15, hour = 9, min = 0, sec = 0 }, item.next_local)
+            assert.are.equal(200, item.next_jitter_ms)
+
+            Loop.suspend(save_session)
+            local persisted = Store.read(save_key)
+            assert.is_not_nil(persisted)
+
+            -- Unchanged local timezone keeps the persisted future target.
+            local same_session = make_session({ file_name = "cron-local-same.jsonl" })
+            local same_restored, same_dropped, same_err = Loop.restore(same_session, persisted, nil)
+            assert.is_nil(same_err)
+            assert.are.equal(1, same_restored)
+            assert.are.equal(0, same_dropped)
+            Loop.on_session_idle(same_session)
+            local same_snap = assert(Loop.status(same_session, saved.id))
+            assert.are.equal(old_target + 200, same_snap.next_wall_ms)
+            assert.are.equal(MONO0 + (old_target + 200 - WALL0), same_snap.next_due_at)
+            assert.are.equal(0, #same_session.submissions)
+            vim.wait(30, function()
+                return false
+            end, 5)
+            assert.are.equal(old_target + 200, assert(Loop.status(same_session, saved.id)).next_wall_ms)
+
+            -- Switching the local provider to +02:00 remaps 09:00 local to 07:00 UTC.
+            local_offset_ref.value = 2 * 3600
+            Loop._set_random(function()
+                return 300
+            end)
+            local remap_session = make_session({ file_name = "cron-local-remap.jsonl" })
+            local remap_restored, remap_dropped, remap_err = Loop.restore(remap_session, persisted, nil)
+            assert.is_nil(remap_err)
+            assert.are.equal(1, remap_restored)
+            assert.are.equal(0, remap_dropped)
+            Loop.on_session_idle(remap_session)
+            local remap_snap = assert(Loop.status(remap_session, saved.id))
+            assert.are.equal(new_base + 300, remap_snap.next_wall_ms)
+            assert.are.equal(MONO0 + (new_base + 300 - WALL0), remap_snap.next_due_at)
+            assert.are.equal(0, #remap_session.submissions)
+
+            -- Legacy local records without persisted local fields safely recompute.
+            Loop._set_random(function()
+                return 0
+            end)
+            local legacy_item = make_cron_item("ffff0001", { next_wall_ms = old_target })
+            legacy_item.tz = nil
+            local legacy_session = make_session({ file_name = "cron-local-legacy.jsonl" })
+            local legacy_restored, legacy_dropped, legacy_err =
+                Loop.restore(legacy_session, make_record({ ["ffff0001"] = legacy_item }), nil)
+            assert.is_nil(legacy_err)
+            assert.are.equal(1, legacy_restored)
+            assert.are.equal(0, legacy_dropped)
+            Loop.on_session_idle(legacy_session)
+            local legacy_snap = assert(Loop.status(legacy_session, "ffff0001"))
+            assert.are.equal(new_base, legacy_snap.next_wall_ms)
+            assert.are.equal(MONO0 + (new_base - WALL0), legacy_snap.next_due_at)
+            assert.are.equal(0, #legacy_session.submissions)
+        end)
+
+        it("preserves a future next_wall and recomputes overdue or missing targets strictly in the future", function()
+            local expected = persist_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local future_target = expected + 1234000
+            local session = make_session({ file_name = "cron-restore.jsonl" })
+            local record = make_record({
+                ["aaaa0001"] = make_cron_item("aaaa0001", { next_wall_ms = future_target }),
+                ["aaaa0002"] = make_cron_item("aaaa0002", { next_wall_ms = wall - 1000 }),
+                ["aaaa0003"] = make_cron_item("aaaa0003"),
+            })
+            local restored, dropped, err = Loop.restore(session, record, nil)
+            assert.is_nil(err)
+            assert.are.equal(3, restored)
+            assert.are.equal(0, dropped)
+
+            local kept = assert(Loop.status(session, "aaaa0001"))
+            assert.are.equal(future_target, kept.next_wall_ms)
+            assert.are.equal(MONO0 + (future_target - WALL0), kept.next_due_at)
+
+            local overdue = assert(Loop.status(session, "aaaa0002"))
+            assert.are.equal(expected, overdue.next_wall_ms)
+            assert.are.equal(MONO0 + (expected - WALL0), overdue.next_due_at)
+            assert.is_true(overdue.next_wall_ms > wall)
+            assert.is_true(overdue.next_due_at > MONO0)
+
+            local missing = assert(Loop.status(session, "aaaa0003"))
+            assert.are.equal(expected, missing.next_wall_ms)
+            assert.are.equal(MONO0 + (expected - WALL0), missing.next_due_at)
+            assert.are.equal(0, #session.submissions)
+        end)
+
+        it("normalizes running cron records to waiting and recomputes next future", function()
+            local expected = persist_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local session = make_session({ file_name = "cron-running.jsonl" })
+            local record = make_record({
+                ["bbbb0001"] = make_cron_item("bbbb0001", {
+                    state = "running",
+                    next_wall_ms = wall + 3 * DAY_MS,
+                }),
+                ["bbbb0002"] = make_cron_item("bbbb0002", { state = "running" }),
+            })
+            local restored, dropped, err = Loop.restore(session, record, nil)
+            assert.is_nil(err)
+            assert.are.equal(2, restored)
+            assert.are.equal(0, dropped)
+            for _, id in ipairs({ "bbbb0001", "bbbb0002" }) do
+                local snap = assert(Loop.status(session, id))
+                assert.are.equal("waiting", snap.state)
+                assert.are.equal(expected, snap.next_wall_ms)
+                assert.are.equal(MONO0 + (expected - WALL0), snap.next_due_at)
+            end
+
+            local extra_session = make_session({ file_name = "cron-extra-running.jsonl" })
+            local extra_key = key_of(extra_session)
+            local extra_loop = start_cron(extra_session)
+            local extra_target = extra_loop.next_wall_ms
+            assert(Loop.run_now(extra_session, extra_loop.id))
+            local extra_record = record_at(path_of(extra_key))
+            local extra_item = extra_record.loops[extra_loop.id]
+            assert.are.equal("waiting", extra_item.state)
+            assert.are.equal(extra_target, extra_item.next_wall_ms)
+            assert.is_nil(extra_item.next_due_at)
+            assert.is_nil(extra_item.interval_ms)
+
+            local scheduled_session = make_session({ file_name = "cron-scheduled-running.jsonl" })
+            local scheduled_key = key_of(scheduled_session)
+            local scheduled_loop = start_cron(scheduled_session)
+            now = scheduled_loop.next_due_at
+            wall = scheduled_loop.next_wall_ms
+            Loop._tick()
+            assert.are.equal(1, #scheduled_session.submissions)
+            local scheduled_record = record_at(path_of(scheduled_key))
+            local scheduled_item = scheduled_record.loops[scheduled_loop.id]
+            assert.are.equal("waiting", scheduled_item.state)
+            assert.is_nil(scheduled_item.next_wall_ms)
+            assert.is_nil(scheduled_item.next_due_at)
+            assert.is_nil(scheduled_item.interval_ms)
+
+            local restored_session = make_session({ file_name = "cron-scheduled-restored.jsonl" })
+            local reread = Store.read(scheduled_key)
+            local r2, d2, e2 = Loop.restore(restored_session, reread, nil)
+            assert.is_nil(e2)
+            assert.are.equal(1, r2)
+            assert.are.equal(0, d2)
+            local next_day = persist_epoch(2023, 11, 16, 9, 0, 0) * 1000
+            local restored_snap = assert(Loop.status(restored_session, scheduled_loop.id))
+            assert.are.equal("waiting", restored_snap.state)
+            assert.are.equal(next_day, restored_snap.next_wall_ms)
+        end)
+
+        it("keeps paused cron state without due or next_wall and ignores stale wall", function()
+            local session = make_session({ file_name = "cron-paused.jsonl" })
+            local key = key_of(session)
+            local loop = start_cron(session)
+            assert(Loop.pause(session, loop.id))
+            local record = record_at(path_of(key))
+            local item = record.loops[loop.id]
+            assert.are.equal("paused", item.state)
+            assert.are.equal("paused by user", item.paused_reason)
+            assert.is_nil(item.next_wall_ms)
+            assert.is_nil(item.next_due_at)
+            assert.is_nil(item.interval_ms)
+            local snap = assert(Loop.status(session, loop.id))
+            assert.is_nil(snap.next_wall_ms)
+            assert.is_nil(snap.next_due_at)
+
+            local restored_session = make_session({ file_name = "cron-paused-restored.jsonl" })
+            local paused_record = make_record({
+                ["cccc0001"] = make_cron_item("cccc0001", {
+                    state = "paused",
+                    paused_reason = "aborted by user",
+                    next_wall_ms = wall + DAY_MS,
+                }),
+            })
+            local restored, dropped, err = Loop.restore(restored_session, paused_record, nil)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local restored_snap = assert(Loop.status(restored_session, "cccc0001"))
+            assert.are.equal("paused", restored_snap.state)
+            assert.are.equal("aborted by user", restored_snap.paused_reason)
+            assert.is_nil(restored_snap.next_due_at)
+            assert.is_nil(restored_snap.next_wall_ms)
+            vim.wait(30, function()
+                return false
+            end, 5)
+            assert.are.equal(0, #restored_session.submissions)
+        end)
+
+        it("drops invalid cron/tz/interval records and leaves interval records unchanged", function()
+            local valid_expected = persist_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local session = make_session({ file_name = "cron-invalid.jsonl" })
+            local invalid_items = {
+                ["dddd0001"] = make_cron_item("dddd0001", { cron = "bad" }),
+                ["dddd0002"] = make_cron_item("dddd0002", { cron = 42 }),
+                ["dddd0003"] = make_cron_item("dddd0003", { tz = "Nowhere" }),
+                ["dddd0004"] = make_cron_item("dddd0004", { tz = 42 }),
+                ["dddd0005"] = make_cron_item("dddd0005", { interval_ms = 300000 }),
+                ["dddd0006"] = make_cron_item("dddd0006", { expires_at = wall - 1, created_at = wall - 10000 }),
+            }
+            invalid_items["cccc0001"] = make_cron_item("cccc0001")
+            local record = make_record(invalid_items)
+            local restored, dropped, err = Loop.restore(session, record, nil)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(6, dropped)
+            assert.is_not_nil(Loop.status(session, "cccc0001"))
+            for id in pairs(invalid_items) do
+                if id ~= "cccc0001" then
+                    assert.is_nil(Loop.status(session, id), "invalid record " .. id .. " must be dropped")
+                end
+            end
+            local valid = assert(Loop.status(session, "cccc0001"))
+            assert.are.equal(valid_expected, valid.next_wall_ms)
+            assert.are.equal(1, Store.VERSION)
+
+            local interval_session = make_session({ file_name = "interval-unchanged.jsonl" })
+            local interval_key = key_of(interval_session)
+            local interval_loop = start_loop(interval_session)
+            local interval_record = record_at(path_of(interval_key))
+            local interval_item = interval_record.loops[interval_loop.id]
+            assert.are.equal(300000, interval_item.interval_ms)
+            assert.is_nil(interval_item.cron)
+            assert.is_nil(interval_item.tz)
+            assert.is_nil(interval_item.next_wall_ms)
+            assert.is_not_nil(interval_item.next_due_at)
+
+            Loop.suspend(interval_session)
+            local restored_interval_session = make_session({ file_name = "interval-unchanged.jsonl" })
+            local r2, d2, e2 = Loop.restore(restored_interval_session, Store.read(interval_key), interval_key)
+            assert.is_nil(e2)
+            assert.are.equal(1, r2)
+            assert.are.equal(0, d2)
+            local interval_snap = assert(Loop.status(restored_interval_session, interval_loop.id))
+            assert.are.equal(300000, interval_snap.interval_ms)
+            assert.is_nil(interval_snap.cron)
+            assert.is_nil(interval_snap.tz)
+            assert.is_nil(interval_snap.next_wall_ms)
+        end)
+
+        it("applies jitter deterministically when restoring overdue cron records", function()
+            local expected = persist_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            Config.options.loop.cron.jitter_ms = 500
+            local max_seen = nil
+            Loop._set_random(function(max)
+                max_seen = max
+                return 250
+            end)
+            local session = make_session({ file_name = "cron-jitter.jsonl" })
+            local record = make_record({
+                ["eeee0001"] = make_cron_item("eeee0001", { next_wall_ms = wall - 1000 }),
+            })
+            local restored, dropped, err = Loop.restore(session, record, nil)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            assert.are.equal(500, max_seen)
+            local snap = assert(Loop.status(session, "eeee0001"))
+            assert.are.equal(expected + 250, snap.next_wall_ms)
+            assert.are.equal(MONO0 + (expected + 250 - WALL0), snap.next_due_at)
         end)
     end)
 end)

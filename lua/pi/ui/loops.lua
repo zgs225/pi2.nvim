@@ -64,6 +64,37 @@ local function prompt_source_of(loop)
     return sanitize_text(loop.prompt_source)
 end
 
+--- Sanitized cron expression of a loop snapshot, or "" when absent.
+---@param loop any
+---@return string
+local function cron_of(loop)
+    if type(loop) ~= "table" or type(loop.cron) ~= "string" then
+        return ""
+    end
+    return vim.trim(sanitize_text(loop.cron))
+end
+
+--- Sanitized IANA time zone of a loop snapshot, or "" when absent.
+---@param loop any
+---@return string
+local function tz_of(loop)
+    if type(loop) ~= "table" or type(loop.tz) ~= "string" then
+        return ""
+    end
+    return vim.trim(sanitize_text(loop.tz))
+end
+
+--- Deterministic UTC wall-clock text for an epoch-millisecond timestamp.
+---@param ms number
+---@return string?
+local function format_wall_utc(ms)
+    local ok, t = pcall(os.date, "!*t", math.floor(ms / 1000))
+    if not ok or type(t) ~= "table" then
+        return nil
+    end
+    return string.format("%04d-%02d-%02d %02d:%02d:%02d UTC", t.year, t.month, t.day, t.hour, t.min, t.sec)
+end
+
 ---@class pi.LoopsRow
 ---@field loop pi.Loop
 ---@field marker_col? integer 1-based byte column of the status dot
@@ -386,6 +417,14 @@ local function format_meta(loop, now_ms)
         local due = tonumber(loop.next_due_at)
         if due then
             parts[#parts + 1] = due <= now_ms and "due now" or ("next in " .. format_duration(due - now_ms))
+        end
+    end
+    local cron = cron_of(loop)
+    if cron ~= "" then
+        parts[#parts + 1] = "cron=" .. cron
+        local tz = tz_of(loop)
+        if tz ~= "" then
+            parts[#parts + 1] = "tz=" .. tz
         end
     end
     local source = prompt_source_of(loop)
@@ -830,7 +869,17 @@ local function preview_content(loop, now_ms)
     if raw.prompt_truncated then
         add("prompt truncated", "yes")
     end
-    add("interval", format_duration(loop.interval_ms or 0))
+    local cron = cron_of(loop)
+    if cron ~= "" then
+        add("cron", cron)
+        local tz = tz_of(loop)
+        if tz ~= "" then
+            add("tz", tz)
+        end
+    else
+        local interval_ms = tonumber(loop.interval_ms)
+        add("interval", format_duration(interval_ms or 0))
+    end
     local until_marker = type(loop.until_marker) == "string" and sanitize_text(loop.until_marker) or ""
     if until_marker ~= "" then
         add("until", until_marker)
@@ -851,6 +900,12 @@ local function preview_content(loop, now_ms)
         add("next due", due <= now_ms and "due now" or ("in " .. format_duration(due - now_ms)))
     else
         add("next due", "—")
+    end
+    if type(loop.next_wall_ms) == "number" then
+        local wall = format_wall_utc(loop.next_wall_ms)
+        if wall then
+            add("next wall", wall)
+        end
     end
     local started = tonumber(loop.last_started_at)
     add("last started", started and (format_duration(math.max(0, now_ms - started)) .. " ago") or "—")

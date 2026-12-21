@@ -294,12 +294,17 @@
 ---@field auto_open boolean Open the panel when a loop starts in the current tab's session (default true)
 ---@field open_with_chat boolean Open the panel together with the chat and keep it through layout switches (default false)
 
----@class pi.LoopConfig Session-scoped timed loops (`/loop`, `:PiLoop`, `pi.loop_*`)
+---@class pi.LoopCronConfig
+---@field default_tz? string IANA time zone used for cron/at loops when `tz=` is omitted (default nil: local timezone)
+---@field jitter_ms integer Maximum random delay added to cron occurrences in milliseconds (default 0: off)
+
+---@class pi.LoopConfig
 ---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
 ---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
 ---@field persist? boolean Persist loops to disk per session file and restore them when the session is reopened (default: true)
 ---@field persist_dir? string Directory for per-session loop state (default nil: `stdpath("data")/pi/loops`)
 ---@field panel pi.LoopPanelConfig
+---@field cron pi.LoopCronConfig Cron/at schedule options
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
 ---@field enabled? boolean Bound the file lists before pi summarises (default true)
@@ -874,6 +879,10 @@ local defaults = {
         max_consecutive_failures = 3,
         persist = true,
         persist_dir = nil,
+        cron = {
+            default_tz = nil,
+            jitter_ms = 0,
+        },
         panel = {
             position = "right",
             width = 0.2,

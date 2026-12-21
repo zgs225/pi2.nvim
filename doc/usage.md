@@ -280,7 +280,7 @@ Task state changes (`started`, `completed`, …) and every other custom extensio
 
 ## Loops
 
-A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes. Loops are local to π² (no extension, no model tool): the plugin only submits the prompt as an ordinary user message to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool.
+A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes — or at wall-clock times with a cron expression or `at=HH:MM`. Loops are local to π² (no extension, no model tool): the plugin only submits the prompt as an ordinary user message to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool.
 
 `/loop` appears in the prompt's `/` completion alongside the backend commands, with source metadata `local`.
 
@@ -294,19 +294,24 @@ Start a loop from the prompt with `/loop` or from the command line with `:PiLoop
 /loop 5m run the test suite and fix the first failure
 :PiLoop start 5m run the test suite and fix the first failure
 /loop 5m until=FINISHED check the test suite and fix one failure
+/loop cron="0 9 * * 1-5" tz=Asia/Shanghai check the overnight build
+/loop at=09:30 check the inbox
 ```
 
-The start syntax is `[interval] [max=N] [for=DURATION] [until=TEXT] [<prompt>]`:
+The start syntax is `/loop [interval] [cron="..."] [at=HH:MM] [tz=ZONE] [max=N] [for=DURATION] [until=TEXT] [prompt]` (`:PiLoop start` accepts the same grammar):
 
 | Part | Meaning |
 | --- | --- |
-| `interval` | Optional time between turns; units `s`, `m`, `h`, `d`, decimals allowed (e.g. `30s`, `1.5h`). Default `loop.default_interval_ms` (10 minutes). Values under one minute are clamped to 60 seconds with a warning. |
+| `interval` | Optional time between turns; units `s`, `m`, `h`, `d`, decimals allowed (e.g. `30s`, `1.5h`). Default `loop.default_interval_ms` (10 minutes). Values under one minute are clamped to 60 seconds with a warning. Cannot be combined with `cron=`/`at=`. |
+| `cron="EXPR"` | Optional strict five-field cron expression (`minute hour day-of-month month day-of-week`), quoted so the fields can contain spaces. See [Cron and at schedules](#cron-and-at-schedules). Cannot be combined with `interval`/a leading duration or `at=`. |
+| `at=HH:MM` | Optional daily time in strict two-digit 24-hour form, sugar for the cron expression `M H * * *`. Cannot be combined with `interval`/a leading duration or `cron=`. |
+| `tz=ZONE` | Optional IANA time zone for `cron=`/`at=` (e.g. `Asia/Shanghai`, `UTC`). Requires `cron=` or `at=`; without it the loop uses `loop.cron.default_tz` or the local time zone. |
 | `max=N` | Optional positive integer cap on iterations (`max=0` is rejected). Default: unlimited. |
-| `for=DURATION` | Optional expiry from creation (`s`/`m`/`h`/`d`), must be positive; may shorten the default 30-day lifetime, durations over 30 days are rejected. |
+| `for=DURATION` | Optional **expiry** from creation (`s`/`m`/`h`/`d`), must be positive; may shorten the default 30-day lifetime, durations over 30 days are rejected. It is not an interval; the API's `duration`/`expires_in_ms` option has the same expiry meaning. |
 | `until=TEXT` | Optional completion condition. `TEXT` is a single non-empty token with no whitespace; only that token is consumed, so any following tokens belong to `<prompt>`. `TEXT` is matched as a case-sensitive substring against the visible text of the round's last assistant message (see [Rules and limits](#rules-and-limits)). |
 | `<prompt>` | Optional; everything from the first non-option token on (trimmed). When omitted the loop resolves its prompt lazily from the default prompt sources under [Prompt source](#prompt-source) at start and before every round; an explicit prompt is literal and never reads files. It cannot start (first token) with the local control commands `/loop`, `/new`, `/tree`, `/fork` or `/clone` — those would never reach the backend. Other slash commands are sent to the backend as part of the prompt as usual. |
 
-`max=N`, `for=DURATION` and `until=TEXT` may come in any order after the optional interval. Management commands:
+`max=N`, `for=DURATION` and `until=TEXT` may come in any order after the optional interval or schedule. Quoting is supported only for `cron=`, `tz=` and `at=` (single or double quotes); an unclosed quote is an error, and the prompt remainder after the first non-option token is preserved as written (including its quotes and internal spacing). `cron=`/`at=` are mutually exclusive with an interval or leading duration and with each other, and `tz=` requires `cron=` or `at=`. Management commands:
 
 | Command | Action |
 | --- | --- |
@@ -325,6 +330,20 @@ Management subcommands are matched only when the first token is exactly `list`, 
 
 A bare `/loop` (and an options-only `/loop 5m max=3`) starts a loop using the resolved default prompt below.
 
+### Cron and at schedules
+
+`cron="EXPR"` uses a strict five-field cron expression: `minute hour day-of-month month day-of-week`. Each field accepts `*`, comma-separated lists (`1,15`), ranges (`1-5`) and steps (`*/5`, `0-30/10`); values are minute `0-59`, hour `0-23`, day-of-month `1-31`, month `1-12` and weekday `0-7` with both `0` and `7` meaning Sunday. When both day-of-month and day-of-week are restricted (neither is `*`), a date matches if **either** field matches (the standard Vixie cron OR rule). Names (`JAN`, `MON`), `L`, `W`, `?` and six-field/second-precision expressions are rejected, as are malformed ranges, steps and out-of-range values; an expression that can never match (for example `0 0 31 2 *`) errors when the next occurrence is computed.
+
+`at=HH:MM` is sugar for a daily schedule: a strict two-digit 24-hour `HH:MM` time is normalized to `M H * * *`. `at=` and `cron=` are mutually exclusive. `tz=ZONE` selects an IANA time zone (for example `Asia/Shanghai`, `America/New_York` or `UTC`); when omitted the loop uses `loop.cron.default_tz`, and when that is `nil` the local time zone. `tz=` requires `cron=` or `at=`. `cron=` and `at=` cannot be combined with an interval or leading duration (nor with each other); `max=`, `for=` and `until=` work with every schedule kind. Remember that `for=DURATION` (and the API's `duration`/`expires_in_ms`) is an **expiry**, not an interval.
+
+Quoting works for `cron=`, `tz=` and `at=` (single or double quotes), e.g. `/loop cron="0 9 * * 1-5" tz="Asia/Shanghai" check the build`; other options keep their single-token syntax, an unclosed quote is an error, and the prompt remainder after the first non-option token is preserved verbatim.
+
+A cron/at loop never runs immediately: at start, after each settled round, and on resume the next occurrence is computed strictly after the current wall-clock time (a time matching the current minute is skipped for the next one). Resume waits for that next occurrence instead of starting at once (unlike an interval loop). While the session is busy, missed occurrences coalesce into at most one round when it becomes idle — there is no per-occurrence catch-up. `run_now` runs one extra round without moving the scheduled next occurrence, is coalesced while busy, and still obeys `max=`, expiry and `until=`.
+
+DST transitions follow the chosen zone's wall clock: a spring-forward local time that does not exist is skipped and the loop waits for the next valid matching occurrence; a fall-back repeated local time fires once, at the earlier UTC instant. `loop.cron.jitter_ms` (default `0`, off) adds a random delay of up to that many milliseconds to cron occurrences.
+
+The default 30-day expiry still applies to cron/at loops and can expire before a far-off next occurrence (for example a yearly date or `0 0 29 2 *`); `for=` can only shorten it. The persisted per-session record stores the schedule fields (`cron`, optional `tz` and the next wall time) with the usual loop state, so a restored cron loop keeps its schedule and occurrences missed while Neovim was closed are not replayed.
+
 ### Prompt source
 
 When a start omits `<prompt>`, the loop resolves its prompt lazily from the first available source in this order:
@@ -341,13 +360,13 @@ Prompt files are read as plain text with no template substitution, regular files
 
 - **At most 50 active loops per session.** Starting one past the cap is rejected.
 - **One loop-triggered turn at a time per session.** Serial execution; when several loops are due they are coalesced (no catch-up runs) and run in order of `next_due_at`, then creation order. A loop only starts when the session is idle and its RPC is alive — not while streaming, compacting, retrying or detached-busy.
-- **First turn starts immediately** when the session is idle. Each later turn is due `interval` after that loop's previous `agent_settled` time.
+- **First turn starts immediately** for interval loops when the session is idle; cron/at loops wait for their next wall-clock occurrence (see [Cron and at schedules](#cron-and-at-schedules)). Each later interval turn is due `interval` after that loop's previous `agent_settled` time; cron/at loops schedule the next matching occurrence after settling.
 - **Abort pauses the loop.** An aborted loop turn pauses that loop (reason `aborted`); it continues only after `resume`.
 - **Errors pause after consecutive failures.** A failed loop turn increments that loop's `consecutive_failures`; the loop pauses at `loop.max_consecutive_failures` (default 3). Any successful turn resets the count to 0.
-- **Expiry and max iterations.** A loop expires 30 days after creation by default (or sooner with `for=`); reaching expiry or `max=N` removes the loop with a notice.
+- **Expiry and max iterations.** A loop expires 30 days after creation by default (or sooner with `for=`); reaching expiry or `max=N` removes the loop with a notice. For a cron/at loop the default expiry still applies and may arrive before a far next occurrence, so the loop can expire without running again.
 - **Completion condition.** With `until=TEXT`, each round that settles without error and was not aborted is checked: if the visible text of the round's last assistant message contains `TEXT` (case-sensitive substring), the loop is removed with the notice `Loop <id> finished (completion condition met)`. Error and aborted rounds do not trigger it, and extra rounds from `/loop run` are checked the same way.
 - **No token or cost budget.** Loops do not meter tokens or cost; pause or stop them yourself.
-- **Persistent by default.** Loops are saved per session under `loop.persist_dir` (default `stdpath("data")/pi/loops`) and restored when that session is reopened, including after a Neovim restart: closing the session/tab, stopping its RPC process (`:PiStop`) or quitting preserves them. Restoring revalidates every record — paused loops stay paused, a saved running loop returns waiting, an overdue loop runs at most one catch-up round once the session is idle, future due times keep their remaining delay, and expired or `max=N`-reached loops are dropped. A restored loop still submits through the normal prompt path and obeys the same permissions and limits. Restoring does not auto-open the Loops panel; a notification reports the restored count (invalid or over-limit entries are dropped with a warning). Per-session files untouched for 30 days are pruned by a deferred, bounded sweep; `setup()` never reads or scans the loop directory. Stopping a loop saves the remaining list (stopping the last one deletes the saved record), and replacing the current conversation (`/new`, `:PiFork`, `:PiClone`, a `:PiTree` branch switch, or resuming another session into the tab) discards the current conversation's saved loops; resuming a session restores that session's own record. `loop.persist = false` disables all loop disk persistence (no reads or writes). Hiding the chat/UI (`:PiToggleChat`, closing the Loops panel) keeps them running.
+- **Persistent by default.** Loops are saved per session under `loop.persist_dir` (default `stdpath("data")/pi/loops`) and restored when that session is reopened, including after a Neovim restart: closing the session/tab, stopping its RPC process (`:PiStop`) or quitting preserves them. Saved cron/at records keep their schedule fields (`cron`, optional `tz` and next wall time) and missed occurrences while closed are not replayed. Restoring revalidates every record — paused loops stay paused, a saved running loop returns waiting, an overdue interval loop runs at most one catch-up round once the session is idle, future due times keep their remaining delay, and expired or `max=N`-reached loops are dropped. A restored loop still submits through the normal prompt path and obeys the same permissions and limits. Restoring does not auto-open the Loops panel; a notification reports the restored count (invalid or over-limit entries are dropped with a warning). Per-session files untouched for 30 days are pruned by a deferred, bounded sweep; `setup()` never reads or scans the loop directory. Stopping a loop saves the remaining list (stopping the last one deletes the saved record), and replacing the current conversation (`/new`, `:PiFork`, `:PiClone`, a `:PiTree` branch switch, or resuming another session into the tab) discards the current conversation's saved loops; resuming a session restores that session's own record. `loop.persist = false` disables all loop disk persistence (no reads or writes). Hiding the chat/UI (`:PiToggleChat`, closing the Loops panel) keeps them running.
 - **Corrupt records are isolated.** A damaged or unknown-version loop file warns once and is quarantined next to the original as `<key>.json.corrupt`, never crashing or blocking other sessions; invalid entries are dropped and the rest restored.
 - **No new permission model.** Each loop turn is a normal prompt submission through the session's chat path; it inherits the session's model/thinking/tools and any installed diff-review/permission extension. No LLM tool is registered; the model cannot create, list or manage loops.
 
@@ -365,7 +384,7 @@ It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and i
 
 ### The Loops panel
 
-`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a resolved prompt source adds `source=<prompt_source>` metadata. Preview metadata uses `PiLoopsPreviewMeta` and includes `source`, `prompt path` when read from a file, and `prompt truncated` when truncated.
+`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a resolved prompt source adds `source=<prompt_source>` metadata, and a cron loop adds `cron=<expr>` (plus `tz=<zone>` when set). Preview metadata uses `PiLoopsPreviewMeta` and includes `source`, `prompt path` when read from a file, `prompt truncated` when truncated, `cron`/`tz` for cron loops (omitting `interval`), and an absolute `next wall` UTC time when the next wall occurrence is known.
 
 | Key | Action |
 | --- | --- |
@@ -393,7 +412,7 @@ q        Close the list
 ?        Toggle this help
 ```
 
-`p` opens a read-only preview float for the loop under the cursor: full prompt, source (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a file, `prompt truncated` when truncated, id, state, interval, iterations (and `max` when set), `until` (when set), created/expires times, next due and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
+`p` opens a read-only preview float for the loop under the cursor: full prompt, source (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a file, `prompt truncated` when truncated, id, state, interval (or `cron` and optional `tz` for cron loops), iterations (and `max` when set), `until` (when set), created/expires times, next due (plus `next wall` in UTC for cron loops), and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
 
 The panel lives in the **right column** by default (`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`, `loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's current session gets loops and the panel is not open; an auto-opened panel closes itself when the last loop is removed unless you are focused on it (deferred until focus leaves). `loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default `auto_open` still opens it when a loop appears.
 

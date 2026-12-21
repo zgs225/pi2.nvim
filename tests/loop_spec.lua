@@ -285,6 +285,51 @@ local function track_io(fn)
     return result, counts
 end
 
+local function test_days_from_civil(year, month, day)
+    local y = year
+    if month <= 2 then
+        y = y - 1
+    end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local mp = month + (month > 2 and -3 or 9)
+    local doy = math.floor((153 * mp + 2) / 5) + day - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+end
+
+local function test_utc_epoch(year, month, day, hour, min, sec)
+    return test_days_from_civil(year, month, day) * 86400 + hour * 3600 + (min or 0) * 60 + (sec or 0)
+end
+
+local function test_offset_value(offset_sec)
+    if type(offset_sec) == "table" then
+        return offset_sec.value
+    end
+    return offset_sec
+end
+
+local function make_fake_tz(offset_sec, local_hook)
+    return {
+        zone = "fake",
+        epoch_to_local = function(epoch_sec)
+            local dt = os.date("!*t", math.floor(epoch_sec) + test_offset_value(offset_sec))
+            return { year = dt.year, month = dt.month, day = dt.day, hour = dt.hour, min = dt.min, sec = dt.sec }
+        end,
+        local_to_epochs = function(year, month, day, hour, min, sec)
+            if local_hook then
+                local custom = local_hook(year, month, day, hour, min, sec)
+                if custom ~= nil then
+                    return custom
+                end
+            end
+            return { test_utc_epoch(year, month, day, hour, min, sec or 0) - test_offset_value(offset_sec) }
+        end,
+    }
+end
+
+local WALL0 = 1700000000000
+
 describe("pi.loop", function()
     before_each(function()
         now = 1000000
@@ -1961,6 +2006,482 @@ describe("pi.loop", function()
             local value = Loop.now_ms()
             assert.are.equal("number", type(value))
             assert.is_true(value == math.floor(value))
+        end)
+    end)
+
+    describe("cron, at, tz and wall-clock scheduling", function()
+        local wall
+        local saved_cron_cfg
+        local offset_ref
+        local local_provider
+        local zone_providers
+        local provider_calls
+
+        local function install_provider()
+            provider_calls = {}
+            Loop._set_tz_provider(function(zone)
+                provider_calls[#provider_calls + 1] = zone
+                if zone == nil or zone == "local" then
+                    return local_provider
+                end
+                local provider = zone_providers[zone]
+                if provider then
+                    return provider
+                end
+                return nil, "unknown zone " .. tostring(zone)
+            end)
+        end
+
+        local function start_cron(session, overrides)
+            local opts =
+                vim.tbl_extend("force", { prompt = "cron check", cron = "0 9 * * *", tz = "UTC" }, overrides or {})
+            local loop, err = Loop.start(session, opts)
+            assert.is_nil(err)
+            assert.is_not_nil(loop)
+            return loop
+        end
+
+        local function advance_both(ms)
+            now = now + ms
+            wall = wall + ms
+        end
+
+        before_each(function()
+            wall = WALL0
+            Loop._set_wall_clock(function()
+                return wall
+            end)
+            saved_cron_cfg = vim.deepcopy(Config.options.loop.cron)
+            Config.options.loop.cron = { default_tz = nil, jitter_ms = 0 }
+            offset_ref = { value = 0 }
+            local_provider = make_fake_tz(offset_ref)
+            zone_providers = {
+                UTC = make_fake_tz(0),
+                ["Asia/Shanghai"] = make_fake_tz(8 * 3600),
+            }
+            install_provider()
+        end)
+
+        after_each(function()
+            Config.options.loop.cron = saved_cron_cfg
+            Loop._set_random(nil)
+            Loop._set_tz_provider(nil)
+            Loop._set_wall_clock(nil)
+        end)
+
+        it("parses cron/at/tz options, quotes, conflicts and preserves raw prompts", function()
+            local opts, err = Loop.parse_start_args('cron="0 9 * * 1-5" tz="Asia/Shanghai" check   deploy')
+            assert.is_nil(err)
+            assert.are.equal("0 9 * * 1,2,3,4,5", opts.cron)
+            assert.are.equal("Asia/Shanghai", opts.tz)
+            assert.are.equal("check   deploy", opts.prompt)
+            assert.is_nil(opts.interval_ms)
+            assert.are.equal(30 * DAY_MS, opts.expires_in_ms)
+
+            opts = assert(Loop.parse_start_args("at='09:05' tz=UTC max=3 until=DONE"))
+            assert.are.equal("5 9 * * *", opts.cron)
+            assert.are.equal("UTC", opts.tz)
+            assert.are.equal(3, opts.max_iterations)
+            assert.are.equal("DONE", opts.until_marker)
+            assert.is_nil(opts.prompt)
+            assert.is_nil(opts.interval_ms)
+
+            opts = assert(Loop.parse_start_args("at=09:00 check"))
+            assert.are.equal("0 9 * * *", opts.cron)
+            assert.are.equal("check", opts.prompt)
+            assert.is_nil(opts.tz)
+
+            opts = assert(Loop.parse_start_args('5m "hello   world"'))
+            assert.are.equal('"hello   world"', opts.prompt)
+            assert.are.equal(300000, opts.interval_ms)
+
+            local cases = {
+                'cron="0 9 * * *" at=09:00',
+                'cron="0 9 * * *" cron="1 9 * * *"',
+                "at=09:00 at=10:00",
+                "tz=UTC tz=UTC",
+                'cron="0 9 * * *" tz=UTC tz=UTC',
+                '5m cron="0 9 * * *"',
+                "5m 6m check",
+                "tz=UTC check",
+                'cron="0 9 * * *',
+                'tz="UTC',
+                'at="09:00',
+                "at=24:00",
+                'cron="bad"',
+            }
+            for _, text in ipairs(cases) do
+                local bad, bad_err = Loop.parse_start_args(text)
+                assert.is_nil(bad, "expected failure for: " .. text)
+                assert.is_truthy(bad_err, "expected error for: " .. text)
+            end
+            local unterminated, unterminated_err = Loop.parse_start_args('cron="0 9 * * *')
+            assert.is_nil(unterminated)
+            assert.is_truthy(unterminated_err:find("unterminated quote", 1, true))
+        end)
+
+        it("does not coerce /loop 5m list and /loop list management", function()
+            local session = make_session()
+            assert.is_true(Loop.handle_slash(session, "/loop 5m list"))
+            local literal = Loop.list(session)[1]
+            assert.are.equal("list", literal.prompt)
+            assert.are.equal("literal", literal.prompt_source)
+            respond(session.submissions[1])
+            settle(session)
+
+            local other = make_session()
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(other, "/loop list"))
+            assert.are.equal(0, #Loop.list(other))
+            assert.is_truthy(has_notification("No loops", "info"))
+        end)
+
+        it("starts cron/at loops strictly in the future without immediate submission", function()
+            local expected = test_utc_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            local session = make_session()
+            local loop = assert(Loop.start(session, { prompt = "cron", cron = "0 9 * * *", tz = "UTC" }))
+            assert.are.equal("waiting", loop.state)
+            assert.are.equal(0, #session.submissions)
+            assert.are.equal("0 9 * * *", loop.cron)
+            assert.are.equal("UTC", loop.tz)
+            assert.is_nil(loop.interval_ms)
+            assert.are.equal(expected, loop.next_wall_ms)
+            assert.are.equal(now + (expected - wall), loop.next_due_at)
+
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("0 9 * * *", snap.cron)
+            assert.are.equal("UTC", snap.tz)
+            assert.are.equal(expected, snap.next_wall_ms)
+            assert.is_nil(snap.interval_ms)
+
+            local at_session = make_session()
+            local at_loop = assert(Loop.start(at_session, { prompt = "at", at = "09:00", tz = "UTC" }))
+            assert.are.equal("0 9 * * *", at_loop.cron)
+            assert.are.equal(expected, at_loop.next_wall_ms)
+            assert.are.equal(0, #at_session.submissions)
+
+            local sh_expected = test_utc_epoch(2023, 11, 15, 1, 0, 0) * 1000
+            Config.options.loop.cron.default_tz = "Asia/Shanghai"
+            local sh_session = make_session()
+            local sh = assert(Loop.start(sh_session, { prompt = "sh", cron = "0 9 * * *" }))
+            assert.are.equal("Asia/Shanghai", sh.tz)
+            assert.are.equal(sh_expected, sh.next_wall_ms)
+
+            local local_session = make_session()
+            local local_loop = assert(Loop.start(local_session, { prompt = "local", cron = "0 9 * * *", tz = "local" }))
+            assert.is_nil(local_loop.tz)
+            assert.are.equal(expected, local_loop.next_wall_ms)
+
+            Config.options.loop.cron = nil
+            local guarded_session = make_session()
+            local guarded = assert(Loop.start(guarded_session, { prompt = "guarded", cron = "0 9 * * *" }))
+            assert.is_nil(guarded.tz)
+            assert.are.equal(expected, guarded.next_wall_ms)
+            Config.options.loop.cron = { default_tz = nil, jitter_ms = 0 }
+
+            local bad_cases = {
+                { prompt = "x", cron = "bad" },
+                { prompt = "x", cron = 42 },
+                { prompt = "x", at = "9:00" },
+                { prompt = "x", cron = "0 9 * * *", at = "09:00" },
+                { prompt = "x", cron = "0 9 * * *", interval = "5m" },
+                { prompt = "x", cron = "0 9 * * *", interval_ms = 60000 },
+                { prompt = "x", tz = "UTC" },
+                { prompt = "x", cron = "0 9 * * *", tz = "Nowhere" },
+                { prompt = "x", cron = "0 9 * * *", tz = "" },
+                { prompt = "x", cron = "0 9 * * *", tz = 42 },
+            }
+            for _, opts in ipairs(bad_cases) do
+                local bad, bad_err = Loop.start(make_session(), opts)
+                assert.is_nil(bad)
+                assert.is_truthy(bad_err)
+            end
+            Loop._set_tz_provider(function()
+                return {}
+            end)
+            local bad_provider, provider_err = Loop.start(make_session(), { prompt = "x", cron = "0 9 * * *" })
+            assert.is_nil(bad_provider)
+            assert.is_truthy(provider_err:find("missing", 1, true))
+        end)
+
+        it("applies jitter deterministically and ignores invalid jitter config", function()
+            local base = test_utc_epoch(2023, 11, 15, 9, 0, 0) * 1000
+            Config.options.loop.cron.jitter_ms = 5000
+            local max_seen = nil
+            Loop._set_random(function(max)
+                max_seen = max
+                return 1234
+            end)
+            local loop = start_cron(make_session())
+            assert.are.equal(5000, max_seen)
+            assert.are.equal(base + 1234, loop.next_wall_ms)
+            assert.are.equal(now + (base + 1234 - wall), loop.next_due_at)
+
+            Config.options.loop.cron.jitter_ms = -5
+            Loop._set_random(function()
+                error("random must not be called")
+            end)
+            local clamped = start_cron(make_session())
+            assert.are.equal(base, clamped.next_wall_ms)
+
+            Config.options.loop.cron.jitter_ms = 2.5
+            local fractional = start_cron(make_session())
+            assert.are.equal(base, fractional.next_wall_ms)
+        end)
+
+        it("keeps list, status and formatting snapshots free of provider and disk I/O", function()
+            local session = make_session()
+            local loop = start_cron(session)
+            provider_calls = {}
+            local listed, status_result = nil, nil
+            local _, counts = track_io(function()
+                listed = Loop.list(session)
+                status_result = Loop.status(session, loop.id)
+            end)
+            assert.are.equal(0, #provider_calls)
+            assert.are.equal(0, counts.stat + counts.lstat + counts.open + counts.read + counts.resolve)
+            assert.are.equal("0 9 * * *", listed[1].cron)
+            assert.are.equal("UTC", listed[1].tz)
+            assert.are.equal(loop.next_wall_ms, listed[1].next_wall_ms)
+            assert.is_nil(listed[1].interval_ms)
+            assert.is_nil(status_result.interval_ms)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            local list_msg = nil
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    list_msg = entry.message
+                end
+            end
+            assert.is_not_nil(list_msg)
+            assert.is_truthy(list_msg:find("cron=0 9 * * *", 1, true))
+            assert.is_truthy(list_msg:find("tz=UTC", 1, true))
+            assert.is_nil(list_msg:find(" every ", 1, true))
+            assert.is_nil(list_msg:find("interval=", 1, true))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            local status_msg = nil
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    status_msg = entry.message
+                end
+            end
+            assert.is_not_nil(status_msg)
+            assert.is_truthy(status_msg:find("cron=0 9 * * *", 1, true))
+            assert.is_truthy(status_msg:find("tz=UTC", 1, true))
+            assert.is_nil(status_msg:find("interval=", 1, true))
+            assert.are.equal(0, #provider_calls)
+
+            local interval_session = make_session()
+            local interval_loop = assert(Loop.start(interval_session, { prompt = "i", interval = "5m" }))
+            assert.are.equal(300000, interval_loop.interval_ms)
+            assert.is_nil(interval_loop.cron)
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(interval_session, "/loop list"))
+            assert.is_truthy(has_notification("every 5m", "info"))
+            assert.is_false(has_notification("cron=", "info"))
+        end)
+
+        it("settles cron rounds to the next occurrence and clears schedule on pause/abort/max/expiry", function()
+            local session = make_session()
+            local loop = start_cron(session)
+            now = loop.next_due_at
+            wall = loop.next_wall_ms
+            Loop._tick()
+            assert.are.equal(1, #session.submissions)
+            local running = assert(Loop.status(session, loop.id))
+            assert.are.equal("running", running.state)
+            assert.is_nil(running.next_wall_ms)
+            respond(session.submissions[1])
+            settle(session)
+            local next_target = test_utc_epoch(2023, 11, 16, 9, 0, 0) * 1000
+            local waiting = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", waiting.state)
+            assert.are.equal(next_target, waiting.next_wall_ms)
+            assert.are.equal(now + (next_target - wall), waiting.next_due_at)
+
+            now = waiting.next_due_at
+            wall = waiting.next_wall_ms
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session, { error = true, error_message = "boom" })
+            local after_error = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", after_error.state)
+            assert.are.equal(1, after_error.consecutive_failures)
+            local error_target = test_utc_epoch(2023, 11, 17, 9, 0, 0) * 1000
+            assert.are.equal(error_target, after_error.next_wall_ms)
+            assert.are.equal(now + (error_target - wall), after_error.next_due_at)
+
+            now = after_error.next_due_at
+            wall = after_error.next_wall_ms
+            Loop._tick()
+            assert.are.equal(3, #session.submissions)
+            respond(session.submissions[3])
+            settle(session, { aborted = true })
+            local aborted = assert(Loop.status(session, loop.id))
+            assert.are.equal("paused", aborted.state)
+            assert.is_nil(aborted.next_due_at)
+            assert.is_nil(aborted.next_wall_ms)
+
+            local subs_before = #session.submissions
+            assert(Loop.resume(session, loop.id))
+            assert.are.equal(subs_before, #session.submissions)
+            local resumed = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", resumed.state)
+            local resume_target = test_utc_epoch(2023, 11, 18, 9, 0, 0) * 1000
+            assert.are.equal(resume_target, resumed.next_wall_ms)
+            assert.are.equal(now + (resume_target - wall), resumed.next_due_at)
+
+            assert(Loop.pause(session, loop.id))
+            local paused = assert(Loop.status(session, loop.id))
+            assert.are.equal("paused", paused.state)
+            assert.is_nil(paused.next_due_at)
+            assert.is_nil(paused.next_wall_ms)
+
+            local max_session = make_session()
+            local max_loop = start_cron(max_session, { max_iterations = 1 })
+            now = max_loop.next_due_at
+            wall = max_loop.next_wall_ms
+            Loop._tick()
+            respond(max_session.submissions[1])
+            settle(max_session)
+            assert.are.equal(0, #Loop.list(max_session))
+
+            local exp_session = make_session()
+            local exp_loop = start_cron(exp_session, { expires_in_ms = 1000 })
+            now = exp_loop.expires_at
+            wall = now
+            Loop._tick()
+            assert.are.equal(0, #Loop.list(exp_session))
+            assert.are.equal(0, #exp_session.submissions)
+        end)
+
+        it("preserves cron due/wall across run_now extras and busy pending extras", function()
+            local session = make_session()
+            local loop = start_cron(session)
+            local target = loop.next_wall_ms
+            local due = loop.next_due_at
+            assert(Loop.run_now(session, loop.id))
+            assert.are.equal(1, #session.submissions)
+            local running = assert(Loop.status(session, loop.id))
+            assert.are.equal("running", running.state)
+            assert.are.equal(1, running.iterations)
+            assert.are.equal(target, running.next_wall_ms)
+            assert.are.equal(due, running.next_due_at)
+            advance_both(1000)
+            respond(session.submissions[1])
+            settle(session)
+            local after_extra = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", after_extra.state)
+            assert.are.equal(target, after_extra.next_wall_ms)
+            assert.are.equal(due, after_extra.next_due_at)
+
+            session.streaming = true
+            assert(Loop.run_now(session, loop.id))
+            local pending = assert(Loop.status(session, loop.id))
+            assert.are.equal(target, pending.next_wall_ms)
+            assert.are.equal(due, pending.next_due_at)
+            session.streaming = false
+            Loop.on_session_idle(session)
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session)
+            local final = assert(Loop.status(session, loop.id))
+            assert.are.equal(target, final.next_wall_ms)
+            assert.are.equal(due, final.next_due_at)
+        end)
+
+        it("orders mixed interval and cron loops by due time", function()
+            local session = make_session()
+            local interval_loop = assert(Loop.start(session, { prompt = "interval", interval = "1m" }))
+            respond(session.submissions[1])
+            settle(session)
+            local interval_due = assert(Loop.status(session, interval_loop.id)).next_due_at
+            assert.are.equal(now + 60000, interval_due)
+
+            local cron_loop = start_cron(session, { prompt = "cron", cron = "* * * * *", tz = "UTC" })
+            local cron_target = test_utc_epoch(2023, 11, 14, 22, 14, 0) * 1000
+            assert.are.equal(cron_target, cron_loop.next_wall_ms)
+            local cron_due = cron_loop.next_due_at
+            assert.is_true(cron_due > now and cron_due < interval_due)
+
+            now = cron_due
+            wall = cron_target
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            assert.are.equal(cron_loop.id, session.submissions[2].meta.loop_id)
+        end)
+
+        it("revalidates waiting cron loops across wall jumps and local tz changes", function()
+            local session = make_session()
+            local loop = start_cron(session, { prompt = "local", tz = "local" })
+            local target = loop.next_wall_ms
+            local due = loop.next_due_at
+            wall = wall - 300000
+            now = now + 1000
+            Loop.on_session_idle(session)
+            local backward = assert(Loop.status(session, loop.id))
+            assert.are.equal(target, backward.next_wall_ms)
+            assert.are.equal(now + (target - wall), backward.next_due_at)
+            assert.is_true(backward.next_due_at > due)
+            assert.are.equal(0, #session.submissions)
+
+            session._detached_busy = true
+            wall = target + 5000
+            now = now + 5000
+            Loop.on_session_idle(session)
+            local forward = assert(Loop.status(session, loop.id))
+            assert.are.equal(now, forward.next_due_at)
+            assert.are.equal(0, #session.submissions)
+            session._detached_busy = false
+            Loop._tick()
+            assert.are.equal(1, #session.submissions)
+            respond(session.submissions[1])
+            settle(session)
+            local after_catchup = assert(Loop.status(session, loop.id))
+            assert.is_true(after_catchup.next_wall_ms > wall)
+            assert.is_true(after_catchup.next_due_at > now)
+
+            local tz_session = make_session()
+            local tz_loop = start_cron(tz_session, { prompt = "local-tz", tz = "local" })
+            local old_target = tz_loop.next_wall_ms
+            offset_ref.value = 3600
+            Loop.on_session_idle(tz_session)
+            local changed = assert(Loop.status(tz_session, tz_loop.id))
+            assert.are.equal(old_target - 3600000, changed.next_wall_ms)
+            assert.are.equal(now + (changed.next_wall_ms - wall), changed.next_due_at)
+            assert.are.equal(0, #tz_session.submissions)
+
+            local fixed_session = make_session()
+            local fixed_loop = start_cron(fixed_session, { prompt = "fixed", tz = "UTC" })
+            local fixed_target = fixed_loop.next_wall_ms
+            provider_calls = {}
+            offset_ref.value = 7200
+            Loop.on_session_idle(fixed_session)
+            local fixed = assert(Loop.status(fixed_session, fixed_loop.id))
+            assert.are.equal(fixed_target, fixed.next_wall_ms)
+            assert.are.equal(0, #provider_calls)
+        end)
+
+        it("forwards cron/at/tz through /loop and :PiLoop start", function()
+            local slash_session = make_session()
+            assert.is_true(Loop.handle_slash(slash_session, '/loop cron="0 9 * * *" tz="UTC" slash check'))
+            local slash_loop = Loop.list(slash_session)[1]
+            assert.are.equal("0 9 * * *", slash_loop.cron)
+            assert.are.equal("UTC", slash_loop.tz)
+            assert.are.equal("slash check", slash_loop.prompt)
+            assert.are.equal(0, #slash_session.submissions)
+
+            local cmd_session = make_session()
+            assert.is_true(Loop.run_command(cmd_session, "start at=09:00 tz=Asia/Shanghai cmd check"))
+            local cmd_loop = Loop.list(cmd_session)[1]
+            assert.are.equal("0 9 * * *", cmd_loop.cron)
+            assert.are.equal("Asia/Shanghai", cmd_loop.tz)
+            assert.are.equal("cmd check", cmd_loop.prompt)
+            assert.are.equal(0, #cmd_session.submissions)
         end)
     end)
 end)

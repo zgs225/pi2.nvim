@@ -21,7 +21,7 @@ local cache = {}
 --- Built-in slash commands handled locally, not provided by the pi backend.
 ---@type pi.SlashCommand[]
 local local_commands = {
-    { name = "loop", description = "Repeat a prompt on an interval (default prompt / loop.md)", source = "local" },
+    { name = "loop", description = "Repeat a prompt on an interval or cron schedule", source = "local" },
 }
 
 ---@type boolean

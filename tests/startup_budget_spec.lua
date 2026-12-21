@@ -242,11 +242,16 @@ describe("startup sub-session budget", function()
         local saved_loop_prompt = package.loaded["pi.loop_prompt"]
         local saved_loop_module = package.loaded["pi.loop"]
         local saved_loop_store_module = package.loaded["pi.loop_store"]
+        local saved_cron_module = package.loaded["pi.cron"]
+        local saved_tz_module = package.loaded["pi.tz"]
         local saved_loop_cfg = vim.deepcopy(Config.options.loop)
         local saved_xdg = vim.env.XDG_DATA_HOME
+        local saved_tzdir = vim.env.TZDIR
         package.loaded["pi.loop_prompt"] = nil
         package.loaded["pi.loop"] = nil
         package.loaded["pi.loop_store"] = nil
+        package.loaded["pi.cron"] = nil
+        package.loaded["pi.tz"] = nil
         -- Point both configured and default loop persistence dirs inside the
         -- temp agent dir, with a seeded record present: setup must touch none.
         local loop_persist_dir = agent_dir .. "/loops"
@@ -254,6 +259,13 @@ describe("startup sub-session budget", function()
         local seeded_loop = assert(io.open(loop_persist_dir .. "/deadbeef.json", "w"))
         seeded_loop:write('{"version":1,"loops":{}}')
         seeded_loop:close()
+        -- Seed a temp zoneinfo root: setup must never read timezone files.
+        local zoneinfo_dir = agent_dir .. "/zoneinfo"
+        vim.fn.mkdir(zoneinfo_dir, "p")
+        local seeded_zone = assert(io.open(zoneinfo_dir .. "/UTC", "w"))
+        seeded_zone:write("TZif fixture sentinel")
+        seeded_zone:close()
+        vim.env.TZDIR = zoneinfo_dir
         local xdg_root = agent_dir .. "/xdg"
         vim.env.XDG_DATA_HOME = xdg_root
         Config.options.loop = vim.tbl_deep_extend("force", Config.options.loop or {}, {
@@ -262,6 +274,7 @@ describe("startup sub-session budget", function()
         })
         local loop_prompt_io = 0
         local loop_store_io = 0
+        local zoneinfo_io = 0
         local loop_default_dir = xdg_root .. "/pi/loops"
         local function count_loop_path(path)
             if type(path) ~= "string" then
@@ -275,12 +288,16 @@ describe("startup sub-session budget", function()
             elseif path:sub(1, #loop_default_dir) == loop_default_dir then
                 loop_store_io = loop_store_io + 1
             end
+            if path:find("zoneinfo", 1, true) then
+                zoneinfo_io = zoneinfo_io + 1
+            end
         end
         local real_fs_stat = vim.uv.fs_stat
         local real_fs_lstat = vim.uv.fs_lstat
         local real_fs_open = vim.uv.fs_open
         local real_fs_opendir = vim.uv.fs_opendir
         local real_fs_mkdir = vim.uv.fs_mkdir
+        local real_fs_scandir = vim.uv.fs_scandir
         vim.uv.fs_stat = function(path, ...)
             count_loop_path(path)
             return real_fs_stat(path, ...)
@@ -305,12 +322,20 @@ describe("startup sub-session budget", function()
                 return real_fs_mkdir(path, ...)
             end
         end
+        if type(real_fs_scandir) == "function" then
+            vim.uv.fs_scandir = function(path, ...)
+                count_loop_path(path)
+                return real_fs_scandir(path, ...)
+            end
+        end
         local ok, err = pcall(function()
             require("pi").setup({})
         end)
         local loop_prompt_loaded = package.loaded["pi.loop_prompt"]
         local loop_module_loaded = package.loaded["pi.loop"]
         local loop_store_loaded = package.loaded["pi.loop_store"]
+        local cron_module_loaded = package.loaded["pi.cron"]
+        local tz_module_loaded = package.loaded["pi.tz"]
         Manifest.scopes = real_scopes
         vim.uv.fs_stat = real_fs_stat
         vim.uv.fs_lstat = real_fs_lstat
@@ -321,11 +346,17 @@ describe("startup sub-session budget", function()
         if type(real_fs_mkdir) == "function" then
             vim.uv.fs_mkdir = real_fs_mkdir
         end
+        if type(real_fs_scandir) == "function" then
+            vim.uv.fs_scandir = real_fs_scandir
+        end
         package.loaded["pi.loop_prompt"] = saved_loop_prompt
         package.loaded["pi.loop"] = saved_loop_module
         package.loaded["pi.loop_store"] = saved_loop_store_module
+        package.loaded["pi.cron"] = saved_cron_module
+        package.loaded["pi.tz"] = saved_tz_module
         Config.options.loop = saved_loop_cfg
         vim.env.XDG_DATA_HOME = saved_xdg
+        vim.env.TZDIR = saved_tzdir
         assert(ok, err)
 
         assert.is_true(#scopes_calls >= 1, "setup must still rebuild the visible scopes")
@@ -341,7 +372,10 @@ describe("startup sub-session budget", function()
         assert.equals(0, loop_prompt_io, "setup must not stat/open loop.md files")
         assert.is_nil(loop_module_loaded, "setup must not require pi.loop")
         assert.is_nil(loop_store_loaded, "setup must not require pi.loop_store")
+        assert.is_nil(cron_module_loaded, "setup must not require pi.cron")
+        assert.is_nil(tz_module_loaded, "setup must not require pi.tz")
         assert.equals(0, loop_store_io, "setup must perform zero I/O in the loop persist dir")
+        assert.equals(0, zoneinfo_io, "setup must perform zero timezone/zoneinfo I/O")
     end)
 
     it("sweeps a large store in bounded chunks", function()

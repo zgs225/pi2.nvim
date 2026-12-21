@@ -66,6 +66,52 @@ local function wait_until(pred, ms)
     return vim.wait(ms or 10000, pred, 20)
 end
 
+---@param year integer
+---@param month integer
+---@param day integer
+---@param hour integer
+---@param min integer
+---@param sec? integer
+---@return integer
+local function utc_epoch(year, month, day, hour, min, sec)
+    local y = year
+    if month <= 2 then
+        y = y - 1
+    end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local mp = month > 2 and month - 3 or month + 9
+    local doy = math.floor((153 * mp + 2) / 5) + day - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    local days = era * 146097 + doe - 719468
+    return days * 86400 + hour * 3600 + (min or 0) * 60 + (sec or 0)
+end
+
+---@param offset integer
+---@return table
+local function make_fixed_tz(offset)
+    return {
+        zone = offset == 0 and "UTC" or "fixed",
+        offset_at = function()
+            return offset
+        end,
+        epoch_to_local = function(epoch_sec)
+            local dt = os.date("!*t", math.floor(epoch_sec) + offset)
+            return {
+                year = dt.year,
+                month = dt.month,
+                day = dt.day,
+                hour = dt.hour,
+                min = dt.min,
+                sec = dt.sec,
+            }
+        end,
+        local_to_epochs = function(year, month, day, hour, min, sec)
+            return { utc_epoch(year, month, day, hour, min, sec or 0) - offset }
+        end,
+    }
+end
+
 local ok_body, err = pcall(function()
     require("pi").show({ layout = "side", cwd = project_dir })
     wait_until(function()
@@ -561,6 +607,280 @@ local ok_body, err = pcall(function()
             wait_until(function()
                 return #Loop.list(session) == 0
             end)
+        )
+    end
+
+    -- Issue #144 cron/at/tz scenario: deterministic mono + wall clocks and an
+    -- injected fixed-offset TZ provider (no network, no real tzdata).
+    local utc_provider = make_fixed_tz(0)
+    local shanghai_provider = make_fixed_tz(8 * 3600)
+    Loop._reset()
+    require("pi.loop_store")._set_base_dir(loop_store_dir)
+    clock = 5000000
+    wall = utc_epoch(2026, 1, 1, 0, 0, 0) * 1000
+    Loop._set_clock(function()
+        return clock
+    end)
+    Loop._set_wall_clock(function()
+        return wall
+    end)
+    Loop._set_tz_provider(function(zone)
+        if zone == nil or zone == "local" or zone == "UTC" then
+            return utc_provider
+        end
+        if zone == "Asia/Shanghai" then
+            return shanghai_provider
+        end
+        return nil, "unknown zone " .. tostring(zone)
+    end)
+    Loop._set_random(function()
+        return 0
+    end)
+
+    local cron_sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { '/loop cron="* * * * *" tz=UTC cron check' })
+    chat:_send_message(nil)
+    check("cron /loop clears the prompt", chat._prompt:text() == "", "got=" .. tostring(chat._prompt:text()))
+    check(
+        "cron /loop does not submit immediately",
+        #sent == cron_sent_before,
+        "got=" .. (#sent - cron_sent_before) .. " want=0"
+    )
+    vim.wait(80)
+    check(
+        "cron /loop still idle after an event-loop turn",
+        #sent == cron_sent_before,
+        "got=" .. (#sent - cron_sent_before) .. " want=0"
+    )
+    local cron_loops = Loop.list(session)
+    check("cron loop registered", #cron_loops == 1, "got=" .. #cron_loops)
+    local cron_loop = cron_loops[1]
+    if cron_loop then
+        local expected_first = utc_epoch(2026, 1, 1, 0, 1, 0) * 1000
+        check(
+            "cron snapshot fields and next wall",
+            cron_loop.cron == "* * * * *"
+                and cron_loop.tz == "UTC"
+                and cron_loop.prompt == "cron check"
+                and cron_loop.interval_ms == nil
+                and cron_loop.state == "waiting"
+                and cron_loop.next_wall_ms == expected_first,
+            ("cron=%s tz=%s prompt=%s next_wall_ms=%s want=%s"):format(
+                tostring(cron_loop.cron),
+                tostring(cron_loop.tz),
+                tostring(cron_loop.prompt),
+                tostring(cron_loop.next_wall_ms),
+                tostring(expected_first)
+            )
+        )
+        check(
+            "cron timer due is ~60000ms from start",
+            cron_loop.next_due_at == clock + 60000,
+            ("got=%s want=%s"):format(tostring(cron_loop.next_due_at), tostring(clock + 60000))
+        )
+
+        -- Advance to the first due minute; exactly one scheduled prompt.
+        wall = expected_first
+        clock = cron_loop.next_due_at
+        Loop._tick(clock)
+        check(
+            "cron loop submits once at the due minute",
+            wait_until(function()
+                return #sent == cron_sent_before + 1
+            end),
+            "got=" .. (#sent - cron_sent_before) .. " want=1"
+        )
+        if #sent >= cron_sent_before + 1 then
+            check(
+                "cron scheduled prompt text",
+                sent[cron_sent_before + 1].type == "prompt" and sent[cron_sent_before + 1].message == "cron check",
+                "got=" .. tostring(sent[cron_sent_before + 1].message)
+            )
+            callbacks[cron_sent_before + 1]({ success = true, data = { disposition = "started" } })
+            vim.wait(50)
+            manager.handle_event(session, { type = "agent_settled", aborted = false })
+            check(
+                "cron settle returns to waiting",
+                wait_until(function()
+                    local s = Loop.status(session, cron_loop.id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+            )
+            local after_first = Loop.status(session, cron_loop.id)
+            local expected_second = utc_epoch(2026, 1, 1, 0, 2, 0) * 1000
+            check(
+                "cron settle advances next wall to 00:02",
+                after_first ~= nil
+                    and after_first.next_wall_ms == expected_second
+                    and after_first.next_due_at == clock + 60000,
+                ("next_wall_ms=%s next_due_at=%s want_wall=%s want_due=%s"):format(
+                    tostring(after_first and after_first.next_wall_ms),
+                    tostring(after_first and after_first.next_due_at),
+                    tostring(expected_second),
+                    tostring(clock + 60000)
+                )
+            )
+
+            -- run_now extra must not move the cron schedule.
+            local scheduled_next = after_first and after_first.next_wall_ms
+            local scheduled_due = after_first and after_first.next_due_at
+            local extra_before = #sent
+            check("cron run_now extra accepted", Loop.run_now(session, cron_loop.id) ~= nil)
+            check(
+                "cron run_now extra submits immediately",
+                wait_until(function()
+                    return #sent == extra_before + 1
+                end),
+                "got=" .. (#sent - extra_before) .. " want=1"
+            )
+            local during_extra = Loop.status(session, cron_loop.id)
+            check(
+                "cron run_now extra keeps next wall/due while running",
+                during_extra ~= nil
+                    and during_extra.next_wall_ms == scheduled_next
+                    and during_extra.next_due_at == scheduled_due,
+                ("next_wall=%s next_due=%s"):format(
+                    tostring(during_extra and during_extra.next_wall_ms),
+                    tostring(during_extra and during_extra.next_due_at)
+                )
+            )
+            if #sent >= extra_before + 1 then
+                callbacks[extra_before + 1]({ success = true, data = { disposition = "started" } })
+                vim.wait(50)
+                manager.handle_event(session, { type = "agent_settled", aborted = false })
+                check(
+                    "cron run_now extra settles to waiting",
+                    wait_until(function()
+                        local s = Loop.status(session, cron_loop.id)
+                        return s ~= nil and s.state == "waiting"
+                    end)
+                )
+            end
+            local after_extra = Loop.status(session, cron_loop.id)
+            check(
+                "cron run_now extra does not move next wall",
+                after_extra ~= nil
+                    and after_extra.next_wall_ms == scheduled_next
+                    and after_extra.next_due_at == scheduled_due,
+                ("next_wall=%s next_due=%s"):format(
+                    tostring(after_extra and after_extra.next_wall_ms),
+                    tostring(after_extra and after_extra.next_due_at)
+                )
+            )
+
+            -- Pause/resume must wait for the next occurrence, not submit now.
+            local pause_before = #sent
+            local paused = Loop.pause(session, cron_loop.id) or {}
+            check(
+                "cron pause clears schedule fields",
+                paused.state == "paused" and paused.next_wall_ms == nil and paused.next_due_at == nil,
+                ("state=%s wall=%s due=%s"):format(
+                    tostring(paused.state),
+                    tostring(paused.next_wall_ms),
+                    tostring(paused.next_due_at)
+                )
+            )
+            local resumed = Loop.resume(session, cron_loop.id) or {}
+            check(
+                "cron resume does not submit immediately",
+                #sent == pause_before and resumed.state == "waiting",
+                ("sent_delta=%d state=%s"):format(#sent - pause_before, tostring(resumed.state))
+            )
+            vim.wait(80)
+            check(
+                "cron resume remains waiting after an event-loop turn",
+                #sent == pause_before,
+                "got=" .. (#sent - pause_before) .. " want=0"
+            )
+            check(
+                "cron resume schedules the next future wall",
+                resumed.next_wall_ms == scheduled_next and resumed.next_due_at == scheduled_due,
+                ("next_wall=%s next_due=%s want_wall=%s want_due=%s"):format(
+                    tostring(resumed.next_wall_ms),
+                    tostring(resumed.next_due_at),
+                    tostring(scheduled_next),
+                    tostring(scheduled_due)
+                )
+            )
+
+            -- Wall-clock rollback re-arms the timer without moving next wall or
+            -- submitting early.
+            local rollback_before = #sent
+            clock = clock + 1000
+            wall = wall - 30000
+            Loop.on_session_idle(session)
+            local after_rollback = Loop.status(session, cron_loop.id)
+            local expected_rollback_due = clock + (scheduled_next - wall)
+            check(
+                "cron wall rollback re-arms without moving next wall",
+                after_rollback ~= nil
+                    and after_rollback.next_wall_ms == scheduled_next
+                    and after_rollback.next_due_at == expected_rollback_due
+                    and #sent == rollback_before,
+                ("next_wall=%s next_due=%s want_wall=%s want_due=%s sent_delta=%d"):format(
+                    tostring(after_rollback and after_rollback.next_wall_ms),
+                    tostring(after_rollback and after_rollback.next_due_at),
+                    tostring(scheduled_next),
+                    tostring(expected_rollback_due),
+                    #sent - rollback_before
+                )
+            )
+        end
+
+        if cron_loop then
+            vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. cron_loop.id })
+            chat:_send_message(nil)
+            check(
+                "stopping cron loop removes it",
+                wait_until(function()
+                    return #Loop.list(session) == 0
+                end),
+                "got=" .. #Loop.list(session) .. " want=0"
+            )
+        end
+    end
+
+    -- at=09:00 tz=UTC snapshot through the same /loop command flow.
+    clock = 5000000
+    wall = utc_epoch(2026, 1, 1, 0, 0, 0) * 1000
+    local at_sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop at=09:00 tz=UTC at check" })
+    chat:_send_message(nil)
+    local at_loops = Loop.list(session)
+    check("at loop registered", #at_loops == 1, "got=" .. #at_loops)
+    local at_loop = at_loops[1]
+    if at_loop then
+        local expected_at = utc_epoch(2026, 1, 1, 9, 0, 0) * 1000
+        check(
+            "at=09:00 tz=UTC snapshot fields",
+            at_loop.cron == "0 9 * * *"
+                and at_loop.tz == "UTC"
+                and at_loop.prompt == "at check"
+                and at_loop.interval_ms == nil
+                and at_loop.next_wall_ms == expected_at
+                and at_loop.next_due_at == clock + (expected_at - wall),
+            ("cron=%s tz=%s prompt=%s next_wall=%s want_wall=%s next_due=%s"):format(
+                tostring(at_loop.cron),
+                tostring(at_loop.tz),
+                tostring(at_loop.prompt),
+                tostring(at_loop.next_wall_ms),
+                tostring(expected_at),
+                tostring(at_loop.next_due_at)
+            )
+        )
+        check(
+            "at loop does not submit immediately",
+            #sent == at_sent_before,
+            "got=" .. (#sent - at_sent_before) .. " want=0"
+        )
+        vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. at_loop.id })
+        chat:_send_message(nil)
+        check(
+            "stopping at loop removes it",
+            wait_until(function()
+                return #Loop.list(session) == 0
+            end),
+            "got=" .. #Loop.list(session) .. " want=0"
         )
     end
 

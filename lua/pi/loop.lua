@@ -47,7 +47,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field prompt_source "literal"|"project"|"user"|"builtin"
 ---@field prompt_path? string
 ---@field prompt_truncated? boolean
----@field interval_ms integer
+---@field interval_ms? integer Interval loops only (nil for cron/at loops)
+---@field cron? string Canonical 5-field cron expression for cron/at loops
+---@field tz? string Effective IANA timezone for cron loops (nil = local timezone)
+---@field next_wall_ms? integer Next scheduled wall-clock occurrence (epoch ms)
 ---@field created_at integer
 ---@field expires_at integer
 ---@field max_iterations? integer
@@ -73,7 +76,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field prompt_source "literal"|"project"|"user"|"builtin"
 ---@field prompt_path? string
 ---@field prompt_truncated? boolean
----@field interval_ms integer
+---@field interval_ms? integer
+---@field cron? string
+---@field tz? string
+---@field next_wall_ms? integer
 ---@field created_at integer
 ---@field expires_at integer
 ---@field max_iterations? integer
@@ -88,12 +94,15 @@ local MANAGEMENT_COMMANDS = {
 ---@field _seq integer
 ---@field pending_extra boolean
 ---@field pending_extra_at? integer
+---@field _next_local? { year: integer, month: integer, day: integer, hour: integer, min: integer, sec: integer }
+---@field _next_jitter_ms? integer
 
 ---@class pi.LoopActiveRun
 ---@field loop_id string
 ---@field token integer
 ---@field kind "scheduled"|"extra"
 ---@field preserve_due_at? integer
+---@field preserve_wall_ms? integer
 ---@field was_paused boolean
 ---@field restore_paused_reason? string
 
@@ -123,6 +132,12 @@ local clock = { fn = nil }
 
 ---@type { fn?: fun(): integer|nil }
 local wall_clock = { fn = nil }
+
+---@type { fn?: fun(zone: string|nil): pi.TzProvider|nil, string|nil }
+local tz_provider_override = { fn = nil }
+
+---@type { fn?: fun(max: integer): number }
+local random_override = { fn = nil }
 
 local sweep_started = false
 
@@ -233,6 +248,265 @@ local function notify(kind, message)
     pcall(vim.notify, message, levels[kind] or vim.log.levels.INFO)
 end
 
+---@param value any
+---@return boolean
+local function is_finite_num(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+---@return table?
+local function get_cron()
+    local ok, Cron = pcall(require, "pi.cron")
+    if ok and type(Cron) == "table" and type(Cron.next_after) == "function" then
+        return Cron
+    end
+    return nil
+end
+
+---@return table
+local function cron_config()
+    local cfg = loop_config().cron
+    if type(cfg) == "table" then
+        return cfg
+    end
+    return {}
+end
+
+---@return string|nil
+local function config_default_tz()
+    local value = cron_config().default_tz
+    if type(value) ~= "string" then
+        return nil
+    end
+    if value == "" or value == "local" then
+        return nil
+    end
+    return value
+end
+
+---@return integer
+local function cron_jitter_ms()
+    local value = cron_config().jitter_ms
+    if is_finite_num(value) and value >= 0 and value == math.floor(value) then
+        return math.floor(value)
+    end
+    return 0
+end
+
+---@param provider any
+---@return table|nil, string|nil
+local function validate_tz_provider(provider)
+    if type(provider) ~= "table" then
+        return nil, "invalid timezone provider"
+    end
+    if type(provider.epoch_to_local) ~= "function" then
+        return nil, "timezone provider missing epoch_to_local"
+    end
+    if type(provider.local_to_epochs) ~= "function" then
+        return nil, "timezone provider missing local_to_epochs"
+    end
+    return provider, nil
+end
+
+---@param zone string|nil
+---@return table|nil, string|nil
+local function get_tz_provider(zone)
+    if tz_provider_override.fn then
+        local ok, provider, err = pcall(tz_provider_override.fn, zone)
+        if not ok then
+            return nil, "timezone provider failed: " .. tostring(provider)
+        end
+        if provider == nil then
+            return nil, err or "timezone provider unavailable"
+        end
+        local valid, verify_err = validate_tz_provider(provider)
+        if not valid then
+            return nil, verify_err
+        end
+        return valid, nil
+    end
+    local ok, tz = pcall(require, "pi.tz")
+    if not ok or type(tz) ~= "table" or type(tz.get) ~= "function" then
+        return nil, "failed to load pi.tz"
+    end
+    local ok_get, provider, err = pcall(tz.get, zone)
+    if not ok_get then
+        return nil, "pi.tz.get failed: " .. tostring(provider)
+    end
+    if provider == nil then
+        return nil, err or ("invalid timezone " .. tostring(zone))
+    end
+    local valid, verify_err = validate_tz_provider(provider)
+    if not valid then
+        return nil, verify_err
+    end
+    return valid, nil
+end
+
+---@param dt any
+---@return table|nil, string|nil
+local function normalize_local_fields(dt)
+    if type(dt) ~= "table" then
+        return nil, "timezone provider epoch_to_local returned invalid local date"
+    end
+    local keys = { "year", "month", "day", "hour", "min", "sec" }
+    local fields = {}
+    for _, key in ipairs(keys) do
+        local value = dt[key]
+        if not is_finite_num(value) then
+            return nil, "timezone provider epoch_to_local returned incomplete local date"
+        end
+        fields[key] = math.floor(value)
+    end
+    return fields, nil
+end
+
+---@param max integer
+---@return integer
+local function roll_jitter(max)
+    if max <= 0 then
+        return 0
+    end
+    local value = nil
+    if random_override.fn then
+        local ok, result = pcall(random_override.fn, max)
+        if ok and is_finite_num(result) then
+            value = result
+        end
+    else
+        local ok, result = pcall(math.random, 0, max)
+        if ok and is_finite_num(result) then
+            value = result
+        end
+    end
+    if value == nil then
+        return 0
+    end
+    value = math.floor(value)
+    if value < 0 then
+        return 0
+    end
+    if value > max then
+        return max
+    end
+    return value
+end
+
+---@param cron string
+---@param provider table
+---@param after_wall_ms integer
+---@return integer|nil target_wall_ms
+---@return table|nil local_fields
+---@return integer|nil jitter_ms
+---@return string|nil err
+local function compute_cron_wall(cron, provider, after_wall_ms)
+    local Cron = get_cron()
+    if not Cron then
+        return nil, nil, nil, "pi.cron unavailable"
+    end
+    local base_ms, err = Cron.next_after(cron, after_wall_ms, provider)
+    if not base_ms then
+        return nil, nil, nil, err or "failed to compute cron occurrence"
+    end
+    local jitter = roll_jitter(cron_jitter_ms())
+    local ok, dt = pcall(provider.epoch_to_local, math.floor(base_ms / 1000))
+    if not ok then
+        return nil, nil, nil, "timezone provider epoch_to_local failed: " .. tostring(dt)
+    end
+    local fields, fields_err = normalize_local_fields(dt)
+    if not fields then
+        return nil, nil, nil, fields_err
+    end
+    return math.floor(base_ms) + jitter, fields, jitter, nil
+end
+
+---@param loop pi.LoopInternal
+---@param clear_due boolean|nil
+local function clear_loop_schedule_fields(loop, clear_due)
+    if clear_due then
+        loop.next_due_at = nil
+    end
+    loop.next_wall_ms = nil
+    loop._next_local = nil
+    loop._next_jitter_ms = nil
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+---@param reason string
+local function pause_loop_schedule_error(state, loop, reason)
+    loop.state = "paused"
+    loop.paused_reason = reason
+    clear_loop_schedule_fields(loop, true)
+    loop.pending_extra = false
+    loop.pending_extra_at = nil
+    state.dirty = true
+    notify("error", "Loop " .. loop.id .. " paused: " .. reason)
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+---@param now integer
+---@return boolean
+local function schedule_cron_after(state, loop, now)
+    local wall = wall_now_ms()
+    local provider, provider_err = get_tz_provider(loop.tz)
+    if not provider then
+        pause_loop_schedule_error(state, loop, "failed to resolve timezone: " .. tostring(provider_err))
+        return false
+    end
+    local target, fields, jitter, err = compute_cron_wall(loop.cron, provider, wall)
+    if not target then
+        pause_loop_schedule_error(state, loop, "failed to compute next cron occurrence: " .. tostring(err))
+        return false
+    end
+    loop.next_wall_ms = target
+    loop._next_local = fields
+    loop._next_jitter_ms = jitter
+    local due = now + (target - wall)
+    if due <= now then
+        due = now + 1
+    end
+    loop.next_due_at = due
+    return true
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+---@param now integer
+---@return boolean
+local function schedule_waiting_after_round(state, loop, now)
+    if loop.cron ~= nil then
+        return schedule_cron_after(state, loop, now)
+    end
+    loop.next_due_at = now + loop.interval_ms
+    loop.next_wall_ms = nil
+    loop._next_local = nil
+    loop._next_jitter_ms = nil
+    return true
+end
+
+---@param state pi.LoopSessionState
+---@param loop pi.LoopInternal
+---@param preserve_due integer|nil
+---@param preserve_wall integer|nil
+---@param now integer
+local function restore_extra_schedule(state, loop, preserve_due, preserve_wall, now)
+    if preserve_due ~= nil then
+        loop.next_due_at = preserve_due
+        loop.next_wall_ms = preserve_wall
+        return
+    end
+    if loop.cron ~= nil then
+        schedule_waiting_after_round(state, loop, now)
+        return
+    end
+    loop.next_due_at = now + loop.interval_ms
+    loop.next_wall_ms = nil
+    loop._next_local = nil
+    loop._next_jitter_ms = nil
+end
+
 ---@param loop any
 ---@return "literal"|"project"|"user"|"builtin"
 local function prompt_source_of(loop)
@@ -259,7 +533,6 @@ local function snapshot(loop)
         id = loop.id,
         prompt = loop.prompt,
         prompt_source = prompt_source_of(loop),
-        interval_ms = loop.interval_ms,
         created_at = loop.created_at,
         expires_at = loop.expires_at,
         max_iterations = loop.max_iterations,
@@ -272,6 +545,17 @@ local function snapshot(loop)
         consecutive_failures = loop.consecutive_failures,
         until_marker = loop.until_marker,
     }
+    if loop.cron ~= nil then
+        result.cron = loop.cron
+        if type(loop.tz) == "string" and loop.tz ~= "" then
+            result.tz = loop.tz
+        end
+    else
+        result.interval_ms = loop.interval_ms
+    end
+    if loop.next_wall_ms ~= nil then
+        result.next_wall_ms = loop.next_wall_ms
+    end
     if type(loop.prompt_path) == "string" and loop.prompt_path ~= "" then
         result.prompt_path = loop.prompt_path
     end
@@ -310,6 +594,7 @@ end
 ---@param state pi.LoopSessionState
 ---@param loop pi.LoopInternal
 local function remove_loop_internal(state, loop)
+    clear_loop_schedule_fields(loop, false)
     if state.loops[loop.id] == loop then
         state.loops[loop.id] = nil
         state.dirty = true
@@ -736,16 +1021,24 @@ local function build_persist_record(Store, state, session, m0, w0)
     end
     local loops = {}
     for id, loop in pairs(state.loops) do
+        local is_cron = loop.cron ~= nil
         local item = {
             id = loop.id,
             prompt = loop.prompt,
             prompt_source = prompt_source_of(loop),
-            interval_ms = loop.interval_ms,
             created_at = to_wall(loop.created_at),
             expires_at = to_wall(loop.expires_at),
             iterations = loop.iterations,
             consecutive_failures = loop.consecutive_failures or 0,
         }
+        if is_cron then
+            item.cron = loop.cron
+            if type(loop.tz) == "string" and loop.tz ~= "" then
+                item.tz = loop.tz
+            end
+        else
+            item.interval_ms = loop.interval_ms
+        end
         if type(loop.prompt_path) == "string" and loop.prompt_path ~= "" then
             item.prompt_path = loop.prompt_path
         end
@@ -759,17 +1052,21 @@ local function build_persist_record(Store, state, session, m0, w0)
         local saved_due = nil
         if saved_state == "running" then
             saved_state = "waiting"
-            if loop.next_due_at ~= nil then
-                saved_due = loop.next_due_at
-            else
-                saved_due = m0
+            if not is_cron then
+                if loop.next_due_at ~= nil then
+                    saved_due = loop.next_due_at
+                else
+                    saved_due = m0
+                end
             end
         elseif saved_state == "waiting" then
-            saved_due = loop.next_due_at
-            if loop.pending_extra then
-                local extra_due = loop.pending_extra_at or m0
-                if saved_due == nil or extra_due < saved_due then
-                    saved_due = extra_due
+            if not is_cron then
+                saved_due = loop.next_due_at
+                if loop.pending_extra then
+                    local extra_due = loop.pending_extra_at or m0
+                    if saved_due == nil or extra_due < saved_due then
+                        saved_due = extra_due
+                    end
                 end
             end
         elseif saved_state == "paused" then
@@ -782,7 +1079,24 @@ local function build_persist_record(Store, state, session, m0, w0)
             saved_state = "waiting"
         end
         item.state = saved_state
-        if saved_due ~= nil then
+        if is_cron then
+            if saved_state ~= "paused" and loop.state ~= "paused" and loop.next_wall_ms ~= nil then
+                item.next_wall_ms = loop.next_wall_ms
+                local next_local = normalize_local_fields(loop._next_local)
+                if next_local then
+                    item.next_local = next_local
+                end
+                local jitter = loop._next_jitter_ms
+                if
+                    type(jitter) == "number"
+                    and is_finite_num(jitter)
+                    and jitter >= 0
+                    and jitter == math.floor(jitter)
+                then
+                    item.next_jitter_ms = math.floor(jitter)
+                end
+            end
+        elseif saved_due ~= nil then
             item.next_due_at = to_wall(saved_due)
         end
         if loop.last_started_at ~= nil then
@@ -911,6 +1225,39 @@ local function restore_wall_to_mono(Store, wall_t, m1, w1)
     return nil
 end
 
+---@param raw_local any
+---@return table|nil
+local function decode_next_local_fields(raw_local)
+    if type(raw_local) ~= "table" then
+        return nil
+    end
+    for _, key in ipairs({ "year", "month", "day", "hour", "min", "sec" }) do
+        local value = raw_local[key]
+        if not is_finite_number(value) or value ~= math.floor(value) then
+            return nil
+        end
+    end
+    local fields = normalize_local_fields(raw_local)
+    if not fields then
+        return nil
+    end
+    if
+        fields.month < 1
+        or fields.month > 12
+        or fields.day < 1
+        or fields.day > 31
+        or fields.hour < 0
+        or fields.hour > 23
+        or fields.min < 0
+        or fields.min > 59
+        or fields.sec < 0
+        or fields.sec > 59
+    then
+        return nil
+    end
+    return fields
+end
+
 ---@param Store table
 ---@param id any
 ---@param raw any
@@ -944,12 +1291,46 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         end
     end
     local prompt_truncated = raw.prompt_truncated == true or nil
-    local interval_ms, interval_err = validate_positive_ms(raw.interval_ms, "interval_ms")
-    if interval_err or interval_ms == nil then
-        return nil
-    end
-    if interval_ms < MIN_INTERVAL_MS then
-        interval_ms = MIN_INTERVAL_MS
+    local is_cron = raw.cron ~= nil
+    local interval_ms = nil
+    local cron_expr = nil
+    local cron_tz = nil
+    local cron_provider = nil
+    if is_cron then
+        if raw.interval_ms ~= nil then
+            return nil
+        end
+        local Cron = get_cron()
+        if not Cron or type(Cron.normalize) ~= "function" then
+            return nil
+        end
+        local canonical = Cron.normalize(raw.cron)
+        if not canonical then
+            return nil
+        end
+        cron_expr = canonical
+        if raw.tz ~= nil then
+            if type(raw.tz) ~= "string" then
+                return nil
+            end
+            if raw.tz ~= "" and raw.tz ~= "local" then
+                local provider = get_tz_provider(raw.tz)
+                if not provider then
+                    return nil
+                end
+                cron_tz = raw.tz
+                cron_provider = provider
+            end
+        end
+    else
+        local validated, interval_err = validate_positive_ms(raw.interval_ms, "interval_ms")
+        if interval_err or validated == nil then
+            return nil
+        end
+        interval_ms = validated
+        if interval_ms < MIN_INTERVAL_MS then
+            interval_ms = MIN_INTERVAL_MS
+        end
     end
     if not is_finite_number(raw.created_at) or not is_finite_number(raw.expires_at) then
         return nil
@@ -1013,9 +1394,100 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
     end
     local next_due_at = nil
     local paused_reason = nil
+    local next_wall_ms = nil
+    local next_local = nil
+    local next_jitter_ms = nil
+    local persisted_local = nil
+    local persisted_jitter = nil
+    if is_cron then
+        if raw.next_local ~= nil then
+            persisted_local = decode_next_local_fields(raw.next_local)
+        end
+        if
+            is_finite_number(raw.next_jitter_ms)
+            and raw.next_jitter_ms >= 0
+            and raw.next_jitter_ms == math.floor(raw.next_jitter_ms)
+        then
+            persisted_jitter = math.floor(raw.next_jitter_ms)
+        end
+    end
     if state == "paused" then
         if type(raw.paused_reason) == "string" and raw.paused_reason ~= "" then
             paused_reason = raw.paused_reason
+        end
+    elseif is_cron then
+        local provider = cron_provider or get_tz_provider(cron_tz)
+        if not provider then
+            return nil
+        end
+        local preserved = false
+        if raw.state == "waiting" and is_finite_number(raw.next_wall_ms) and raw.next_wall_ms > w1 then
+            local wall_target = math.floor(raw.next_wall_ms)
+            local restored_local = persisted_local
+            local restored_jitter = persisted_jitter
+            if cron_tz == nil then
+                -- Local timezone may have changed since the record was saved.
+                -- Only trust persisted local fields; legacy records without
+                -- them are remapped by revalidation using the current provider.
+                if restored_local == nil then
+                    restored_jitter = nil
+                elseif restored_jitter == nil then
+                    restored_jitter = 0
+                end
+            else
+                if restored_local == nil then
+                    local ok_local, dt = pcall(provider.epoch_to_local, math.floor(wall_target / 1000))
+                    if not ok_local then
+                        return nil
+                    end
+                    restored_local = normalize_local_fields(dt)
+                    if not restored_local then
+                        return nil
+                    end
+                end
+                if restored_jitter == nil then
+                    local residual = 0
+                    local ok_epochs, epochs = pcall(
+                        provider.local_to_epochs,
+                        restored_local.year,
+                        restored_local.month,
+                        restored_local.day,
+                        restored_local.hour,
+                        restored_local.min,
+                        restored_local.sec
+                    )
+                    if ok_epochs and type(epochs) == "table" and is_finite_number(epochs[1]) then
+                        local base_ms = math.floor(epochs[1] * 1000)
+                        if base_ms <= wall_target then
+                            residual = wall_target - base_ms
+                        end
+                    end
+                    restored_jitter = residual
+                end
+            end
+            next_wall_ms = wall_target
+            next_local = restored_local
+            next_jitter_ms = restored_jitter
+            local due = m1 + (wall_target - w1)
+            if due <= m1 then
+                due = m1 + 1
+            end
+            next_due_at = due
+            preserved = true
+        end
+        if not preserved then
+            local target, fields, jitter = compute_cron_wall(assert(cron_expr), provider, w1)
+            if not target then
+                return nil
+            end
+            next_wall_ms = target
+            next_local = fields
+            next_jitter_ms = jitter
+            local due = m1 + (target - w1)
+            if due <= m1 then
+                due = m1 + 1
+            end
+            next_due_at = due
         end
     else
         local due = restore_wall_to_mono(Store, raw.next_due_at, m1, w1)
@@ -1024,7 +1496,7 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         end
         next_due_at = due
     end
-    return {
+    local loop = {
         id = id,
         prompt = raw.prompt,
         prompt_source = prompt_source,
@@ -1046,6 +1518,14 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         pending_extra = false,
         pending_extra_at = nil,
     }
+    if is_cron then
+        loop.cron = cron_expr
+        loop.tz = cron_tz
+        loop.next_wall_ms = next_wall_ms
+        loop._next_local = next_local
+        loop._next_jitter_ms = next_jitter_ms
+    end
+    return loop
 end
 
 ---@param state pi.LoopSessionState
@@ -1277,6 +1757,7 @@ end
 local function complete_success(state, session, loop, ar, now)
     local kind = ar and ar.kind or "scheduled"
     local preserve = ar and ar.preserve_due_at or nil
+    local preserve_wall = ar and ar.preserve_wall_ms or nil
     local was_paused = ar and ar.was_paused or false
     local restore_reason = ar and ar.restore_paused_reason or nil
     state.active_run = nil
@@ -1298,10 +1779,10 @@ local function complete_success(state, session, loop, ar, now)
     if was_paused then
         loop.state = "paused"
         loop.paused_reason = restore_reason or "paused by user"
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
     elseif loop.state == "paused" then
         loop.paused_reason = loop.paused_reason or "paused by user"
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
     elseif resumed_due then
         loop.state = "waiting"
         loop.paused_reason = nil
@@ -1309,13 +1790,9 @@ local function complete_success(state, session, loop, ar, now)
         loop.state = "waiting"
         loop.paused_reason = nil
         if kind == "extra" then
-            if preserve ~= nil then
-                loop.next_due_at = preserve
-            else
-                loop.next_due_at = now + loop.interval_ms
-            end
+            restore_extra_schedule(state, loop, preserve, preserve_wall, now)
         else
-            loop.next_due_at = now + loop.interval_ms
+            schedule_waiting_after_round(state, loop, now)
         end
     end
 end
@@ -1329,6 +1806,7 @@ end
 local function finish_settled_run(state, session, loop, ar, info, now)
     local kind = ar.kind
     local preserve = ar.preserve_due_at
+    local preserve_wall = ar.preserve_wall_ms
     local was_paused = ar.was_paused
     local restore_reason = ar.restore_paused_reason
     state.active_run = nil
@@ -1341,7 +1819,7 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         loop.consecutive_failures = 0
         loop.state = "paused"
         loop.paused_reason = "aborted by user"
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
         loop.pending_extra = false
         loop.pending_extra_at = nil
         notify("warn", "Loop " .. loop.id .. " paused: aborted by user")
@@ -1357,7 +1835,7 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         if loop.consecutive_failures >= max_failures then
             loop.state = "paused"
             loop.paused_reason = reason
-            loop.next_due_at = nil
+            clear_loop_schedule_fields(loop, true)
             loop.pending_extra = false
             loop.pending_extra_at = nil
             notify(
@@ -1375,20 +1853,20 @@ local function finish_settled_run(state, session, loop, ar, info, now)
         if was_paused then
             loop.state = "paused"
             loop.paused_reason = restore_reason or "paused by user"
-            loop.next_due_at = nil
+            clear_loop_schedule_fields(loop, true)
         elseif loop.state == "paused" then
             loop.paused_reason = loop.paused_reason or "paused by user"
-            loop.next_due_at = nil
+            clear_loop_schedule_fields(loop, true)
         elseif resumed_due then
             loop.state = "waiting"
             loop.paused_reason = nil
         else
             loop.state = "waiting"
             loop.paused_reason = nil
-            if kind == "extra" and preserve ~= nil then
-                loop.next_due_at = preserve
+            if kind == "extra" then
+                restore_extra_schedule(state, loop, preserve, preserve_wall, now)
             else
-                loop.next_due_at = now + loop.interval_ms
+                schedule_waiting_after_round(state, loop, now)
             end
         end
         notify(
@@ -1428,20 +1906,20 @@ local function finish_settled_run(state, session, loop, ar, info, now)
     if was_paused then
         loop.state = "paused"
         loop.paused_reason = restore_reason or "paused by user"
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
     elseif loop.state == "paused" then
         loop.paused_reason = loop.paused_reason or "paused by user"
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
     elseif resumed_due then
         loop.state = "waiting"
         loop.paused_reason = nil
     else
         loop.state = "waiting"
         loop.paused_reason = nil
-        if kind == "extra" and preserve ~= nil then
-            loop.next_due_at = preserve
+        if kind == "extra" then
+            restore_extra_schedule(state, loop, preserve, preserve_wall, now)
         else
-            loop.next_due_at = now + loop.interval_ms
+            schedule_waiting_after_round(state, loop, now)
         end
     end
 end
@@ -1476,7 +1954,7 @@ local function fail_start(state, loop, reason, now)
     loop.consecutive_failures = loop.consecutive_failures + 1
     loop.state = "paused"
     loop.paused_reason = reason
-    loop.next_due_at = nil
+    clear_loop_schedule_fields(loop, true)
     loop.pending_extra = false
     loop.pending_extra_at = nil
     notify("error", "Loop " .. loop.id .. " paused: " .. reason)
@@ -1517,6 +1995,7 @@ start_loop = function(state, session, loop, kind, now)
     state.next_token = state.next_token + 1
     local token = state.next_token
     local preserve_due = loop.next_due_at
+    local preserve_wall = loop.next_wall_ms
     local was_paused = loop.state == "paused"
     local restore_reason = loop.paused_reason
     if kind == "extra" then
@@ -1528,7 +2007,7 @@ start_loop = function(state, session, loop, kind, now)
     loop.last_started_at = now
     loop.paused_reason = nil
     if kind ~= "extra" then
-        loop.next_due_at = nil
+        clear_loop_schedule_fields(loop, true)
     end
     state.running_loop_id = loop.id
     state.active_run = {
@@ -1536,6 +2015,7 @@ start_loop = function(state, session, loop, kind, now)
         token = token,
         kind = kind,
         preserve_due_at = kind == "extra" and preserve_due or nil,
+        preserve_wall_ms = kind == "extra" and preserve_wall or nil,
         was_paused = kind == "extra" and was_paused or false,
         restore_paused_reason = kind == "extra" and was_paused and restore_reason or nil,
     }
@@ -1624,6 +2104,86 @@ start_loop = function(state, session, loop, kind, now)
     end
 end
 
+---@param state pi.LoopSessionState
+---@param now integer
+local function revalidate_cron_loops(state, now)
+    local wall = wall_now_ms()
+    for _, loop in pairs(state.loops) do
+        if loop.cron ~= nil and loop.state == "waiting" and loop.next_wall_ms ~= nil then
+            local handled = false
+            if loop.tz == nil then
+                local provider = get_tz_provider(nil)
+                if not provider then
+                    pause_loop_schedule_error(state, loop, "failed to resolve timezone")
+                    handled = true
+                else
+                    local fields = loop._next_local
+                    local stored_jitter = loop._next_jitter_ms or 0
+                    local mapping_changed = false
+                    if type(fields) ~= "table" then
+                        mapping_changed = true
+                    else
+                        local ok_epochs, epochs = pcall(
+                            provider.local_to_epochs,
+                            fields.year,
+                            fields.month,
+                            fields.day,
+                            fields.hour,
+                            fields.min,
+                            fields.sec or 0
+                        )
+                        if not ok_epochs or type(epochs) ~= "table" or not is_finite_num(epochs[1]) then
+                            mapping_changed = true
+                        else
+                            local earliest_ms = math.floor(epochs[1] * 1000)
+                            local stored_base = loop.next_wall_ms - stored_jitter
+                            if earliest_ms ~= stored_base then
+                                mapping_changed = true
+                            end
+                        end
+                    end
+                    if mapping_changed then
+                        local target, fields_new, jitter, err = compute_cron_wall(loop.cron, provider, wall)
+                        if not target then
+                            pause_loop_schedule_error(
+                                state,
+                                loop,
+                                "failed to compute next cron occurrence: " .. tostring(err)
+                            )
+                        else
+                            loop.next_wall_ms = target
+                            loop._next_local = fields_new
+                            loop._next_jitter_ms = jitter
+                            local due = now + (target - wall)
+                            if due <= now then
+                                due = now + 1
+                            end
+                            loop.next_due_at = due
+                            state.dirty = true
+                        end
+                        handled = true
+                    end
+                end
+            end
+            if not handled then
+                if wall < loop.next_wall_ms then
+                    local due = now + (loop.next_wall_ms - wall)
+                    if due <= now then
+                        due = now + 1
+                    end
+                    if loop.next_due_at ~= due then
+                        loop.next_due_at = due
+                        state.dirty = true
+                    end
+                elseif loop.next_due_at ~= now then
+                    loop.next_due_at = now
+                    state.dirty = true
+                end
+            end
+        end
+    end
+end
+
 process_session = function(state, session, now)
     if not state or state._invalid then
         return
@@ -1634,6 +2194,7 @@ process_session = function(state, session, now)
     end
     state.processing = true
     state.process_pending = false
+    revalidate_cron_loops(state, now)
     local guard = 0
     while guard < 1000 do
         guard = guard + 1
@@ -1748,14 +2309,23 @@ local function loop_line(loop)
     if loop.state == "paused" and loop.paused_reason then
         state_text = state_text .. " (" .. loop.paused_reason .. ")"
     end
+    local schedule_text
+    if loop.cron ~= nil then
+        schedule_text = "cron=" .. loop.cron
+        if type(loop.tz) == "string" and loop.tz ~= "" then
+            schedule_text = schedule_text .. " tz=" .. loop.tz
+        end
+    else
+        schedule_text = "every " .. format_duration(loop.interval_ms)
+    end
     return string.format(
-        "%s [%s] %d%s source=%s every %s %s",
+        "%s [%s] %d%s source=%s %s %s",
         loop.id,
         state_text,
         loop.iterations,
         max_text,
         prompt_source_of(loop),
-        format_duration(loop.interval_ms),
+        schedule_text,
         truncate_text(loop.prompt, 80)
     )
 end
@@ -1768,12 +2338,22 @@ local function loop_status_text(loop)
         "id=" .. loop.id,
         "state=" .. loop.state,
         "iterations=" .. loop.iterations .. max_text,
-        "interval=" .. format_duration(loop.interval_ms),
-        "source=" .. prompt_source_of(loop),
-        "prompt=" .. truncate_text(loop.prompt, 120),
     }
+    if loop.cron ~= nil then
+        parts[#parts + 1] = "cron=" .. loop.cron
+        if type(loop.tz) == "string" and loop.tz ~= "" then
+            parts[#parts + 1] = "tz=" .. loop.tz
+        end
+    else
+        parts[#parts + 1] = "interval=" .. format_duration(loop.interval_ms)
+    end
+    parts[#parts + 1] = "source=" .. prompt_source_of(loop)
+    parts[#parts + 1] = "prompt=" .. truncate_text(loop.prompt, 120)
     if loop.next_due_at then
         parts[#parts + 1] = "next_due_at=" .. tostring(loop.next_due_at)
+    end
+    if loop.cron ~= nil and loop.next_wall_ms ~= nil then
+        parts[#parts + 1] = "next_wall_ms=" .. tostring(loop.next_wall_ms)
     end
     if loop.paused_reason then
         parts[#parts + 1] = "paused_reason=" .. loop.paused_reason
@@ -1880,6 +2460,21 @@ local function run_management(session, command, id)
     return false
 end
 
+---@param text string
+---@param pos integer
+---@return integer
+local function skip_ws_at(text, pos)
+    local n = #text
+    while pos <= n do
+        local ch = text:sub(pos, pos)
+        if not ch:match("%s") then
+            break
+        end
+        pos = pos + 1
+    end
+    return pos
+end
+
 --- Parse `/loop` start arguments.
 ---@param text string
 ---@return table|nil, string|nil
@@ -1888,95 +2483,200 @@ function M.parse_start_args(text)
         return nil, "expected a string"
     end
     local trimmed = vim.trim(text)
-    local tokens = split_tokens(trimmed)
-    local index = 1
+    local n = #trimmed
     ---@type string[]
     local warnings = {}
     local interval_ms = nil
     local max_iterations = nil
     local expires_in_ms = nil
     local until_marker = nil
-    if index <= #tokens then
-        local candidate = tokens[index]
-        if
-            not candidate:match("^max=")
-            and not candidate:match("^for=")
-            and not candidate:match("^until=")
-            and looks_duration_token(candidate)
-        then
-            local ms, err = parse_duration_token(candidate)
+    local cron_expr = nil
+    local at_expr = nil
+    local tz_value = nil
+    local has_max = false
+    local has_for = false
+    local has_until = false
+    local has_cron = false
+    local has_at = false
+    local has_tz = false
+    local pos = skip_ws_at(trimmed, 1)
+    if pos <= n then
+        local word = trimmed:sub(pos):match("^%S+") or ""
+        local is_option = false
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=" }) do
+            if word:sub(1, #prefix) == prefix then
+                is_option = true
+                break
+            end
+        end
+        if not is_option and looks_duration_token(word) then
+            local ms, err = parse_duration_token(word)
             if not ms then
                 return nil, err
             end
             if ms < MIN_INTERVAL_MS then
-                warnings[#warnings + 1] =
-                    string.format("interval %s is below the 1m minimum; clamping to 1m", candidate)
+                warnings[#warnings + 1] = string.format("interval %s is below the 1m minimum; clamping to 1m", word)
                 ms = MIN_INTERVAL_MS
             end
             interval_ms = ms
-            index = index + 1
+            pos = pos + #word
         end
     end
-    while index <= #tokens do
-        local token = tokens[index]
-        if token:match("^max=") then
-            if max_iterations ~= nil then
+    while true do
+        pos = skip_ws_at(trimmed, pos)
+        if pos > n then
+            break
+        end
+        local key = nil
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=" }) do
+            if trimmed:sub(pos, pos + #prefix - 1) == prefix then
+                key = prefix
+                break
+            end
+        end
+        if not key then
+            local word = trimmed:sub(pos):match("^%S+") or ""
+            if interval_ms ~= nil and looks_duration_token(word) then
+                return nil, "duplicate interval option"
+            end
+            break
+        end
+        local name = key:sub(1, -2)
+        local value_start = pos + #key
+        local value = nil
+        local next_pos = value_start
+        if name == "cron" or name == "at" or name == "tz" then
+            local ch = value_start <= n and trimmed:sub(value_start, value_start) or ""
+            if ch == '"' or ch == "'" then
+                local close = trimmed:find(ch, value_start + 1, true)
+                if not close then
+                    return nil, "unterminated quote in " .. key .. " value"
+                end
+                value = trimmed:sub(value_start + 1, close - 1)
+                local after = close + 1
+                if after <= n and not trimmed:sub(after, after):match("%s") then
+                    return nil, "unexpected characters after quoted " .. name .. " value"
+                end
+                next_pos = after
+            end
+        end
+        if value == nil then
+            local rest = value_start <= n and trimmed:sub(value_start) or ""
+            local word = rest:match("^%S+") or ""
+            value = word
+            next_pos = value_start + #word
+        end
+        pos = next_pos
+        if name == "max" then
+            if has_max then
                 return nil, "duplicate max= option"
             end
-            local raw = token:sub(5)
-            if raw == "" or not raw:match("^%d+$") then
+            has_max = true
+            if value == "" or not value:match("^%d+$") then
                 return nil, "max must be a positive integer"
             end
-            local value = tonumber(raw)
-            if not value or value ~= value or value <= 0 or value == math.huge then
+            local parsed = tonumber(value)
+            if not parsed or parsed ~= parsed or parsed <= 0 or parsed == math.huge then
                 return nil, "max must be a positive integer"
             end
-            max_iterations = math.floor(value)
-            index = index + 1
-        elseif token:match("^for=") then
-            if expires_in_ms ~= nil then
+            max_iterations = math.floor(parsed)
+        elseif name == "for" then
+            if has_for then
                 return nil, "duplicate for= option"
             end
-            local raw = token:sub(5)
-            if raw == "" then
+            has_for = true
+            if value == "" then
                 return nil, "for= requires a duration"
             end
-            local ms, err = parse_duration_token(raw)
+            local ms, err = parse_duration_token(value)
             if not ms then
-                return nil, "invalid for= duration: " .. (err or raw)
+                return nil, "invalid for= duration: " .. (err or value)
             end
             if ms > MAX_TTL_MS then
                 return nil, "for= duration cannot exceed 30 days"
             end
             expires_in_ms = ms
-            index = index + 1
-        elseif token:match("^until=") then
-            if until_marker ~= nil then
+        elseif name == "until" then
+            if has_until then
                 return nil, "duplicate until= option"
             end
-            local raw = token:sub(7)
-            if raw == "" then
+            has_until = true
+            if value == "" then
                 return nil, "until= requires completion text"
             end
-            until_marker = raw
-            index = index + 1
-        else
-            break
+            until_marker = value
+        elseif name == "cron" then
+            if has_cron then
+                return nil, "duplicate cron= option"
+            end
+            has_cron = true
+            if has_at then
+                return nil, "cron= and at= cannot be combined"
+            end
+            local Cron = get_cron()
+            if not Cron or type(Cron.normalize) ~= "function" then
+                return nil, "pi.cron unavailable"
+            end
+            local canonical, err = Cron.normalize(value)
+            if not canonical then
+                return nil, "invalid cron= expression: " .. tostring(err or value)
+            end
+            cron_expr = canonical
+        elseif name == "at" then
+            if has_at then
+                return nil, "duplicate at= option"
+            end
+            has_at = true
+            if has_cron then
+                return nil, "cron= and at= cannot be combined"
+            end
+            local Cron = get_cron()
+            if not Cron or type(Cron.parse_at) ~= "function" then
+                return nil, "pi.cron unavailable"
+            end
+            local canonical, err = Cron.parse_at(value)
+            if not canonical then
+                return nil, "invalid at= time: " .. tostring(err or value)
+            end
+            at_expr = canonical
+        elseif name == "tz" then
+            if has_tz then
+                return nil, "duplicate tz= option"
+            end
+            has_tz = true
+            if value == "" then
+                return nil, "tz= requires a timezone"
+            end
+            tz_value = value
         end
     end
+    local is_cron = cron_expr ~= nil or at_expr ~= nil
+    if is_cron and interval_ms ~= nil then
+        return nil, "cron/at cannot be combined with an interval duration"
+    end
+    if tz_value ~= nil and not is_cron then
+        return nil, "tz= requires cron= or at="
+    end
     local opts = {
-        interval_ms = interval_ms or default_interval_ms(),
         expires_in_ms = expires_in_ms or MAX_TTL_MS,
         warnings = warnings,
     }
+    if is_cron then
+        opts.cron = cron_expr or at_expr
+        if tz_value ~= nil then
+            opts.tz = tz_value
+        end
+    else
+        opts.interval_ms = interval_ms or default_interval_ms()
+    end
     if max_iterations ~= nil then
         opts.max_iterations = max_iterations
     end
     if until_marker ~= nil then
         opts.until_marker = until_marker
     end
-    if index <= #tokens then
-        local prompt = table.concat(tokens, " ", index)
+    if pos <= n then
+        local prompt = trimmed:sub(pos)
         local prompt_err = validate_prompt(prompt)
         if prompt_err then
             return nil, prompt_err
@@ -2012,38 +2712,90 @@ function M.start(session, opts)
         end
         prompt_source = "literal"
     end
+    local has_cron = opts.cron ~= nil
+    local has_at = opts.at ~= nil
+    local cron_expr = nil
+    local cron_tz = nil
+    if has_cron or has_at then
+        if has_cron and has_at then
+            return nil, "cron and at cannot be combined"
+        end
+        if opts.interval_ms ~= nil or opts.interval ~= nil then
+            return nil, "cron/at cannot be combined with an interval"
+        end
+        local Cron = get_cron()
+        if not Cron then
+            return nil, "pi.cron unavailable"
+        end
+        if has_cron then
+            if type(opts.cron) ~= "string" or vim.trim(opts.cron) == "" then
+                return nil, "cron must be a non-empty string"
+            end
+            local canonical, err = Cron.normalize(opts.cron)
+            if not canonical then
+                return nil, err or "invalid cron expression"
+            end
+            cron_expr = canonical
+        else
+            if type(opts.at) ~= "string" or vim.trim(opts.at) == "" then
+                return nil, "at must be a non-empty string"
+            end
+            local canonical, err = Cron.parse_at(opts.at)
+            if not canonical then
+                return nil, err or "invalid at time"
+            end
+            cron_expr = canonical
+        end
+        if opts.tz ~= nil then
+            if type(opts.tz) ~= "string" or vim.trim(opts.tz) == "" then
+                return nil, "tz must be a non-empty string"
+            end
+            if opts.tz == "local" then
+                cron_tz = nil
+            else
+                cron_tz = opts.tz
+            end
+        else
+            cron_tz = config_default_tz()
+        end
+    elseif opts.tz ~= nil then
+        return nil, "tz requires cron or at"
+    end
+    local is_cron = cron_expr ~= nil
     ---@type string[]
     local warnings = {}
     local interval_ms = nil
-    if opts.interval_ms ~= nil then
-        local ms, err = validate_positive_ms(opts.interval_ms, "interval_ms")
-        if not ms then
-            return nil, err
-        end
-        interval_ms = ms
-    elseif opts.interval ~= nil then
-        if type(opts.interval) == "string" then
-            local ms, err = parse_duration_token(opts.interval)
-            if not ms then
-                return nil, "invalid interval: " .. (err or opts.interval)
-            end
-            interval_ms = ms
-        elseif type(opts.interval) == "number" then
-            local ms, err = validate_positive_ms(opts.interval, "interval")
+    if not is_cron then
+        if opts.interval_ms ~= nil then
+            local ms, err = validate_positive_ms(opts.interval_ms, "interval_ms")
             if not ms then
                 return nil, err
             end
             interval_ms = ms
-        else
-            return nil, "interval must be a duration string or number of milliseconds"
+        elseif opts.interval ~= nil then
+            if type(opts.interval) == "string" then
+                local ms, err = parse_duration_token(opts.interval)
+                if not ms then
+                    return nil, "invalid interval: " .. (err or opts.interval)
+                end
+                interval_ms = ms
+            elseif type(opts.interval) == "number" then
+                local ms, err = validate_positive_ms(opts.interval, "interval")
+                if not ms then
+                    return nil, err
+                end
+                interval_ms = ms
+            else
+                return nil, "interval must be a duration string or number of milliseconds"
+            end
         end
-    end
-    if interval_ms == nil then
-        interval_ms = default_interval_ms()
-    end
-    if interval_ms < MIN_INTERVAL_MS then
-        warnings[#warnings + 1] = "interval is below the 1m minimum; clamping to 1m"
-        interval_ms = MIN_INTERVAL_MS
+        if interval_ms == nil then
+            interval_ms = default_interval_ms()
+        end
+        if interval_ms < MIN_INTERVAL_MS then
+            warnings[#warnings + 1] = "interval is below the 1m minimum; clamping to 1m"
+            interval_ms = MIN_INTERVAL_MS
+        end
     end
     local max_iterations = nil
     if opts.max_iterations ~= nil then
@@ -2114,8 +2866,35 @@ function M.start(session, opts)
         prompt_path = resolved.path
         prompt_truncated = resolved.truncated
     end
-    local state = existing or create_state(session)
-    local now = current_ms()
+    local state = existing
+    local now = nil
+    local cron_target = nil
+    local cron_local = nil
+    local cron_jitter = nil
+    local cron_due = nil
+    if is_cron then
+        local provider, provider_err = get_tz_provider(cron_tz)
+        if not provider then
+            return nil, "invalid timezone: " .. tostring(provider_err)
+        end
+        now = current_ms()
+        local wall = wall_now_ms()
+        local target, fields, jitter, calc_err = compute_cron_wall(assert(cron_expr), provider, wall)
+        if not target then
+            return nil, calc_err or "failed to compute next cron occurrence"
+        end
+        cron_target = target
+        cron_local = fields
+        cron_jitter = jitter
+        cron_due = now + (target - wall)
+        if cron_due <= now then
+            cron_due = now + 1
+        end
+        state = state or create_state(session)
+    else
+        state = state or create_state(session)
+        now = current_ms()
+    end
     local id = generate_id(state)
     local loop = {
         id = id,
@@ -2124,12 +2903,15 @@ function M.start(session, opts)
         prompt_path = prompt_path,
         prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
+        cron = cron_expr,
+        tz = cron_tz,
+        next_wall_ms = cron_target,
         created_at = now,
         expires_at = now + expires_in_ms,
         max_iterations = max_iterations,
         iterations = 0,
         state = "waiting",
-        next_due_at = now,
+        next_due_at = is_cron and cron_due or now,
         paused_reason = nil,
         last_started_at = nil,
         last_settled_at = nil,
@@ -2138,6 +2920,8 @@ function M.start(session, opts)
         _seq = state.next_seq,
         pending_extra = false,
         pending_extra_at = nil,
+        _next_local = cron_local,
+        _next_jitter_ms = cron_jitter,
     }
     state.next_seq = state.next_seq + 1
     state.loops[id] = loop
@@ -2146,8 +2930,12 @@ function M.start(session, opts)
         notify("warn", warning)
     end
     notify("info", "Loop " .. id .. " started")
-    process_session(state, session, now)
-    commit(state, session, now)
+    if is_cron then
+        commit(state, session, now)
+    else
+        process_session(state, session, now)
+        commit(state, session, now)
+    end
     return snapshot(loop), nil
 end
 
@@ -2224,7 +3012,7 @@ function M.pause(session, id)
     local now = current_ms()
     loop.state = "paused"
     loop.paused_reason = "paused by user"
-    loop.next_due_at = nil
+    clear_loop_schedule_fields(loop, true)
     loop.pending_extra = false
     loop.pending_extra_at = nil
     state.dirty = true
@@ -2261,9 +3049,32 @@ function M.resume(session, id)
         commit(state, session, now)
         return nil, "loop has reached max iterations"
     end
+    local next_due = now
+    if loop.cron ~= nil then
+        local provider, provider_err = get_tz_provider(loop.tz)
+        if not provider then
+            return nil, "failed to resolve timezone: " .. tostring(provider_err)
+        end
+        local wall = wall_now_ms()
+        local target, fields, jitter, calc_err = compute_cron_wall(loop.cron, provider, wall)
+        if not target then
+            return nil, calc_err or "failed to compute next cron occurrence"
+        end
+        loop.next_wall_ms = target
+        loop._next_local = fields
+        loop._next_jitter_ms = jitter
+        next_due = now + (target - wall)
+        if next_due <= now then
+            next_due = now + 1
+        end
+    else
+        loop.next_wall_ms = nil
+        loop._next_local = nil
+        loop._next_jitter_ms = nil
+    end
     loop.state = "waiting"
     loop.paused_reason = nil
-    loop.next_due_at = now
+    loop.next_due_at = next_due
     loop.pending_extra = false
     loop.pending_extra_at = nil
     state.dirty = true
@@ -2327,6 +3138,7 @@ function M.stop(session, id)
     if not state then
         return nil, "no loops"
     end
+    clear_loop_schedule_fields(loop, false)
     local removed = snapshot(loop)
     remove_loop_internal(state, loop)
     notify("info", "Loop " .. loop.id .. " stopped")
@@ -2425,6 +3237,9 @@ function M.handle_slash(session, text)
     local loop, start_err = M.start(session, {
         prompt = opts.prompt,
         interval_ms = opts.interval_ms,
+        cron = opts.cron,
+        at = opts.at,
+        tz = opts.tz,
         max_iterations = opts.max_iterations,
         expires_in_ms = opts.expires_in_ms,
         until_marker = opts.until_marker,
@@ -2445,7 +3260,10 @@ function M.run_command(session, args)
     end
     local trimmed = vim.trim(args)
     if trimmed == "" then
-        notify("error", "Usage: :PiLoop start ... | list | status [id] | pause|resume|run|stop [id]")
+        notify(
+            "error",
+            "Usage: :PiLoop start [interval] [cron=|at=] [tz=] [max=] [for=] [until=] [prompt] | list | status [id] | pause|resume|run|stop [id]"
+        )
         return false
     end
     if session == nil then
@@ -2467,6 +3285,9 @@ function M.run_command(session, args)
         local loop, start_err = M.start(session, {
             prompt = opts.prompt,
             interval_ms = opts.interval_ms,
+            cron = opts.cron,
+            at = opts.at,
+            tz = opts.tz,
             max_iterations = opts.max_iterations,
             expires_in_ms = opts.expires_in_ms,
             until_marker = opts.until_marker,
@@ -2800,6 +3621,8 @@ function M._reset()
     listeners = {}
     clock.fn = nil
     wall_clock.fn = nil
+    tz_provider_override.fn = nil
+    random_override.fn = nil
     sweep_started = false
     persist_warned = {}
     local ok_prompt, LoopPrompt = pcall(require, "pi.loop_prompt")
@@ -2809,6 +3632,10 @@ function M._reset()
     local ok_store, LoopStore = pcall(require, "pi.loop_store")
     if ok_store and type(LoopStore) == "table" and type(LoopStore._reset) == "function" then
         pcall(LoopStore._reset)
+    end
+    local Tz = package.loaded["pi.tz"]
+    if type(Tz) == "table" and type(Tz._reset) == "function" then
+        pcall(Tz._reset)
     end
 end
 
@@ -2836,6 +3663,32 @@ function M._set_wall_clock(fn)
         error("pi.loop._set_wall_clock expects a function or nil")
     end
     wall_clock.fn = fn
+end
+
+--- Test hook: override timezone provider resolution; nil restores the default.
+---@param fn (fun(zone: string|nil): pi.TzProvider|nil, string|nil)|nil
+function M._set_tz_provider(fn)
+    if fn == nil then
+        tz_provider_override.fn = nil
+        return
+    end
+    if type(fn) ~= "function" then
+        error("pi.loop._set_tz_provider expects a function or nil")
+    end
+    tz_provider_override.fn = fn
+end
+
+--- Test hook: override cron jitter random source; nil restores math.random.
+---@param fn (fun(max: integer): number)|nil
+function M._set_random(fn)
+    if fn == nil then
+        random_override.fn = nil
+        return
+    end
+    if type(fn) ~= "function" then
+        error("pi.loop._set_random expects a function or nil")
+    end
+    random_override.fn = fn
 end
 
 --- Test hook: process due loops/timers deterministically at `now_ms` (or the clock).
