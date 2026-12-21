@@ -28,6 +28,8 @@ vim.env.PI_OFFLINE = "1"
 vim.env.PI_NVIM_BG_TASKS_FILE = nil
 require("pi.prompt_history")._set_base_dir(vim.fn.tempname())
 require("pi.draft")._set_path(vim.fn.tempname() .. "/draft.txt")
+local loop_store_dir = vim.fn.tempname()
+require("pi.loop_store")._set_base_dir(loop_store_dir)
 
 local failures = {}
 
@@ -86,9 +88,15 @@ local ok_body, err = pcall(function()
     local Loop = require("pi.loop")
     local Loops = require("pi.ui.loops")
     local clock = 5000000
+    local wall = 1800000000000
     Loop._reset()
+    -- Loop._reset clears the store test override too.
+    require("pi.loop_store")._set_base_dir(loop_store_dir)
     Loop._set_clock(function()
         return clock
+    end)
+    Loop._set_wall_clock(function()
+        return wall
     end)
 
     local pbuf = chat._prompt:buf()
@@ -556,6 +564,125 @@ local ok_body, err = pcall(function()
         )
     end
 
+    -- Restart/recovery scenario: a suspended loop's record survives in memory
+    -- reset, restores on reopening the same session file AFTER replay, catches
+    -- up at most one overdue round, and `/new` discards the saved record.
+    local Store = require("pi.loop_store")
+    local recovery_file = project_dir .. "/recovery-session.jsonl"
+    local rf = assert(io.open(recovery_file, "w"))
+    local now_iso = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    rf:write(vim.json.encode({ type = "session", version = 3, id = session.id, timestamp = now_iso }) .. "\n")
+    rf:write(vim.json.encode({
+        type = "message",
+        id = "recover-m1",
+        parentId = vim.NIL,
+        timestamp = now_iso,
+        message = { role = "user", content = "recover me" },
+    }) .. "\n")
+    rf:close()
+    session.session_file = recovery_file
+
+    local before_recovery = #sent
+    local recover_loop = assert(Loop.start(session, { prompt = "recover check", interval = "5m" }))
+    check("recovery loop started", recover_loop ~= nil)
+    check(
+        "recovery loop first prompt submitted",
+        wait_until(function()
+            return #sent == before_recovery + 1
+        end),
+        "got=" .. (#sent - before_recovery) .. " want=1"
+    )
+    if #sent >= before_recovery + 1 then
+        callbacks[before_recovery + 1]({ success = true, data = { disposition = "started" } })
+        vim.wait(50)
+        local prev_model_state = session.model_state
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        -- Let the settle-triggered refresh_state land so its sessionFile
+        -- capture cannot overwrite the reopen target during suspend below.
+        wait_until(function()
+            return session.model_state ~= prev_model_state
+        end)
+    end
+    check(
+        "recovery loop waiting before suspend",
+        wait_until(function()
+            local s = Loop.status(session, recover_loop.id)
+            return s ~= nil and s.state == "waiting"
+        end)
+    )
+    -- Point at the recovery transcript and suspend: this flushes the current
+    -- waiting loop to that file's record, then clears in-memory state.
+    session.session_file = recovery_file
+    local recovery_key = Store.key_for_session(session)
+    Loop.suspend(session)
+    check("recovery loop record persisted", recovery_key ~= nil and Store.read(recovery_key) ~= nil)
+    check(
+        "suspend clears memory while keeping the record",
+        #Loop.list(session) == 0 and recovery_key ~= nil and Store.read(recovery_key) ~= nil
+    )
+    Loop._reset()
+    require("pi.loop_store")._set_base_dir(loop_store_dir)
+    Loop._set_clock(function()
+        return clock
+    end)
+    Loop._set_wall_clock(function()
+        return wall
+    end)
+    -- Offline for three intervals: restore must catch up at most one round.
+    wall = wall + 3 * 300000 + 1000
+    local reload_done = nil
+    manager.load_session_path(session, recovery_file, function(ok)
+        reload_done = ok
+    end, { rebind_parent_context = true })
+    check(
+        "same session file reopened",
+        wait_until(function()
+            return reload_done == true
+        end),
+        "done=" .. tostring(reload_done)
+    )
+    check(
+        "restored loop submits one catch-up round",
+        wait_until(function()
+            return #sent == before_recovery + 2
+        end),
+        "got=" .. (#sent - before_recovery) .. " want=2"
+    )
+    Loop._tick(clock + 5 * 300000)
+    vim.wait(50)
+    check(
+        "overdue restore submits at most one catch-up round",
+        #sent == before_recovery + 2,
+        "got=" .. (#sent - before_recovery) .. " want=2"
+    )
+    if #sent >= before_recovery + 2 then
+        check(
+            "catch-up round is the restored loop prompt",
+            sent[before_recovery + 2].type == "prompt" and sent[before_recovery + 2].message == "recover check",
+            "got=" .. tostring(sent[before_recovery + 2].message)
+        )
+        callbacks[before_recovery + 2]({ success = true, data = { disposition = "started" } })
+        vim.wait(50)
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        check(
+            "restored loop settles to waiting with a fresh interval",
+            wait_until(function()
+                local s = Loop.status(session, recover_loop.id)
+                return s ~= nil and s.state == "waiting" and s.next_due_at == clock + 300000
+            end)
+        )
+    end
+
+    -- `/new` discards the recovered loop's saved record.
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/new" })
+    chat:_send_message(nil)
+    check(
+        "/new discards the saved loop record",
+        wait_until(function()
+            return recovery_key ~= nil and Store.read(recovery_key) == nil and #Loop.list(session) == 0
+        end)
+    )
+
     -- Lifecycle: starting another loop and stopping the session clears loops.
     local extra = assert(Loop.start(session, { prompt = "cleanup", interval = "5m" }))
     check("second loop created for lifecycle check", extra ~= nil and #Loop.list(session) == 1)
@@ -579,6 +706,7 @@ end)
 pcall(function()
     require("pi.loop")._reset()
 end)
+pcall(vim.fn.delete, loop_store_dir, "rf")
 pcall(vim.fn.delete, project_dir, "rf")
 
 -- G18: stubbed send => no transcript.

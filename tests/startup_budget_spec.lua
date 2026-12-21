@@ -240,37 +240,92 @@ describe("startup sub-session budget", function()
         loop_md_file:write("prompt from disk")
         loop_md_file:close()
         local saved_loop_prompt = package.loaded["pi.loop_prompt"]
+        local saved_loop_module = package.loaded["pi.loop"]
+        local saved_loop_store_module = package.loaded["pi.loop_store"]
+        local saved_loop_cfg = vim.deepcopy(Config.options.loop)
+        local saved_xdg = vim.env.XDG_DATA_HOME
         package.loaded["pi.loop_prompt"] = nil
+        package.loaded["pi.loop"] = nil
+        package.loaded["pi.loop_store"] = nil
+        -- Point both configured and default loop persistence dirs inside the
+        -- temp agent dir, with a seeded record present: setup must touch none.
+        local loop_persist_dir = agent_dir .. "/loops"
+        vim.fn.mkdir(loop_persist_dir, "p")
+        local seeded_loop = assert(io.open(loop_persist_dir .. "/deadbeef.json", "w"))
+        seeded_loop:write('{"version":1,"loops":{}}')
+        seeded_loop:close()
+        local xdg_root = agent_dir .. "/xdg"
+        vim.env.XDG_DATA_HOME = xdg_root
+        Config.options.loop = vim.tbl_deep_extend("force", Config.options.loop or {}, {
+            persist = true,
+            persist_dir = loop_persist_dir,
+        })
         local loop_prompt_io = 0
+        local loop_store_io = 0
+        local loop_default_dir = xdg_root .. "/pi/loops"
+        local function count_loop_path(path)
+            if type(path) ~= "string" then
+                return
+            end
+            if path:match("loop%.md$") then
+                loop_prompt_io = loop_prompt_io + 1
+            end
+            if path:sub(1, #loop_persist_dir) == loop_persist_dir then
+                loop_store_io = loop_store_io + 1
+            elseif path:sub(1, #loop_default_dir) == loop_default_dir then
+                loop_store_io = loop_store_io + 1
+            end
+        end
         local real_fs_stat = vim.uv.fs_stat
         local real_fs_lstat = vim.uv.fs_lstat
         local real_fs_open = vim.uv.fs_open
-        local function count_loop_prompt(path)
-            if type(path) == "string" and path:match("loop%.md$") then
-                loop_prompt_io = loop_prompt_io + 1
-            end
-        end
+        local real_fs_opendir = vim.uv.fs_opendir
+        local real_fs_mkdir = vim.uv.fs_mkdir
         vim.uv.fs_stat = function(path, ...)
-            count_loop_prompt(path)
+            count_loop_path(path)
             return real_fs_stat(path, ...)
         end
         vim.uv.fs_lstat = function(path, ...)
-            count_loop_prompt(path)
+            count_loop_path(path)
             return real_fs_lstat(path, ...)
         end
         vim.uv.fs_open = function(path, ...)
-            count_loop_prompt(path)
+            count_loop_path(path)
             return real_fs_open(path, ...)
+        end
+        if type(real_fs_opendir) == "function" then
+            vim.uv.fs_opendir = function(path, ...)
+                count_loop_path(path)
+                return real_fs_opendir(path, ...)
+            end
+        end
+        if type(real_fs_mkdir) == "function" then
+            vim.uv.fs_mkdir = function(path, ...)
+                count_loop_path(path)
+                return real_fs_mkdir(path, ...)
+            end
         end
         local ok, err = pcall(function()
             require("pi").setup({})
         end)
         local loop_prompt_loaded = package.loaded["pi.loop_prompt"]
+        local loop_module_loaded = package.loaded["pi.loop"]
+        local loop_store_loaded = package.loaded["pi.loop_store"]
         Manifest.scopes = real_scopes
         vim.uv.fs_stat = real_fs_stat
         vim.uv.fs_lstat = real_fs_lstat
         vim.uv.fs_open = real_fs_open
+        if type(real_fs_opendir) == "function" then
+            vim.uv.fs_opendir = real_fs_opendir
+        end
+        if type(real_fs_mkdir) == "function" then
+            vim.uv.fs_mkdir = real_fs_mkdir
+        end
         package.loaded["pi.loop_prompt"] = saved_loop_prompt
+        package.loaded["pi.loop"] = saved_loop_module
+        package.loaded["pi.loop_store"] = saved_loop_store_module
+        Config.options.loop = saved_loop_cfg
+        vim.env.XDG_DATA_HOME = saved_xdg
         assert(ok, err)
 
         assert.is_true(#scopes_calls >= 1, "setup must still rebuild the visible scopes")
@@ -284,6 +339,9 @@ describe("startup sub-session budget", function()
         assert.equals("active", status_of(other_cwd, "child-other"), "setup must leave the disk backstop to the sweep")
         assert.is_nil(loop_prompt_loaded, "setup must not require pi.loop_prompt")
         assert.equals(0, loop_prompt_io, "setup must not stat/open loop.md files")
+        assert.is_nil(loop_module_loaded, "setup must not require pi.loop")
+        assert.is_nil(loop_store_loaded, "setup must not require pi.loop_store")
+        assert.equals(0, loop_store_io, "setup must perform zero I/O in the loop persist dir")
     end)
 
     it("sweeps a large store in bounded chunks", function()

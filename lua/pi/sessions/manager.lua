@@ -68,6 +68,8 @@
 ---@field _startup_config_applied? boolean True once the fresh-session `models.default`/`models.thinking` apply was attempted (see `apply_startup_config`), so a second `get_state` never reapplies it.
 ---@field _compaction_event_queue? pi.RpcEvent[] Events received while compacted messages are being fetched/replayed.
 ---@field _view_event_queue? pi.RpcEvent[] Events received while a live view-switch is fetching/replaying messages.
+---@field _loop_restore_done? boolean True once this conversation epoch's persisted loops were looked up/restored (or deliberately skipped).
+---@field _loop_replay_pending? boolean True while a `load_session` message replay is in flight: loop restore waits for it.
 
 ---@class pi.SessionCreateOpts
 ---@field layout? pi.LayoutMode
@@ -654,22 +656,262 @@ local function reset_todo_state(session)
     end
 end
 
---- Clear a session's timed loops when the loop module is already loaded.
+--- Normalize captured loop-store keys (`string`, `{ file?, fallback? }` or an
+--- array) into an ordered list of key strings.
+---@param keys any
+---@return string[]
+local function loop_key_list(keys)
+    local list = {}
+    if type(keys) == "string" then
+        if keys ~= "" then
+            list[1] = keys
+        end
+        return list
+    end
+    if type(keys) ~= "table" then
+        return list
+    end
+    if type(keys.file) == "string" or type(keys.fallback) == "string" then
+        if type(keys.file) == "string" and keys.file ~= "" then
+            list[#list + 1] = keys.file
+        end
+        if type(keys.fallback) == "string" and keys.fallback ~= "" then
+            list[#list + 1] = keys.fallback
+        end
+        return list
+    end
+    for _, key in ipairs(keys) do
+        if type(key) == "string" and key ~= "" then
+            list[#list + 1] = key
+        end
+    end
+    return list
+end
+
+--- Snapshot the stable loop-store keys for a session without any filesystem I/O.
+---@param session pi.Session?
+---@return { file?: string, fallback?: string }?
+local function capture_loop_keys(session)
+    if type(session) ~= "table" then
+        return nil
+    end
+    local ok, Store = pcall(require, "pi.loop_store")
+    if not ok or type(Store) ~= "table" or type(Store.keys_for_session) ~= "function" then
+        return nil
+    end
+    local ok_keys, keys = pcall(Store.keys_for_session, session)
+    if not ok_keys or type(keys) ~= "table" then
+        return nil
+    end
+    if type(keys.file) ~= "string" and type(keys.fallback) ~= "string" then
+        return nil
+    end
+    return { file = keys.file, fallback = keys.fallback }
+end
+
+--- Stable file key for a session path without any filesystem I/O.
+---@param session_path string?
+---@return string?
+local function loop_file_key(session_path)
+    if type(session_path) ~= "string" or session_path == "" then
+        return nil
+    end
+    local ok, Store = pcall(require, "pi.loop_store")
+    if not ok or type(Store) ~= "table" or type(Store.file_key) ~= "function" then
+        return nil
+    end
+    local ok_key, key = pcall(Store.file_key, session_path)
+    if ok_key and type(key) == "string" then
+        return key
+    end
+    return nil
+end
+
+--- Suspend a session's timed loops when the loop module is already loaded:
+--- flush the persisted snapshot, then clear memory while keeping the file.
 --- Loop support is lazy (it loads on /loop, :PiLoop or pi.loop_*), so session
 --- teardown paths must never require it: sessions without loops pay nothing.
 --- Idempotent; the loop core owns timer shutdown and UI sync.
 ---@param session pi.Session?
-local function clear_loop_state(session)
+local function suspend_loop_state(session)
     if type(session) ~= "table" then
         return
     end
     local Loop = package.loaded["pi.loop"]
-    if type(Loop) ~= "table" or type(Loop.clear_session) ~= "function" then
+    if type(Loop) ~= "table" or type(Loop.suspend) ~= "function" then
         return
     end
-    local ok, err = pcall(Loop.clear_session, session)
+    local ok, err = pcall(Loop.suspend, session)
     if not ok then
-        Notify.warn("loop cleanup failed: " .. tostring(err))
+        Notify.warn("loop suspend failed: " .. tostring(err))
+    end
+end
+
+--- Discard a session's loop state for a replaced conversation: clear memory and
+--- delete the persisted keys belonging to the old epoch (`old_keys` captured
+--- before any identity mutation). Without the loop core loaded, this deletes the
+--- saved records directly from the loop store (disabled/no keys = zero I/O).
+---@param session pi.Session?
+---@param old_keys? string|string[]|{ file?: string, fallback?: string }
+local function discard_loop_state(session, old_keys)
+    if type(session) ~= "table" then
+        return
+    end
+    local explicit = old_keys ~= nil
+    local source = old_keys
+    if not explicit then
+        source = capture_loop_keys(session)
+    end
+    local list = loop_key_list(source)
+    local Loop = package.loaded["pi.loop"]
+    if type(Loop) == "table" and type(Loop.discard) == "function" then
+        local arg = explicit and list or nil
+        local ok, err = pcall(Loop.discard, session, arg)
+        if not ok then
+            Notify.warn("loop cleanup failed: " .. tostring(err))
+        end
+        return
+    end
+    if #list == 0 then
+        return
+    end
+    local ok_store, Store = pcall(require, "pi.loop_store")
+    if not ok_store or type(Store) ~= "table" or type(Store.delete) ~= "function" then
+        return
+    end
+    if type(Store.enabled) == "function" then
+        local ok_en, enabled = pcall(Store.enabled)
+        if not ok_en or not enabled then
+            return
+        end
+    end
+    for _, key in ipairs(list) do
+        local ok_del, del_ok = pcall(Store.delete, key)
+        if not ok_del then
+            Notify.warn("loop cleanup failed: " .. tostring(del_ok))
+        end
+    end
+end
+
+--- Restore persisted loops for a session once its identity is known and no
+--- message replay/rebuild is in flight. Validates the stored record via
+--- `pi.loop_store` (which quarantines corrupt/unsupported files) and lazily loads
+--- `pi.loop` only when a record actually exists. Never restores without a bound
+--- chat or before replay; never auto-opens a panel.
+---@param session pi.Session?
+local function maybe_restore_loop_state(session)
+    if type(session) ~= "table" then
+        return
+    end
+    if session._loop_restore_done then
+        return
+    end
+    if session._loop_replay_pending or session._view_rebuilding or session._compaction_rebuilding then
+        return
+    end
+    if not session.chat then
+        return
+    end
+    local ok_store, Store = pcall(require, "pi.loop_store")
+    if not ok_store or type(Store) ~= "table" then
+        return
+    end
+    if type(Store.enabled) == "function" then
+        local ok_en, enabled = pcall(Store.enabled)
+        if not ok_en or not enabled then
+            return
+        end
+    end
+    if type(Store.keys_for_session) ~= "function" or type(Store.read) ~= "function" then
+        return
+    end
+    local ok_keys, keys = pcall(Store.keys_for_session, session)
+    if not ok_keys or type(keys) ~= "table" then
+        return
+    end
+    local primary = type(keys.file) == "string" and keys.file ~= "" and keys.file or nil
+    local fallback = type(keys.fallback) == "string" and keys.fallback ~= "" and keys.fallback or nil
+    if not primary and not fallback then
+        return
+    end
+
+    local LoopLoaded = package.loaded["pi.loop"]
+    if type(LoopLoaded) == "table" and type(LoopLoaded.has_state) == "function" then
+        local ok_has, has = pcall(LoopLoaded.has_state, session)
+        if not ok_has then
+            Notify.warn("loop restore check failed: " .. tostring(has))
+            return
+        end
+        if has then
+            session._loop_restore_done = true
+            return
+        end
+    end
+
+    local record = nil
+    local owner_key = nil
+    if primary then
+        local ok_read, rec, kind = pcall(Store.read, primary)
+        if not ok_read then
+            Notify.warn("loop restore lookup failed: " .. tostring(rec))
+            session._loop_restore_done = true
+            return
+        end
+        if rec then
+            record = rec
+            owner_key = primary
+        elseif kind == "disabled" then
+            return
+        elseif kind ~= nil and kind ~= "missing" then
+            session._loop_restore_done = true
+            return
+        end
+    end
+    if not record and fallback then
+        local ok_read, rec, kind = pcall(Store.read, fallback)
+        if not ok_read then
+            Notify.warn("loop restore lookup failed: " .. tostring(rec))
+            session._loop_restore_done = true
+            return
+        end
+        if rec then
+            record = rec
+            owner_key = fallback
+            if primary and type(Store.write) == "function" then
+                local ok_write, written = pcall(Store.write, primary, rec)
+                if not ok_write then
+                    Notify.warn("loop restore migration failed: " .. tostring(written))
+                elseif written then
+                    if type(Store.delete) == "function" then
+                        pcall(Store.delete, fallback)
+                    end
+                    owner_key = primary
+                end
+            end
+        elseif kind == "disabled" then
+            return
+        elseif kind ~= nil and kind ~= "missing" then
+            session._loop_restore_done = true
+            return
+        end
+    end
+    if not record then
+        session._loop_restore_done = true
+        return
+    end
+
+    local ok_loop, Loop = pcall(require, "pi.loop")
+    if not ok_loop or type(Loop) ~= "table" or type(Loop.restore) ~= "function" then
+        Notify.warn("loop restore failed: " .. tostring(ok_loop and "pi.loop.restore unavailable" or Loop))
+        session._loop_restore_done = true
+        return
+    end
+    session._loop_restore_done = true
+    local ok_restore, restored, _, err = pcall(Loop.restore, session, record, owner_key)
+    if not ok_restore then
+        Notify.warn("loop restore failed: " .. tostring(restored))
+    elseif err then
+        Notify.warn("loop restore failed: " .. tostring(err))
     end
 end
 
@@ -790,7 +1032,7 @@ local function detach_tab(tab)
             if not (session.rpc and session.rpc:is_running()) then
                 Attention.clear_session(session)
             end
-            clear_loop_state(session)
+            suspend_loop_state(session)
             session.attached_tab = nil
             session.tab = nil
             session.chat = nil
@@ -1516,6 +1758,7 @@ function M.refresh_state(session)
                     refresh_model_ambiguity(session, res.data)
                 end
                 warn_budget_once(session, push_budget(session))
+                maybe_restore_loop_state(session)
             end)
         end
     end)
@@ -1624,6 +1867,7 @@ local function refresh_state_and_pin(session, opts)
                     session.chat:update_state(res.data)
                     refresh_model_ambiguity(session, res.data)
                 end
+                maybe_restore_loop_state(session)
             end)
         end
     end)
@@ -2096,7 +2340,7 @@ function M.handle_event(session, msg)
         end
         -- The session object is gone from the registry; drop its todo state.
         prune_todo_state(session)
-        clear_loop_state(session)
+        suspend_loop_state(session)
         -- The process (and its cwd) is gone: hand the worktree back. The
         -- once-only guard makes this a no-op when close_session()/stop()
         -- already released it before the async exit dispatch arrived.
@@ -2511,7 +2755,7 @@ function M.close_session(session)
         remove_session_tasks(session.id)
     end
     Attention.clear_session(session)
-    clear_loop_state(session)
+    suspend_loop_state(session)
     -- Process first, worktree second: the backend's cwd must be gone before
     -- the directory is (see release_session_worktree's once-only guard, which
     -- also absorbs the later _process_exit dispatch).
@@ -2679,7 +2923,7 @@ function M.stop()
     end
 
     Attention.clear_session(session)
-    clear_loop_state(session)
+    suspend_loop_state(session)
     -- Same ordering/once-only contract as close_session: the process stops
     -- first, then its worktree is handed off for cleanup.
     session.rpc:stop()
@@ -2704,6 +2948,7 @@ local function start_new_session(session)
     then
         return
     end
+    local old_keys = capture_loop_keys(session)
 
     Attention.begin_session_transition(session)
     local sent = session.rpc:send({ type = "abort" }, function(abort_res)
@@ -2733,7 +2978,11 @@ local function start_new_session(session)
                 require("pi.ui.sessions").clear_flags(session)
                 require("pi.ui.sessions").request_refresh()
                 reset_todo_state(session)
-                clear_loop_state(session)
+                -- A fresh conversation never inherits or restores the old
+                -- conversation epoch's loops: delete the saved record.
+                session._loop_restore_done = true
+                session._loop_replay_pending = nil
+                discard_loop_state(session, old_keys or {})
                 session.startup_announcements = {}
                 session.system_errors = {}
                 session.changed_files = {}
@@ -3078,8 +3327,11 @@ end
 ---@param session pi.Session
 function M.reload_messages(session)
     -- A reload replaces the active conversation (fork / clone / tree branch):
-    -- timed loops belong to the old conversation epoch, so drop them.
-    clear_loop_state(session)
+    -- timed loops belong to the old conversation epoch, so drop them and never
+    -- restore an old record over the reloaded transcript.
+    local old_keys = capture_loop_keys(session)
+    session._loop_restore_done = true
+    discard_loop_state(session, old_keys or {})
     vim.schedule(function()
         session.changed_files = {}
         session._pending_file_change_args = nil
@@ -3179,6 +3431,7 @@ function M.reattach_view(session, callback, opts)
             M.refresh_state(session)
             vim.schedule(function()
                 finish_view_rebuild(session)
+                maybe_restore_loop_state(session)
                 if session.chat then
                     session.chat:ensure_shown_and_focus_prompt({ focus = focus })
                 end
@@ -3205,6 +3458,12 @@ end
 function load_session(session, session_path, opts, callback)
     opts = opts or {}
     local focus = opts.focus ~= false
+    -- Capture the old conversation's loop keys before `session_file`/id/cwd
+    -- are overwritten by the target below.
+    local old_keys = capture_loop_keys(session)
+    local target_file_key = loop_file_key(session_path)
+    local rebind_context = opts.rebind_parent_context ~= false
+    session._loop_replay_pending = true
     Attention.begin_session_transition(session)
 
     local function done(ok)
@@ -3218,6 +3477,7 @@ function load_session(session, session_path, opts, callback)
     local sent_switch = session.rpc:send({ type = "switch_session", sessionPath = session_path }, function(msg)
         local data = msg.data or {}
         if not msg.success then
+            session._loop_replay_pending = nil
             vim.schedule(function()
                 Attention.end_session_transition(session, false)
                 Notify.error(msg.error or "Failed to switch session")
@@ -3226,6 +3486,7 @@ function load_session(session, session_path, opts, callback)
             return
         end
         if data.cancelled then
+            session._loop_replay_pending = nil
             vim.schedule(function()
                 Attention.end_session_transition(session, false)
                 Notify.warn("Session switch was cancelled")
@@ -3235,6 +3496,35 @@ function load_session(session, session_path, opts, callback)
         end
 
         Attention.end_session_transition(session, true)
+        if rebind_context then
+            session._loop_restore_done = nil
+            if target_file_key and old_keys and old_keys.file == target_file_key then
+                -- Same-file reopen: flush the in-memory loops to the record and
+                -- clear memory, but never discard the target record. `Loop.discard`
+                -- would collect both the session's current key and the state's
+                -- `owner_key` (the target file key) and delete it.
+                suspend_loop_state(session)
+            else
+                -- A resume replaces the conversation file in place: drop the old
+                -- epoch's loops and saved record BEFORE any identity mutation so
+                -- the loop core cannot derive the target conversation's new keys.
+                local discard_keys = loop_key_list(old_keys)
+                if target_file_key then
+                    local filtered = {}
+                    for _, key in ipairs(discard_keys) do
+                        if key ~= target_file_key then
+                            filtered[#filtered + 1] = key
+                        end
+                    end
+                    discard_keys = filtered
+                end
+                discard_loop_state(session, discard_keys)
+            end
+        else
+            -- View switches (rebind_parent_context = false) keep the viewed
+            -- session's in-memory loops; only restore if none exist.
+            session._loop_restore_done = nil
+        end
         session.session_file = session_path
         -- A resumed session anchors to the cwd its process actually runs in
         -- (explicit worktree/sub-session cwd), falling back to the cwd recorded
@@ -3266,11 +3556,6 @@ function load_session(session, session_path, opts, callback)
         require("pi.ui.sessions").clear_flags(session)
         require("pi.ui.sessions").request_refresh()
         reset_todo_state(session)
-        if opts.rebind_parent_context ~= false then
-            -- A resume replaces the conversation file in place; view switches
-            -- (rebind_parent_context = false) keep the viewed session's loops.
-            clear_loop_state(session)
-        end
         -- The resumed session's model was restored from its session file by
         -- core; adopt it as this tab's pin.
         refresh_state_and_pin(session)
@@ -3280,6 +3565,7 @@ function load_session(session, session_path, opts, callback)
         -- bound; the caller rebuilds via reattach_view. Sending get_messages
         -- here would race that rebuild once bind_chat lands.
         if not session.chat then
+            session._loop_replay_pending = nil
             return
         end
 
@@ -3296,10 +3582,12 @@ function load_session(session, session_path, opts, callback)
         local sent_messages = session.rpc:send({ type = "get_messages" }, function(res)
             vim.schedule(function()
                 if not session.chat then
+                    session._loop_replay_pending = nil
                     return
                 end
                 session.chat:clear_placeholder()
                 if not res.success then
+                    session._loop_replay_pending = nil
                     local err = res.error or "Failed to load session messages"
                     Notify.error(err)
                     session.chat:on_error(err, { pad_top = true, pad_bottom = true })
@@ -3313,14 +3601,18 @@ function load_session(session, session_path, opts, callback)
                     show_startup_block(session, commands)
                     replay_messages(session, messages)
                     session.chat:ensure_shown_and_focus_prompt({ focus = focus })
+                    session._loop_replay_pending = nil
+                    maybe_restore_loop_state(session)
                 end)
             end)
         end)
         if not sent_messages then
             vim.schedule(function()
                 if not session.chat then
+                    session._loop_replay_pending = nil
                     return
                 end
+                session._loop_replay_pending = nil
                 session.chat:clear()
                 Notify.error("Failed to load session messages")
                 session.chat:on_error("Failed to load session messages", { pad_top = true, pad_bottom = true })
@@ -3330,6 +3622,7 @@ function load_session(session, session_path, opts, callback)
     end)
 
     if not sent_switch then
+        session._loop_replay_pending = nil
         Attention.end_session_transition(session, false)
         done(false)
     end
@@ -4691,7 +4984,7 @@ function M.setup_autocmds()
         callback = function()
             for _, session in pairs(registry) do
                 Attention.clear_session(session)
-                clear_loop_state(session)
+                suspend_loop_state(session)
                 session.rpc:stop()
             end
         end,

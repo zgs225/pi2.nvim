@@ -266,7 +266,7 @@ and can be changed from its view.
 
 ## Loops
 
-Timed loops are session-scoped: the plugin submits a saved prompt to the current session on an interval when the session is idle. There is no model-facing tool and no persistence across restarts or conversation replacement. State changes follow the rules in [Usage → Loops](usage.md#loops) and the options in [Configuration](configuration.md).
+Timed loops are session-scoped: the plugin submits a saved prompt to the current session on an interval when the session is idle. There is no model-facing tool. Loops are persisted per session by default (`loop.persist = true`, directory `loop.persist_dir`, default `stdpath("data")/pi/loops`) and restored when that session is reopened, including after a restart; replacing the conversation discards its saved loops, and `loop.persist = false` disables all loop disk persistence. State changes follow the rules in [Usage → Loops](usage.md#loops) and the options in [Configuration](configuration.md).
 
 All loop functions except `pi.loop_list` require an active session for the current tab and return `nil, "No active session"` when there is none (`pi.loop_start` also returns `nil, err` for validation/limit errors). `pi.loop_list()` returns an empty table instead. Returned `pi.Loop` tables and `pi.LoopSummary` tables are snapshot copies, never live internal state.
 
