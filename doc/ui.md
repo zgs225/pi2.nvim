@@ -191,14 +191,18 @@ mixed); when the tab has no session it shows `no session in this tab` with `open
 and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
 truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
 plus paused/failure reason when relevant; a resolved prompt source adds a `source=<prompt_source>` metadata part,
-and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts.
+and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts. A self-paced
+loop adds `pace=auto`; when present, the last settled delay adds `last_delay=<duration>`, its source adds
+`delay_source=<source>`, and a non-empty reason adds sanitized `reason=<text>`.
 In very narrow windows a row adapts to a compact status-dot
 + state/countdown line (dropping the id and prompt) so it never overflows the window. Preview metadata
 uses `PiLoopsPreviewMeta`: `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
 file, `prompt truncated` when truncated, id, state, `interval` for interval loops or `cron` plus optional `tz`
 for cron/at loops (cron previews omit `interval`), iterations, `until` when set, created/expires times,
 next due, `next wall` as an absolute UTC timestamp when the next wall occurrence is known, and last
-started/settled times, consecutive failures and paused reason.
+started/settled times, consecutive failures and paused reason. Self-paced loops also show `pace: auto`
+when enabled, plus `last delay`, `delay source`, `last paced` (elapsed), and `delay reason` when those
+fields are present.
 
 | Key | Action |
 | --- | --- |

@@ -659,7 +659,7 @@ end
 --- `interval_ms`; `tz` selects an IANA zone (or nil/"local") and requires
 --- `cron`/`at`. `duration` is an alias for `expires_in_ms` (loop TTL), not an
 --- interval.
----@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, cron?: string, at?: string, tz?: string, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string }
+---@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, cron?: string, at?: string, tz?: string, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string, pace?: "auto"|"fixed" }
 ---@return string|nil id loop id when started
 ---@return string|nil err error when there is no session or the opts are invalid
 function M.loop_start(opts)

@@ -3,9 +3,13 @@
 -- `/loop` local interception, open_with_chat and the public pi.loop_* API.
 -- Hermetic: fake agents/sessions and temp paths only.
 
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Highlights = require("pi.ui.highlights")
 local Loop = require("pi.loop")
+local Marker = require("pi.loop_marker")
 local Loops = require("pi.ui.loops")
 local Sidebar = require("pi.ui.sidebar")
 local Layout = require("pi.ui.chat.layout")
@@ -92,6 +96,7 @@ describe("loop integration", function()
     after_each(function()
         Loop._reset()
         Config.options.loop = saved_loop_cfg
+        isolate_env.check(iso)
     end)
 
     describe("config defaults and highlights", function()
@@ -105,6 +110,9 @@ describe("loop integration", function()
             assert.is_table(cfg.cron)
             assert.is_nil(cfg.cron.default_tz)
             assert.are.equal(0, cfg.cron.jitter_ms)
+            assert.is_table(cfg.self_paced)
+            assert.are.equal(60000, cfg.self_paced.min_interval_ms)
+            assert.are.equal(3600000, cfg.self_paced.max_interval_ms)
             assert.are.same({
                 position = "right",
                 width = 0.2,
@@ -254,6 +262,47 @@ describe("loop integration", function()
                 return got ~= nil
             end, "loop submission callback did not run")
             assert.are.equal("started", got.data.disposition)
+        end)
+
+        it("keeps fixed outbound clean and appends the exact suffix only for self-paced loops", function()
+            local calls = {}
+            local orig_add = chat._history.add_user_message
+            chat._history.add_user_message = function(self, msg, ts, images, queue_type, meta)
+                calls[#calls + 1] = { msg = msg, meta = meta }
+                return orig_add(self, msg, ts, images, queue_type, meta)
+            end
+
+            local ok = chat:submit_loop_prompt("check deploy", { loop_id = "ab12cd34", iteration = 1 })
+            assert.is_true(ok)
+            assert.are.equal(1, #sent)
+            assert.are.equal("check deploy", sent[1].cmd.message)
+            assert.are.equal("check deploy", calls[1].msg)
+            assert.are.equal("ab12cd34", calls[1].meta.id)
+            assert.are.equal(1, calls[1].meta.iteration)
+            assert.is_false(calls[1].meta.self_paced)
+
+            ok = chat:submit_loop_prompt("check deploy", {
+                loop_id = "ab12cd34",
+                iteration = 2,
+                self_paced = true,
+            })
+            assert.is_true(ok)
+            assert.are.equal(2, #sent)
+            assert.are.equal("check deploy" .. Marker.INSTRUCTION_SUFFIX, sent[2].cmd.message)
+            assert.is_truthy(sent[2].cmd.message:find(Marker.INSTRUCTION_MARKER, 1, true))
+            assert.are.equal("check deploy", calls[2].msg)
+            assert.are.equal("ab12cd34", calls[2].meta.id)
+            assert.are.equal(2, calls[2].meta.iteration)
+            assert.is_true(calls[2].meta.self_paced)
+
+            wait_for(function()
+                local text = buffer_text(chat._history:buf())
+                return text:find("loop ab12cd34 · #2", 1, true) ~= nil
+                    and text:find("pi-loop-instruction", 1, true) == nil
+            end, "auto loop history message was not rendered cleanly")
+            local text = buffer_text(chat._history:buf())
+            assert.is_truthy(text:find("check deploy", 1, true))
+            assert.is_nil(text:find("pi-loop-instruction", 1, true))
         end)
 
         it("returns false when the agent cannot send", function()
@@ -517,6 +566,166 @@ describe("loop integration", function()
             local stop, stop_err = Pi.loop_stop()
             assert.is_nil(stop)
             assert.are.equal("No active session", stop_err)
+        end)
+    end)
+
+    describe("self-paced pace=auto integration (#145)", function()
+        local notify_log
+        local saved_notify
+        local saved_manager
+        local saved_persist
+        local current_session
+
+        local function last_error()
+            for i = #notify_log, 1, -1 do
+                if notify_log[i].kind == "error" then
+                    return notify_log[i].message
+                end
+            end
+            return nil
+        end
+
+        before_each(function()
+            notify_log = {}
+            saved_notify = package.loaded["pi.notify"]
+            package.loaded["pi.notify"] = {
+                info = function(message)
+                    notify_log[#notify_log + 1] = { kind = "info", message = message }
+                end,
+                warn = function(message)
+                    notify_log[#notify_log + 1] = { kind = "warn", message = message }
+                end,
+                error = function(message)
+                    notify_log[#notify_log + 1] = { kind = "error", message = message }
+                end,
+            }
+            saved_manager = package.loaded["pi.sessions.manager"]
+            current_session = fake_session()
+            package.loaded["pi.sessions.manager"] = {
+                get = function()
+                    return current_session
+                end,
+                get_for_tab = function()
+                    return current_session
+                end,
+            }
+            saved_persist = Config.options.loop.persist
+            Config.options.loop.persist = false
+        end)
+
+        after_each(function()
+            package.loaded["pi.notify"] = saved_notify
+            package.loaded["pi.sessions.manager"] = saved_manager
+            Config.options.loop.persist = saved_persist
+        end)
+
+        it("parses pace=auto through /loop, :PiLoop start and pi.loop_start", function()
+            local session = fake_session()
+            assert.is_true(Loop.handle_slash(session, "/loop 5m pace=auto check deploy"))
+            local slash_loop = Loop.list(session)[1]
+            assert.is_not_nil(slash_loop)
+            assert.are.equal("check deploy", slash_loop.prompt)
+            assert.are.equal("auto", slash_loop.pace)
+            assert.is_true(slash_loop.self_paced)
+            assert.are.equal(300000, slash_loop.interval_ms)
+            local slash_status = assert(Loop.status(session, slash_loop.id))
+            assert.are.equal("auto", slash_status.pace)
+            assert.is_true(slash_status.self_paced)
+            assert.are.equal(1, session.submits)
+            assert.are.equal("check deploy", session.last_submit.text)
+            assert.is_true(session.last_submit.meta.self_paced)
+            assert.are.equal(slash_loop.id, session.last_submit.meta.loop_id)
+            assert.are.equal(1, session.last_submit.meta.iteration)
+            Loop.stop(session, slash_loop.id)
+
+            current_session = fake_session()
+            require("pi.commands").setup()
+            vim.cmd("PiLoop start pace=auto 5m cmd auto check")
+            local cmd_loop = Loop.list(current_session)[1]
+            assert.is_not_nil(cmd_loop)
+            assert.are.equal("cmd auto check", cmd_loop.prompt)
+            assert.are.equal("auto", cmd_loop.pace)
+            assert.is_true(cmd_loop.self_paced)
+            assert.are.equal(1, current_session.submits)
+            assert.is_true(current_session.last_submit.meta.self_paced)
+            Loop.stop(current_session, cmd_loop.id)
+
+            local Pi = require("pi")
+            current_session = fake_session()
+            local auto_id, auto_err = Pi.loop_start({ prompt = "api auto", interval = "5m", pace = "auto" })
+            assert.is_nil(auto_err)
+            assert.is_not_nil(auto_id)
+            local auto = assert(Pi.loop_status(auto_id))
+            assert.are.equal("auto", auto.pace)
+            assert.is_true(auto.self_paced)
+            assert.are.equal(1, current_session.submits)
+            assert.is_true(current_session.last_submit.meta.self_paced)
+            assert.are.equal("api auto", current_session.last_submit.text)
+
+            current_session = fake_session()
+            local fixed_id, fixed_err = Pi.loop_start({ prompt = "api fixed", interval = "5m" })
+            assert.is_nil(fixed_err)
+            assert.is_not_nil(fixed_id)
+            local fixed = assert(Pi.loop_status(fixed_id))
+            assert.are.equal("fixed", fixed.pace)
+            assert.is_false(fixed.self_paced)
+            assert.is_nil(fixed.last_delay_ms)
+            assert.is_nil(fixed.last_delay_source)
+            assert.are.equal(1, current_session.submits)
+            assert.is_false(current_session.last_submit.meta.self_paced)
+            assert.are.equal("api fixed", current_session.last_submit.text)
+        end)
+
+        it("rejects pace conflicts and invalid pace values", function()
+            local slash_session = fake_session()
+            assert.is_true(Loop.handle_slash(slash_session, "/loop 5m pace=other check"))
+            assert.are.equal(0, #Loop.list(slash_session))
+            local msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("pace must be auto or fixed", 1, true))
+            assert.are.equal(0, slash_session.submits)
+
+            local conflict_cases = {
+                '/loop pace=auto cron="0 9 * * *" check',
+                "/loop pace=auto at=09:00 check",
+            }
+            for _, text in ipairs(conflict_cases) do
+                notify_log = {}
+                local session = fake_session()
+                assert.is_true(Loop.handle_slash(session, text))
+                assert.are.equal(0, #Loop.list(session), text)
+                msg = last_error()
+                assert.is_not_nil(msg, text)
+                assert.is_truthy(msg:find("pace=auto cannot be combined", 1, true), text)
+                assert.are.equal(0, session.submits, text)
+            end
+
+            local Pi = require("pi")
+            current_session = fake_session()
+            local id, err = Pi.loop_start({ prompt = "x", pace = "other" })
+            assert.is_nil(id)
+            assert.are.equal("pace must be auto or fixed", err)
+            id, err = Pi.loop_start({ prompt = "x", pace = "", interval = "5m" })
+            assert.is_nil(id)
+            assert.are.equal("pace must be auto or fixed", err)
+            id, err = Pi.loop_start({ prompt = "x", pace = "auto", cron = "0 9 * * *" })
+            assert.is_nil(id)
+            assert.are.equal("pace=auto cannot be combined with cron or at", err)
+            id, err = Pi.loop_start({ prompt = "x", pace = "auto", at = "09:00" })
+            assert.is_nil(id)
+            assert.are.equal("pace=auto cannot be combined with cron or at", err)
+            assert.are.equal(0, #Loop.list(current_session))
+            assert.are.equal(0, current_session.submits)
+
+            notify_log = {}
+            current_session = fake_session()
+            require("pi.commands").setup()
+            vim.cmd("PiLoop start pace=invalid 5m nope")
+            assert.are.equal(0, #Loop.list(current_session))
+            msg = last_error()
+            assert.is_not_nil(msg)
+            assert.is_truthy(msg:find("pace must be auto or fixed", 1, true))
+            assert.are.equal(0, current_session.submits)
         end)
     end)
 
@@ -1201,6 +1410,52 @@ describe("loop integration", function()
             assert.is_true(settled.info.error)
             assert.are.equal("provider exploded", settled.info.error_message)
             assert.is_false(settled.info.aborted)
+        end)
+
+        it("hands manager agent_settled final_text marker to real self-paced loop scheduling", function()
+            package.loaded["pi.loop"] = Loop
+            local clock = 3000000
+            Loop._reset()
+            Loop._set_clock(function()
+                return clock
+            end)
+            local submitted = {}
+            local session = make_session({
+                chat = {
+                    set_status = function() end,
+                    on_message_end = function() end,
+                    submit_loop_prompt = function(_, text, meta)
+                        submitted[#submitted + 1] = { text = text, meta = meta }
+                        return true
+                    end,
+                },
+            })
+            local loop = assert(Loop.start(session, { prompt = "check deploy", interval = "5m", pace = "auto" }))
+            assert.are.equal(1, #submitted)
+            assert.is_true(submitted[1].meta.self_paced)
+
+            clock = clock + 4321
+            Manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = 'Done.\n<!-- pi-loop next=90s reason="waiting" -->',
+                    stopReason = "stop",
+                    usage = {},
+                },
+            })
+            Manager.handle_event(session, { type = "agent_settled" })
+            wait_for(function()
+                local snap = Loop.status(session, loop.id)
+                return snap ~= nil and snap.state == "waiting"
+            end, "manager agent_settled did not schedule the self-paced loop")
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", snap.state)
+            assert.are.equal(90000, snap.last_delay_ms)
+            assert.are.equal("waiting", snap.last_delay_reason)
+            assert.are.equal("marker", snap.last_delay_source)
+            assert.are.equal(clock, snap.last_paced_at)
+            assert.are.equal(clock + 90000, snap.next_due_at)
         end)
     end)
 end)

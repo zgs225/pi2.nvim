@@ -242,6 +242,7 @@ describe("startup sub-session budget", function()
         local saved_loop_prompt = package.loaded["pi.loop_prompt"]
         local saved_loop_module = package.loaded["pi.loop"]
         local saved_loop_store_module = package.loaded["pi.loop_store"]
+        local saved_loop_marker_module = package.loaded["pi.loop_marker"]
         local saved_cron_module = package.loaded["pi.cron"]
         local saved_tz_module = package.loaded["pi.tz"]
         local saved_loop_cfg = vim.deepcopy(Config.options.loop)
@@ -250,6 +251,7 @@ describe("startup sub-session budget", function()
         package.loaded["pi.loop_prompt"] = nil
         package.loaded["pi.loop"] = nil
         package.loaded["pi.loop_store"] = nil
+        package.loaded["pi.loop_marker"] = nil
         package.loaded["pi.cron"] = nil
         package.loaded["pi.tz"] = nil
         -- Point both configured and default loop persistence dirs inside the
@@ -334,6 +336,7 @@ describe("startup sub-session budget", function()
         local loop_prompt_loaded = package.loaded["pi.loop_prompt"]
         local loop_module_loaded = package.loaded["pi.loop"]
         local loop_store_loaded = package.loaded["pi.loop_store"]
+        local loop_marker_loaded = package.loaded["pi.loop_marker"]
         local cron_module_loaded = package.loaded["pi.cron"]
         local tz_module_loaded = package.loaded["pi.tz"]
         Manifest.scopes = real_scopes
@@ -352,6 +355,7 @@ describe("startup sub-session budget", function()
         package.loaded["pi.loop_prompt"] = saved_loop_prompt
         package.loaded["pi.loop"] = saved_loop_module
         package.loaded["pi.loop_store"] = saved_loop_store_module
+        package.loaded["pi.loop_marker"] = saved_loop_marker_module
         package.loaded["pi.cron"] = saved_cron_module
         package.loaded["pi.tz"] = saved_tz_module
         Config.options.loop = saved_loop_cfg
@@ -372,6 +376,7 @@ describe("startup sub-session budget", function()
         assert.equals(0, loop_prompt_io, "setup must not stat/open loop.md files")
         assert.is_nil(loop_module_loaded, "setup must not require pi.loop")
         assert.is_nil(loop_store_loaded, "setup must not require pi.loop_store")
+        assert.is_nil(loop_marker_loaded, "setup must not require pi.loop_marker")
         assert.is_nil(cron_module_loaded, "setup must not require pi.cron")
         assert.is_nil(tz_module_loaded, "setup must not require pi.tz")
         assert.equals(0, loop_store_io, "setup must perform zero I/O in the loop persist dir")

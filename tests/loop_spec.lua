@@ -230,6 +230,16 @@ local function has_notification(fragment, kind)
     return false
 end
 
+local function count_notifications(fragment, kind)
+    local count = 0
+    for _, entry in ipairs(notify_log) do
+        if (not kind or entry.kind == kind) and entry.message:find(fragment, 1, true) then
+            count = count + 1
+        end
+    end
+    return count
+end
+
 ---@param path string
 ---@param body string
 local function write_file(path, body)
@@ -2482,6 +2492,559 @@ describe("pi.loop", function()
             assert.are.equal("Asia/Shanghai", cmd_loop.tz)
             assert.are.equal("cmd check", cmd_loop.prompt)
             assert.are.equal(0, #cmd_session.submissions)
+        end)
+    end)
+
+    describe("self-paced loops (#145)", function()
+        local saved_self_paced
+        local DEFAULT_MIN = 60000
+        local DEFAULT_MAX = 3600000
+
+        before_each(function()
+            saved_self_paced = vim.deepcopy(Config.options.loop.self_paced)
+            Config.options.loop.self_paced = { min_interval_ms = DEFAULT_MIN, max_interval_ms = DEFAULT_MAX }
+        end)
+
+        after_each(function()
+            Config.options.loop.self_paced = saved_self_paced
+            Loop._set_tz_provider(nil)
+            Loop._set_wall_clock(nil)
+            Loop._set_random(nil)
+        end)
+
+        local function start_auto(session, overrides)
+            return start(
+                session,
+                vim.tbl_extend("force", { prompt = "check deploy", interval = "5m", pace = "auto" }, overrides or {})
+            )
+        end
+
+        it("parses pace= in any option order, quotes, conflicts and duplicates", function()
+            local opts = assert(Loop.parse_start_args("pace=auto 5m check"))
+            assert.are.equal("auto", opts.pace)
+            assert.are.equal(300000, opts.interval_ms)
+            assert.are.equal("check", opts.prompt)
+
+            opts = assert(Loop.parse_start_args("5m pace=auto max=2 until=DONE check"))
+            assert.are.equal("auto", opts.pace)
+            assert.are.equal(2, opts.max_iterations)
+            assert.are.equal("DONE", opts.until_marker)
+            assert.are.equal("check", opts.prompt)
+
+            opts = assert(Loop.parse_start_args('pace="fixed" 5m check'))
+            assert.are.equal("fixed", opts.pace)
+            assert.are.equal(300000, opts.interval_ms)
+            assert.are.equal("check", opts.prompt)
+
+            opts = assert(Loop.parse_start_args("5m check"))
+            assert.is_nil(opts.pace)
+
+            opts = assert(Loop.parse_start_args('pace=fixed cron="0 9 * * *" check'))
+            assert.are.equal("fixed", opts.pace)
+            assert.are.equal("0 9 * * *", opts.cron)
+
+            local bad_cases = {
+                "pace= check",
+                "pace=other check",
+                "5m pace=AUTO check",
+                "5m pace=auto pace=fixed check",
+                '5m pace=auto cron="0 9 * * *" check',
+                'cron="0 9 * * *" pace=auto check',
+                "pace=auto at=09:00 check",
+                "at=09:00 pace=auto check",
+            }
+            for _, text in ipairs(bad_cases) do
+                local parsed, err = Loop.parse_start_args(text)
+                assert.is_nil(parsed, "expected failure for: " .. text)
+                assert.is_truthy(err, "expected error for: " .. text)
+            end
+        end)
+
+        it("starts auto/fixed loops through API, /loop and :PiLoop with self_paced meta", function()
+            local session = make_session()
+            local fixed = start(session, { prompt = "fixed work", interval = "5m" })
+            assert.are.equal("fixed", fixed.pace)
+            assert.is_false(fixed.self_paced)
+            assert.is_nil(fixed.last_delay_ms)
+            assert.is_nil(fixed.last_delay_reason)
+            assert.is_nil(fixed.last_paced_at)
+            assert.is_nil(fixed.last_delay_source)
+            assert.is_false(session.submissions[1].meta.self_paced)
+            assert.are.equal("fixed work", session.submissions[1].text)
+            assert.is_nil(session.submissions[1].text:find("pi-loop-instruction", 1, true))
+
+            local auto_session = make_session()
+            local auto = start_auto(auto_session)
+            assert.are.equal("auto", auto.pace)
+            assert.is_true(auto.self_paced)
+            assert.is_true(auto_session.submissions[1].meta.self_paced)
+            assert.are.equal("check deploy", auto_session.submissions[1].text)
+
+            local slash_session = make_session()
+            assert.is_true(Loop.handle_slash(slash_session, "/loop pace=auto 5m slash work"))
+            local slash_loop = Loop.list(slash_session)[1]
+            assert.are.equal("auto", slash_loop.pace)
+            assert.is_true(slash_loop.self_paced)
+            assert.are.equal("slash work", slash_loop.prompt)
+            assert.is_true(slash_session.submissions[1].meta.self_paced)
+
+            local cmd_session = make_session()
+            assert.is_true(Loop.run_command(cmd_session, "start pace=auto 5m cmd work"))
+            local cmd_loop = Loop.list(cmd_session)[1]
+            assert.are.equal("auto", cmd_loop.pace)
+            assert.is_true(cmd_loop.self_paced)
+            assert.are.equal("cmd work", cmd_loop.prompt)
+            assert.is_true(cmd_session.submissions[1].meta.self_paced)
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(make_session(), "/loop pace=other 5m nope"))
+            assert.is_truthy(has_notification("pace must be auto or fixed", "error"))
+
+            for _, bad_pace in ipairs({ "", "other", "AUTO", 42, true, {} }) do
+                local rejected, err = Loop.start(make_session(), { prompt = "x", interval = "5m", pace = bad_pace })
+                assert.is_nil(rejected)
+                assert.is_truthy(err)
+            end
+            local conflict, err = Loop.start(make_session(), { prompt = "x", cron = "0 9 * * *", pace = "auto" })
+            assert.is_nil(conflict)
+            assert.is_truthy(err)
+            conflict, err = Loop.start(make_session(), { prompt = "x", at = "09:00", pace = "auto" })
+            assert.is_nil(conflict)
+            assert.is_truthy(err)
+
+            Loop._set_wall_clock(function()
+                return WALL0
+            end)
+            Loop._set_tz_provider(function()
+                return make_fake_tz(0)
+            end)
+            local fixed_cron = assert(Loop.start(make_session(), {
+                prompt = "fixed cron",
+                cron = "0 9 * * *",
+                tz = "UTC",
+                pace = "fixed",
+            }))
+            assert.are.equal("fixed", fixed_cron.pace)
+            assert.is_false(fixed_cron.self_paced)
+            assert.are.equal("0 9 * * *", fixed_cron.cron)
+        end)
+
+        it("resolves marker delays and schedules next_due_at from settle time", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            advance(1000)
+            settle(session, {
+                final_text = 'Done checking.\n<!-- pi-loop next=3m reason="waiting for CI" -->',
+            })
+            local waiting = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", waiting.state)
+            assert.are.equal(180000, waiting.last_delay_ms)
+            assert.are.equal("waiting for CI", waiting.last_delay_reason)
+            assert.are.equal(now, waiting.last_paced_at)
+            assert.are.equal("marker", waiting.last_delay_source)
+            assert.are.equal(now + 180000, waiting.next_due_at)
+            assert.is_nil(waiting.next_wall_ms)
+            assert.is_false(has_notification("self-paced", "warn"))
+
+            set_now(waiting.next_due_at)
+            Loop._tick()
+            assert.are.equal(2, #session.submissions)
+            assert.is_true(session.submissions[2].meta.self_paced)
+        end)
+
+        it("clamps marker delays to configured bounds and warns on transitions", function()
+            Config.options.loop.self_paced = { min_interval_ms = 120000, max_interval_ms = 300000 }
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = '<!-- pi-loop next=30s reason="too fast" -->' })
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal(120000, snap.last_delay_ms)
+            assert.are.equal("too fast", snap.last_delay_reason)
+            assert.are.equal("clamp", snap.last_delay_source)
+            assert.are.equal(now + 120000, snap.next_due_at)
+            assert.is_true(has_notification(loop.id, "warn"))
+            assert.is_truthy(has_notification("clamped", "warn"))
+            local warn_count = count_notifications(loop.id, "warn")
+
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[2])
+            settle(session, { final_text = '<!-- pi-loop next=10m reason="too slow" -->' })
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal(300000, snap.last_delay_ms)
+            assert.are.equal("too slow", snap.last_delay_reason)
+            assert.are.equal("clamp", snap.last_delay_source)
+            assert.are.equal(now + 300000, snap.next_due_at)
+            assert.are.equal(warn_count, count_notifications(loop.id, "warn"), "repeat clamp must be silent")
+
+            Config.options.loop.self_paced = { min_interval_ms = 500000, max_interval_ms = 100000 }
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[3])
+            settle(session, { final_text = "<!-- pi-loop next=20m -->" })
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal(1200000, snap.last_delay_ms, "invalid bounds fall back to defaults")
+            assert.are.equal("marker", snap.last_delay_source)
+            assert.is_nil(snap.last_delay_reason)
+
+            Config.options.loop.self_paced = nil
+            advance(1000)
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[4])
+            settle(session, { final_text = "<!-- pi-loop next=2m -->" })
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal(120000, snap.last_delay_ms)
+            assert.are.equal("marker", snap.last_delay_source)
+        end)
+
+        it("falls back on missing/invalid markers, clamps fallback and dedupes warnings", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = "no marker here" })
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal(300000, snap.last_delay_ms)
+            assert.is_nil(snap.last_delay_reason)
+            assert.are.equal("fallback", snap.last_delay_source)
+            assert.are.equal(now + 300000, snap.next_due_at)
+            assert.is_true(has_notification(loop.id, "warn"))
+            assert.is_truthy(has_notification("fallback", "warn"))
+            local warn_count = count_notifications(loop.id, "warn")
+            assert.are.equal(1, warn_count)
+
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[2])
+            settle(session, { final_text = "still missing" })
+            assert.are.equal(warn_count, count_notifications(loop.id, "warn"), "repeat fallback must be silent")
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("fallback", snap.last_delay_source)
+
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[3])
+            settle(session, { final_text = "<!-- pi-loop next=2m -->" })
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("marker", snap.last_delay_source)
+            assert.are.equal(warn_count, count_notifications(loop.id, "warn"))
+
+            set_now(snap.next_due_at)
+            Loop._tick()
+            respond(session.submissions[4])
+            settle(session, { final_text = "<!-- pi-loop next=1m --> trailing" })
+            snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("fallback", snap.last_delay_source)
+            assert.are.equal(warn_count + 1, count_notifications(loop.id, "warn"), "marker clears dedupe state")
+
+            local invalid_cases = {
+                "<!-- pi-loop next=1m --> <!-- pi-loop next=2m -->",
+                "<!-- pi-loop bad -->",
+                { aborted = false, error = false },
+            }
+            for _, case in ipairs(invalid_cases) do
+                local other = make_session()
+                local other_loop = start_auto(other, { interval = "5m" })
+                respond(other.submissions[1])
+                if type(case) == "table" then
+                    settle(other, case)
+                else
+                    settle(other, { final_text = case })
+                end
+                local other_snap = assert(Loop.status(other, other_loop.id))
+                assert.are.equal("fallback", other_snap.last_delay_source)
+                assert.are.equal(300000, other_snap.last_delay_ms)
+            end
+
+            Config.options.loop.self_paced = { min_interval_ms = 600000, max_interval_ms = 1200000 }
+            local clamped_session = make_session()
+            local clamped_loop = start_auto(clamped_session, { interval = "5m" })
+            respond(clamped_session.submissions[1])
+            settle(clamped_session, { final_text = "missing" })
+            local clamped_snap = assert(Loop.status(clamped_session, clamped_loop.id))
+            assert.are.equal(600000, clamped_snap.last_delay_ms)
+            assert.are.equal("fallback", clamped_snap.last_delay_source)
+
+            Config.options.loop.self_paced = { min_interval_ms = 60000, max_interval_ms = 300000 }
+            local capped_session = make_session()
+            local capped_loop = start_auto(capped_session, { interval = "10m" })
+            respond(capped_session.submissions[1])
+            settle(capped_session, { final_text = "missing" })
+            local capped_snap = assert(Loop.status(capped_session, capped_loop.id))
+            assert.are.equal(300000, capped_snap.last_delay_ms)
+            assert.are.equal("fallback", capped_snap.last_delay_source)
+        end)
+
+        it("ignores markers on aborted/error turns and keeps error scheduling unchanged", function()
+            local error_session = make_session()
+            local error_loop = start_auto(error_session, { interval = "5m" })
+            respond(error_session.submissions[1])
+            settle(error_session, {
+                error = true,
+                error_message = "boom",
+                final_text = "<!-- pi-loop next=stop -->",
+            })
+            local after_error = assert(Loop.status(error_session, error_loop.id))
+            assert.are.equal("waiting", after_error.state)
+            assert.are.equal(1, after_error.consecutive_failures)
+            assert.are.equal(now + 300000, after_error.next_due_at)
+            assert.is_nil(after_error.last_delay_ms)
+            assert.is_nil(after_error.last_delay_source)
+            assert.is_false(has_notification("self-paced", "warn"))
+            assert.is_false(has_notification("self-paced next=stop", "info"))
+
+            local abort_session = make_session()
+            local abort_loop = start_auto(abort_session, { interval = "5m" })
+            respond(abort_session.submissions[1])
+            settle(abort_session, {
+                aborted = true,
+                final_text = "<!-- pi-loop next=stop -->",
+            })
+            local after_abort = assert(Loop.status(abort_session, abort_loop.id))
+            assert.are.equal("paused", after_abort.state)
+            assert.are.equal("aborted by user", after_abort.paused_reason)
+            assert.is_nil(after_abort.last_delay_ms)
+            assert.is_nil(after_abort.next_due_at)
+        end)
+
+        it("keeps until/max/expiry precedence over stop and delay markers", function()
+            local until_session = make_session()
+            local until_loop = start_auto(until_session, { interval = "5m", until_marker = "DONE" })
+            respond(until_session.submissions[1])
+            settle(until_session, { final_text = "DONE <!-- pi-loop next=stop -->" })
+            assert.is_nil(Loop.status(until_session, until_loop.id))
+            assert.is_true(has_notification("completion condition met", "info"))
+            assert.is_false(has_notification("self-paced next=stop", "info"))
+
+            local max_session = make_session()
+            local max_loop = start_auto(max_session, { interval = "5m", max_iterations = 1 })
+            respond(max_session.submissions[1])
+            settle(max_session, { final_text = "<!-- pi-loop next=3m -->" })
+            assert.is_nil(Loop.status(max_session, max_loop.id))
+            assert.is_true(has_notification("max iterations reached", "info"))
+
+            local expiry_session = make_session()
+            local expiry_loop = start_auto(expiry_session, { interval = "5m", duration = "1s" })
+            respond(expiry_session.submissions[1])
+            advance(5000)
+            settle(expiry_session, { final_text = "<!-- pi-loop next=stop -->" })
+            assert.is_nil(Loop.status(expiry_session, expiry_loop.id))
+            assert.is_true(has_notification("expired", "warn"))
+            assert.is_false(has_notification("self-paced next=stop", "info"))
+        end)
+
+        it("removes the loop on next=stop and next=done", function()
+            for _, next_value in ipairs({ "stop", "done" }) do
+                local session = make_session()
+                local loop = start_auto(session, { interval = "5m" })
+                respond(session.submissions[1])
+                settle(session, {
+                    final_text = string.format('All done <!-- pi-loop next=%s reason="finished" -->', next_value),
+                })
+                assert.is_nil(Loop.status(session, loop.id))
+                assert.is_nil(Loop.summary(session))
+                assert.is_true(has_notification("Loop " .. loop.id .. " finished (self-paced next=stop)", "info"))
+            end
+        end)
+
+        it("keeps extra-round schedule, records source=extra and honours stop", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = '<!-- pi-loop next=2m reason="base" -->' })
+            local scheduled_due = assert(Loop.status(session, loop.id)).next_due_at
+            assert.are.equal(now + 120000, scheduled_due)
+
+            advance(10000)
+            assert(Loop.run_now(session, loop.id))
+            assert.are.equal(2, #session.submissions)
+            respond(session.submissions[2])
+            settle(session, { final_text = '<!-- pi-loop next=90s reason="extra round" -->' })
+            local after_extra = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", after_extra.state)
+            assert.are.equal(scheduled_due, after_extra.next_due_at)
+            assert.are.equal(90000, after_extra.last_delay_ms)
+            assert.are.equal("extra round", after_extra.last_delay_reason)
+            assert.are.equal(now, after_extra.last_paced_at)
+            assert.are.equal("extra", after_extra.last_delay_source)
+            assert.is_false(has_notification("fallback", "warn"))
+            assert.is_false(has_notification("clamped", "warn"))
+
+            advance(5000)
+            assert(Loop.run_now(session, loop.id))
+            assert.are.equal(3, #session.submissions)
+            respond(session.submissions[3])
+            settle(session, { final_text = "no marker" })
+            local fallback_extra = assert(Loop.status(session, loop.id))
+            assert.are.equal(scheduled_due, fallback_extra.next_due_at)
+            assert.are.equal(300000, fallback_extra.last_delay_ms)
+            assert.are.equal("extra", fallback_extra.last_delay_source)
+            assert.is_nil(fallback_extra.last_delay_reason)
+            assert.is_false(has_notification("fallback", "warn"))
+
+            advance(5000)
+            assert(Loop.run_now(session, loop.id))
+            assert.are.equal(4, #session.submissions)
+            respond(session.submissions[4])
+            settle(session, { final_text = "<!-- pi-loop next=stop -->" })
+            assert.is_nil(Loop.status(session, loop.id))
+            assert.is_true(has_notification("self-paced next=stop", "info"))
+        end)
+
+        it("leaves fixed loops untouched by markers and extra settle", function()
+            local session = make_session()
+            local loop = start(session, { prompt = "fixed", interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = "<!-- pi-loop next=stop -->" })
+            local waiting = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", waiting.state)
+            assert.are.equal(now + 300000, waiting.next_due_at)
+            assert.is_nil(waiting.last_delay_ms)
+            assert.is_nil(waiting.last_delay_source)
+            assert.is_false(has_notification("self-paced", "warn"))
+
+            local scheduled_due = waiting.next_due_at
+            advance(1000)
+            assert(Loop.run_now(session, loop.id))
+            respond(session.submissions[2])
+            settle(session, { final_text = "<!-- pi-loop next=3m -->" })
+            local after_extra = assert(Loop.status(session, loop.id))
+            assert.are.equal(scheduled_due, after_extra.next_due_at)
+            assert.is_nil(after_extra.last_delay_ms)
+            assert.is_nil(after_extra.last_delay_source)
+        end)
+
+        it("keeps interval schedule on command-handled responses", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1], { success = true, data = { disposition = "handled" } })
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("waiting", snap.state)
+            assert.are.equal(now + 300000, snap.next_due_at)
+            assert.is_nil(snap.last_delay_ms)
+            assert.is_nil(snap.last_delay_source)
+            assert.is_nil(snap.last_delay_reason)
+            assert.is_nil(snap.last_paced_at)
+        end)
+
+        it("pauses/resumes auto loops without applying markers during pause", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            assert(Loop.pause(session, loop.id))
+            respond(session.submissions[1])
+            settle(session, { final_text = "<!-- pi-loop next=2m -->" })
+            local paused = assert(Loop.status(session, loop.id))
+            assert.are.equal("paused", paused.state)
+            assert.is_nil(paused.next_due_at)
+            assert.is_nil(paused.last_delay_ms)
+            assert.is_nil(paused.last_delay_source)
+
+            assert(Loop.resume(session, loop.id))
+            assert.are.equal(2, #session.submissions)
+            local running = assert(Loop.status(session, loop.id))
+            assert.are.equal("running", running.state)
+            assert.is_nil(running.next_due_at)
+
+            respond(session.submissions[2])
+            settle(session, { final_text = "<!-- pi-loop next=2m -->" })
+            local waiting = assert(Loop.status(session, loop.id))
+            assert.are.equal(now + 120000, waiting.next_due_at)
+            assert(Loop.pause(session, loop.id))
+            local paused_after = assert(Loop.status(session, loop.id))
+            assert.is_nil(paused_after.next_due_at)
+            assert.are.equal(120000, paused_after.last_delay_ms)
+            assert.are.equal("marker", paused_after.last_delay_source)
+        end)
+
+        it("shows self-paced fields in list/status and keeps fixed summaries unchanged", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = '<!-- pi-loop next=3m reason="waiting for CI" -->' })
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            local list_msg
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    list_msg = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(list_msg)
+            assert.is_truthy(list_msg:find("pace=auto", 1, true))
+            assert.is_truthy(list_msg:find("last_delay_ms=180000", 1, true))
+            assert.is_truthy(list_msg:find("last_delay_source=marker", 1, true))
+            assert.is_truthy(list_msg:find("last_delay_reason=waiting for CI", 1, true))
+            assert.is_truthy(list_msg:find("last_paced_at=" .. tostring(now), 1, true))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            local status_msg
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(loop.id, 1, true) then
+                    status_msg = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(status_msg)
+            assert.is_truthy(status_msg:find("pace=auto", 1, true))
+            assert.is_truthy(status_msg:find("last_delay_ms=180000", 1, true))
+            assert.is_truthy(status_msg:find("last_delay_source=marker", 1, true))
+            assert.is_truthy(status_msg:find("last_delay_reason=waiting for CI", 1, true))
+            assert.is_truthy(status_msg:find("last_paced_at=" .. tostring(now), 1, true))
+
+            local fixed_session = make_session()
+            local fixed_loop = start(fixed_session, { interval = "5m" })
+            notify_log = {}
+            assert.is_true(Loop.run_command(fixed_session, "list"))
+            local fixed_list
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(fixed_loop.id, 1, true) then
+                    fixed_list = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(fixed_list)
+            assert.is_nil(fixed_list:find("pace=", 1, true))
+            assert.is_nil(fixed_list:find("last_delay", 1, true))
+            assert.is_truthy(fixed_list:find("every 5m", 1, true))
+
+            notify_log = {}
+            assert.is_true(Loop.run_command(fixed_session, "status " .. fixed_loop.id))
+            local fixed_status
+            for _, entry in ipairs(notify_log) do
+                if entry.message:find(fixed_loop.id, 1, true) then
+                    fixed_status = entry.message
+                    break
+                end
+            end
+            assert.is_not_nil(fixed_status)
+            assert.is_nil(fixed_status:find("pace=", 1, true))
+            assert.is_nil(fixed_status:find("last_delay", 1, true))
+            assert.is_truthy(fixed_status:find("interval=5m", 1, true))
+        end)
+
+        it("clears warn dedupe state on _reset", function()
+            local session = make_session()
+            local loop = start_auto(session, { interval = "5m" })
+            respond(session.submissions[1])
+            settle(session, { final_text = "missing" })
+            assert.are.equal(1, count_notifications("fallback", "warn"))
+
+            Loop._reset()
+            Loop._set_clock(function()
+                return now
+            end)
+            install_stubs()
+            local session2 = make_session()
+            local loop2 = start_auto(session2, { interval = "5m" })
+            respond(session2.submissions[1])
+            settle(session2, { final_text = "missing" })
+            assert.are.equal(1, count_notifications("fallback", "warn"))
+            assert.is_not_nil(Loop.status(session2, loop2.id))
         end)
     end)
 end)

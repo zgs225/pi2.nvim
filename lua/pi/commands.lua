@@ -61,7 +61,7 @@ local loop_commands = { "start", "list", "status", "pause", "resume", "run", "st
 local loop_id_commands = { status = true, pause = true, resume = true, run = true, stop = true }
 
 ---@type string[]
-local loop_start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=" }
+local loop_start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=", "pace=" }
 
 --- Split a command argument string on unquoted whitespace. Quotes are kept in
 --- the returned tokens and may span spaces (e.g. `cron="0 9 * * *"`); an

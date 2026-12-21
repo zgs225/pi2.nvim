@@ -69,6 +69,9 @@
 ---@field _text_batches pi.TextBatch[] sealed/open text-delta batches, one per structural boundary
 ---@field _ansi_text_tail string trailing partial escape carried across streamed text deltas
 ---@field _ansi_helper_tail string trailing partial escape held by the direct write helpers
+---@field _loop_self_paced boolean current turn is a self-paced loop turn (assistant markers hidden)
+---@field _loop_stream_pending string held trailing marker candidate of the self-paced assistant stream
+---@field _loop_stream_marker_count integer marker prefixes observed in emitted text of the current stream
 ---@field _structural_inflight integer structural dispatches whose callback has not run yet
 ---@field _pending_thinking table<integer, string[]> coalesced thinking deltas awaiting flush, keyed by block generation
 ---@field _pending_bash table<string, string[]> coalesced bash output chunks by block id
@@ -905,6 +908,9 @@ function History.new(tab)
     self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
     self._ansi_text_tail = ""
     self._ansi_helper_tail = ""
+    self._loop_self_paced = false
+    self._loop_stream_pending = ""
+    self._loop_stream_marker_count = 0
     self._structural_inflight = 0
     self._pending_thinking = {}
     self._pending_bash = {}
@@ -2989,6 +2995,84 @@ function History:_emit_queue_count()
     end
 end
 
+local LOOP_MARKER_PREFIX = "<!-- pi-loop"
+
+--- Count marker prefixes in `text` (used to reject multiple-marker streams).
+---@param text string
+---@return integer
+local function count_loop_marker_prefixes(text)
+    if type(text) ~= "string" or text == "" then
+        return 0
+    end
+    local count = 0
+    local pos = 1
+    while true do
+        local start = text:find(LOOP_MARKER_PREFIX, pos, true)
+        if not start then
+            return count
+        end
+        count = count + 1
+        pos = start + 1
+    end
+end
+
+--- Route one self-paced assistant delta through the marker stream filter,
+--- holding a trailing marker candidate in `_loop_stream_pending`.
+---@param delta string
+---@return string emitted
+function History:_filter_loop_stream_delta(delta)
+    if type(delta) ~= "string" or delta == "" then
+        return ""
+    end
+    local pending = self._loop_stream_pending or ""
+    local ok, marker = pcall(require, "pi.loop_marker")
+    if not ok or type(marker) ~= "table" or type(marker.stream_filter) ~= "function" then
+        self._loop_stream_pending = ""
+        return pending .. delta
+    end
+    local call_ok, emitted, new_pending = pcall(marker.stream_filter, pending, delta)
+    if not call_ok or type(emitted) ~= "string" then
+        self._loop_stream_pending = ""
+        return pending .. delta
+    end
+    self._loop_stream_pending = type(new_pending) == "string" and new_pending or ""
+    if emitted == "" then
+        return ""
+    end
+    self._loop_stream_marker_count = (self._loop_stream_marker_count or 0) + count_loop_marker_prefixes(emitted)
+    return emitted
+end
+
+--- Flush or strip the pending self-paced marker tail at a stream boundary.
+--- Structural boundaries pass `allow_strip = false`; assistant message ends
+--- pass `true` so only a single valid trailing marker is dropped.
+---@param allow_strip boolean
+function History:_finish_loop_stream(allow_strip)
+    if not self._loop_self_paced then
+        self._loop_stream_pending = ""
+        self._loop_stream_marker_count = 0
+        return
+    end
+    local pending = self._loop_stream_pending or ""
+    local count = (self._loop_stream_marker_count or 0) + count_loop_marker_prefixes(pending)
+    self._loop_stream_pending = ""
+    self._loop_stream_marker_count = 0
+    if pending == "" then
+        return
+    end
+    local emitted = pending
+    local ok, marker = pcall(require, "pi.loop_marker")
+    if ok and type(marker) == "table" and type(marker.stream_finish) == "function" then
+        local call_ok, result = pcall(marker.stream_finish, pending, allow_strip == true and count <= 1)
+        if call_ok and type(result) == "string" then
+            emitted = result
+        end
+    end
+    if emitted ~= "" then
+        self:_queue_text_delta(emitted)
+    end
+end
+
 ---@param text string
 function History:_append_text(text)
     -- A caller writing streamed chunks directly can split an escape sequence
@@ -4205,8 +4289,23 @@ end
 ---@param timestamp? number
 ---@param image_count? integer
 ---@param queue_type? "steer"|"follow_up"
----@param loop_meta? { id: string, iteration: integer }
+---@param loop_meta? { id?: string, iteration?: integer, self_paced?: boolean }
 function History:add_user_message(msg, timestamp, image_count, queue_type, loop_meta)
+    self:_finish_loop_stream(false)
+    local self_paced = type(loop_meta) == "table" and loop_meta.self_paced == true
+    if type(msg) == "string" and msg:find("<!-- pi-loop-instruction", 1, true) then
+        local ok, marker = pcall(require, "pi.loop_marker")
+        if ok and type(marker) == "table" and type(marker.strip_instruction) == "function" then
+            local clean, stripped = marker.strip_instruction(msg)
+            if stripped then
+                msg = clean
+                self_paced = true
+            end
+        end
+    end
+    self._loop_self_paced = self_paced
+    self._loop_stream_pending = ""
+    self._loop_stream_marker_count = 0
     -- A user message starts a new turn: the next assistant message labels it.
     -- Reset synchronously so a queued on_agent_start cannot read a stale flag.
     self._agent_label_rendered = false
@@ -4513,6 +4612,7 @@ end
 
 ---@param timestamp? number
 function History:on_agent_start(timestamp)
+    self:_finish_loop_stream(true)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land stragglers from the previous turn in order
@@ -4593,7 +4693,7 @@ function History:on_agent_start(timestamp)
 end
 
 ---@param delta string
-function History:on_text_delta(delta)
+function History:_queue_text_delta(delta)
     -- Carry a trailing incomplete ANSI escape across delta boundaries before
     -- coalescing: a flush may land between the ESC and its final byte, and
     -- stripping the two halves separately would leak the parameter text.
@@ -4615,9 +4715,22 @@ function History:on_text_delta(delta)
     self:_ensure_stream_timer()
 end
 
+---@param delta string
+function History:on_text_delta(delta)
+    if self._loop_self_paced then
+        local emitted = self:_filter_loop_stream_delta(delta)
+        if emitted == "" then
+            return
+        end
+        delta = emitted
+    end
+    self:_queue_text_delta(delta)
+end
+
 ---@param done_verb? string
 ---@param opts? { force_completion?: boolean, stop_reason?: string, rate?: pi.TurnRateSummary, seal_run?: boolean }
 function History:on_agent_end(done_verb, opts)
+    self:_finish_loop_stream(true)
     -- An unterminated escape at the end of the turn is dropped, never carried
     -- into the next message.
     self._ansi_text_tail = ""
@@ -4751,6 +4864,7 @@ end
 ---@param error_message string
 ---@param opts? pi.ChatErrorOpts
 function History:on_error(error_message, opts)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -5418,6 +5532,7 @@ end
 ---@param tokens_before integer
 ---@param meta? pi.CompactionRecord
 function History:append_compaction_summary(summary, tokens_before, meta)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch()
@@ -5505,6 +5620,7 @@ end
 ---@param error_message string
 ---@param opts? pi.ChatErrorOpts
 function History:on_system_error(error_message, opts)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -5560,6 +5676,7 @@ end
 --- Each line is an array of chunks: { {text, hl?}, ... }.
 ---@param block pi.CustomBlock
 function History:append_custom_block(block)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -5608,6 +5725,7 @@ end
 --- summary), so the note finalizes the placeholder itself.
 ---@param chunks table[] list of `{text, hl?}` pairs for one line
 function History:append_system_note(chunks)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
@@ -5662,6 +5780,7 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
     -- order is the row order (I2). Callback order and completion order never
     -- move a row.
     local seq = self:_next_tool_seq()
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before the block
@@ -5951,6 +6070,7 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
     local replay = opts ~= nil and opts.replay == true
     local ended_at = opts and opts.ended_at
     local started_at = opts and opts.started_at
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch() -- land pending text before closing the block
@@ -7139,6 +7259,7 @@ function History:on_bash_start(id, command, exclude_from_context)
     -- Set synchronously so streamed output for this block accumulates before
     -- this scheduled callback creates the block.
     self._bash_start_pending[id] = true
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         -- Land pending text before the block. Queued output survives: it
@@ -7393,6 +7514,7 @@ end
 ---@param id string
 ---@param result table
 function History:on_bash_end(id, result)
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         self:_pop_text_batch()
@@ -7498,6 +7620,7 @@ function History:on_thinking_start(opts)
     if opts and opts.unmeasured then
         self._unmeasured_thinking[gen] = true
     end
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         if self._thinking_requested == gen then
@@ -7673,6 +7796,7 @@ function History:on_thinking_end()
     if not self._thinking_accum and not self._thinking_requested then
         return
     end
+    self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
         -- Text sealed before thinking_end renders first; the block freeze
@@ -8137,6 +8261,9 @@ function History:clear()
     self._pending_stream_text = nil
     self._ansi_text_tail = ""
     self._ansi_helper_tail = ""
+    self._loop_self_paced = false
+    self._loop_stream_pending = ""
+    self._loop_stream_marker_count = 0
     self._pending_thinking = {}
     self._pending_bash = {}
     self._pending_tool_updates = {}

@@ -1748,4 +1748,272 @@ describe("pi.loop persistence", function()
             assert.are.equal(MONO0 + (expected + 250 - WALL0), snap.next_due_at)
         end)
     end)
+
+    describe("self-paced persistence (#145)", function()
+        it("saves and restores pace and last_delay fields with wall/mono conversion", function()
+            local session = make_session({ file_name = "self-paced-roundtrip.jsonl" })
+            local key = key_of(session)
+            local loop = assert(Loop.start(session, { prompt = "paced", interval = "5m", pace = "auto" }))
+            assert.are.equal(1, Store.VERSION)
+            respond(session.submissions[1])
+            advance_window(10000)
+            settle(session, { final_text = '<!-- pi-loop next=2m reason="waiting for CI" -->' })
+
+            local record = record_at(path_of(key))
+            assert.are.equal(1, record.version)
+            local item = record.loops[loop.id]
+            assert.are.equal("auto", item.pace)
+            assert.are.equal(300000, item.interval_ms)
+            assert.are.equal(120000, item.last_delay_ms)
+            assert.are.equal("waiting for CI", item.last_delay_reason)
+            assert.are.equal(wall, item.last_paced_at)
+            assert.are.equal("marker", item.last_delay_source)
+            assert.are.equal(wall + 120000, item.next_due_at)
+            assert.is_nil(item._self_paced_warn_source)
+
+            Loop.suspend(session)
+            local persisted = Store.read(key)
+            assert.is_not_nil(persisted)
+            local restored_session = make_session({ file_name = "self-paced-roundtrip.jsonl" })
+            local restored, dropped, err = Loop.restore(restored_session, persisted, key)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(restored_session, loop.id))
+            assert.are.equal("auto", snap.pace)
+            assert.is_true(snap.self_paced)
+            assert.are.equal(300000, snap.interval_ms)
+            assert.are.equal(120000, snap.last_delay_ms)
+            assert.are.equal("waiting for CI", snap.last_delay_reason)
+            assert.are.equal(now, snap.last_paced_at)
+            assert.are.equal("marker", snap.last_delay_source)
+            assert.are.equal(now + 120000, snap.next_due_at)
+            assert.is_nil(snap._self_paced_warn_source)
+            assert.is_nil(snap._next_local)
+
+            Loop.suspend(restored_session)
+            local roundtrip_key = key_of(restored_session)
+            local second = Store.read(key)
+            local second_session = make_session({ file_name = "self-paced-roundtrip.jsonl" })
+            local r2, d2, e2 = Loop.restore(second_session, second, key)
+            assert.is_nil(e2)
+            assert.are.equal(1, r2)
+            assert.are.equal(0, d2)
+            local snap2 = assert(Loop.status(second_session, loop.id))
+            assert.are.equal("auto", snap2.pace)
+            assert.are.equal(now, snap2.last_paced_at)
+            assert.are.equal(120000, snap2.last_delay_ms)
+            assert.are.equal(roundtrip_key, key_of(second_session))
+        end)
+
+        it("decodes legacy records without pace as fixed", function()
+            local session = make_session({ file_name = "legacy-fixed.jsonl" })
+            local record = make_record({
+                ["abcd0001"] = make_item("abcd0001", {
+                    interval_ms = 300000,
+                    next_due_at = wall + 60000,
+                }),
+            })
+            local restored, dropped, err = Loop.restore(session, record, nil)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(session, "abcd0001"))
+            assert.are.equal("fixed", snap.pace)
+            assert.is_false(snap.self_paced)
+            assert.is_nil(snap.last_delay_ms)
+            assert.is_nil(snap.last_delay_reason)
+            assert.is_nil(snap.last_paced_at)
+            assert.is_nil(snap.last_delay_source)
+            assert.are.equal(300000, snap.interval_ms)
+            assert.are.equal(MONO0 + 60000, snap.next_due_at)
+
+            local saved = make_session({ file_name = "fixed-saved.jsonl" })
+            local key = key_of(saved)
+            local loop = assert(Loop.start(saved, { prompt = "fixed", interval = "5m" }))
+            respond(saved.submissions[1])
+            settle(saved)
+            local item = record_at(path_of(key)).loops[loop.id]
+            assert.are.equal("fixed", item.pace)
+            assert.is_nil(item.last_delay_ms)
+            assert.is_nil(item.last_delay_source)
+        end)
+
+        it("rejects invalid pace, auto+cron/at records and invalid last-delay fields", function()
+            local session = make_session()
+            local auto_cron = make_item("dada0001", { pace = "auto", cron = "0 9 * * *" })
+            auto_cron.interval_ms = nil
+            local cases = {
+                { label = "pace invalid string", item = make_item("deadbeef", { pace = "bogus" }) },
+                { label = "pace number", item = make_item("deadbeef", { pace = 42 }) },
+                { label = "pace auto with cron", item = auto_cron },
+                { label = "pace auto with at", item = make_item("deadbeef", { pace = "auto", at = "09:00" }) },
+                { label = "last_delay_ms zero", item = make_item("deadbeef", { pace = "auto", last_delay_ms = 0 }) },
+                {
+                    label = "last_delay_ms negative",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_ms = -1 }),
+                },
+                {
+                    label = "last_delay_ms fraction",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_ms = 1.5 }),
+                },
+                {
+                    label = "last_delay_ms string",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_ms = "5m" }),
+                },
+                {
+                    label = "last_delay_ms infinite",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_ms = math.huge }),
+                },
+                {
+                    label = "last_delay_reason non-string",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_reason = 42 }),
+                },
+                {
+                    label = "last_paced_at string",
+                    item = make_item("deadbeef", { pace = "auto", last_paced_at = "yesterday" }),
+                },
+                {
+                    label = "last_paced_at NaN",
+                    item = make_item("deadbeef", { pace = "auto", last_paced_at = 0 / 0 }),
+                },
+                {
+                    label = "last_delay_source invalid",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_source = "bogus" }),
+                },
+                {
+                    label = "last_delay_source empty",
+                    item = make_item("deadbeef", { pace = "auto", last_delay_source = "" }),
+                },
+                {
+                    label = "fixed with invalid last delay",
+                    item = make_item("deadbeef", { last_delay_ms = 0 }),
+                },
+            }
+            for _, case in ipairs(cases) do
+                local restored, dropped, err = Loop.restore(session, make_record({ ["deadbeef"] = case.item }), nil)
+                assert.is_nil(err, case.label)
+                assert.are.equal(0, restored, case.label)
+                assert.are.equal(1, dropped, case.label)
+                assert.is_false(Loop.has_state(session), case.label)
+            end
+
+            local valid = make_session({ file_name = "valid-pace.jsonl" })
+            local valid_item = make_item("beef0001", {
+                pace = "auto",
+                last_delay_ms = 120000,
+                last_delay_reason = "ok",
+                last_paced_at = wall,
+                last_delay_source = "marker",
+            })
+            local restored, dropped, err = Loop.restore(valid, make_record({ ["beef0001"] = valid_item }), nil)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(valid, "beef0001"))
+            assert.is_true(snap.self_paced)
+            assert.are.equal(120000, snap.last_delay_ms)
+            assert.are.equal("ok", snap.last_delay_reason)
+            assert.are.equal(MONO0, snap.last_paced_at)
+            assert.are.equal("marker", snap.last_delay_source)
+        end)
+
+        it("preserves paused and fallback/clamp fields through save and restore", function()
+            Config.options.loop.self_paced = { min_interval_ms = 120000, max_interval_ms = 300000 }
+            local paused_session = make_session({ file_name = "paused-clamp.jsonl" })
+            local key = key_of(paused_session)
+            local loop = assert(Loop.start(paused_session, { prompt = "paused", interval = "5m", pace = "auto" }))
+            respond(paused_session.submissions[1])
+            advance_window(5000)
+            settle(paused_session, { final_text = '<!-- pi-loop next=10m reason="capped" -->' })
+            assert(Loop.pause(paused_session, loop.id))
+            local paused_record = record_at(path_of(key)).loops[loop.id]
+            assert.are.equal("paused", paused_record.state)
+            assert.is_nil(paused_record.next_due_at)
+            assert.are.equal("auto", paused_record.pace)
+            assert.are.equal(300000, paused_record.last_delay_ms)
+            assert.are.equal("capped", paused_record.last_delay_reason)
+            assert.are.equal("clamp", paused_record.last_delay_source)
+            assert.are.equal(wall, paused_record.last_paced_at)
+
+            Loop.suspend(paused_session)
+            local restored_session = make_session({ file_name = "paused-clamp.jsonl" })
+            local restored, dropped, err = Loop.restore(restored_session, Store.read(key), key)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local paused_snap = assert(Loop.status(restored_session, loop.id))
+            assert.are.equal("paused", paused_snap.state)
+            assert.is_nil(paused_snap.next_due_at)
+            assert.are.equal("auto", paused_snap.pace)
+            assert.is_true(paused_snap.self_paced)
+            assert.are.equal(300000, paused_snap.last_delay_ms)
+            assert.are.equal("capped", paused_snap.last_delay_reason)
+            assert.are.equal("clamp", paused_snap.last_delay_source)
+            assert.are.equal(now, paused_snap.last_paced_at)
+            vim.wait(30, function()
+                return false
+            end, 5)
+            assert.are.equal(0, #restored_session.submissions)
+
+            local fallback_session = make_session({ file_name = "paused-fallback.jsonl" })
+            local fallback_key = key_of(fallback_session)
+            local fallback_loop =
+                assert(Loop.start(fallback_session, { prompt = "fallback", interval = "5m", pace = "auto" }))
+            respond(fallback_session.submissions[1])
+            settle(fallback_session, { final_text = "no marker" })
+            assert(Loop.pause(fallback_session, fallback_loop.id))
+            local fallback_record = record_at(path_of(fallback_key)).loops[fallback_loop.id]
+            assert.are.equal("fallback", fallback_record.last_delay_source)
+            assert.are.equal(300000, fallback_record.last_delay_ms)
+            assert.is_nil(fallback_record.last_delay_reason)
+
+            Loop.suspend(fallback_session)
+            local fallback_restored_session = make_session({ file_name = "paused-fallback.jsonl" })
+            local r2, d2, e2 = Loop.restore(fallback_restored_session, Store.read(fallback_key), fallback_key)
+            assert.is_nil(e2)
+            assert.are.equal(1, r2)
+            assert.are.equal(0, d2)
+            local fallback_snap = assert(Loop.status(fallback_restored_session, fallback_loop.id))
+            assert.are.equal("paused", fallback_snap.state)
+            assert.are.equal("fallback", fallback_snap.last_delay_source)
+            assert.are.equal(300000, fallback_snap.last_delay_ms)
+            assert.is_nil(fallback_snap.last_delay_reason)
+            assert.is_nil(fallback_snap.next_due_at)
+        end)
+
+        it("persists extra source and restores auto scheduling catch-up from interval due", function()
+            local session = make_session({ file_name = "extra-source.jsonl" })
+            local key = key_of(session)
+            local loop = assert(Loop.start(session, { prompt = "extra", interval = "5m", pace = "auto" }))
+            respond(session.submissions[1])
+            settle(session, { final_text = '<!-- pi-loop next=2m reason="base" -->' })
+            local due = assert(Loop.status(session, loop.id)).next_due_at
+            advance_window(10000)
+            assert(Loop.run_now(session, loop.id))
+            local extra_sub = session.submissions[2]
+            respond(extra_sub)
+            settle(session, { final_text = '<!-- pi-loop next=90s reason="extra" -->' })
+            local record = record_at(path_of(key))
+            local item = record.loops[loop.id]
+            assert.are.equal("extra", item.last_delay_source)
+            assert.are.equal(90000, item.last_delay_ms)
+            assert.are.equal("extra", item.last_delay_reason)
+            assert.are.equal(WALL0 + 120000, item.next_due_at)
+            assert.are.equal(due, now + (item.next_due_at - wall))
+
+            Loop.suspend(session)
+            local restored_session = make_session({ file_name = "extra-source.jsonl" })
+            local restored, dropped, err = Loop.restore(restored_session, Store.read(key), key)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(restored_session, loop.id))
+            assert.is_true(snap.self_paced)
+            assert.are.equal("extra", snap.last_delay_source)
+            assert.are.equal(90000, snap.last_delay_ms)
+            assert.are.equal("extra", snap.last_delay_reason)
+            assert.are.equal(now + 110000, snap.next_due_at)
+        end)
+    end)
 end)

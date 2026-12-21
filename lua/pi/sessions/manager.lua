@@ -3049,6 +3049,27 @@ function M.new_session()
     new_session_with_confirm(session)
 end
 
+--- Strip the fixed self-paced loop instruction suffix from a replayed user
+--- message. Cheap substring guard first; lazy pcall require keeps the marker
+--- module off the startup path.
+---@param text string
+---@return string text
+---@return boolean self_paced
+local function strip_loop_instruction_suffix(text)
+    if type(text) ~= "string" or text == "" or not text:find("<!-- pi-loop-instruction", 1, true) then
+        return text, false
+    end
+    local ok, marker = pcall(require, "pi.loop_marker")
+    if not ok or type(marker) ~= "table" or type(marker.strip_instruction) ~= "function" then
+        return text, false
+    end
+    local clean, stripped = marker.strip_instruction(text)
+    if stripped then
+        return clean, true
+    end
+    return text, false
+end
+
 --- Replay messages from get_messages response into chat.
 ---@param session pi.Session
 ---@param messages table[]
@@ -3091,15 +3112,24 @@ local function replay_messages(session, messages, opts)
                     end
                 end
             end
+            local self_paced
+            text, self_paced = strip_loop_instruction_suffix(text)
+            local loop_meta = self_paced and { self_paced = true } or nil
             local parsed = require("pi.vision").parse(text)
             if parsed.model then
                 -- Vision-transformed message: original text + description block.
                 if parsed.text ~= "" then
-                    session.chat:add_user_message(parsed.text, msg.timestamp, nil)
+                    session.chat:add_user_message(parsed.text, msg.timestamp, nil, nil, loop_meta)
                 end
                 session.chat:add_vision_block(parsed.model, parsed.description or "")
             elseif text ~= "" or image_count > 0 then
-                session.chat:add_user_message(text, msg.timestamp, image_count > 0 and image_count or nil)
+                session.chat:add_user_message(
+                    text,
+                    msg.timestamp,
+                    image_count > 0 and image_count or nil,
+                    nil,
+                    loop_meta
+                )
             end
         elseif role == "assistant" then
             local text = ""

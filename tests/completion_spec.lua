@@ -332,7 +332,7 @@ describe("completion matcher", function()
             assert.same({
                 {
                     name = "loop",
-                    description = "Repeat a prompt on an interval or cron schedule",
+                    description = "Repeat a prompt on an interval, cron or self-paced schedule",
                     source = "local",
                 },
             }, CommandsCache.match("loop"))
@@ -344,7 +344,7 @@ describe("completion matcher", function()
             assert.are.equal(1, #matches)
             assert.are.equal("loop", matches[1].name)
             assert.are.equal("local", matches[1].source)
-            assert.are.equal("Repeat a prompt on an interval or cron schedule", matches[1].description)
+            assert.are.equal("Repeat a prompt on an interval, cron or self-paced schedule", matches[1].description)
         end)
 
         it("dedupes loop when the backend also defines it", function()
@@ -362,7 +362,7 @@ describe("completion matcher", function()
 end)
 
 describe(":PiLoop command completion", function()
-    local start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=" }
+    local start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=", "pace=" }
 
     before_each(function()
         if vim.fn.exists(":PiLoop") ~= 2 then
@@ -375,6 +375,7 @@ describe(":PiLoop command completion", function()
         assert.same(start_options, vim.fn.getcompletion("PiLoop start 5m ", "cmdline"))
         assert.same({ "cron=" }, vim.fn.getcompletion("PiLoop start cr", "cmdline"))
         assert.same({ "tz=" }, vim.fn.getcompletion("PiLoop start tz", "cmdline"))
+        assert.same({ "pace=" }, vim.fn.getcompletion("PiLoop start pace", "cmdline"))
     end)
 
     it("keeps quoting cron/tz values with spaces from breaking option completion", function()

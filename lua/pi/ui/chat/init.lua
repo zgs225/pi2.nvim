@@ -2078,24 +2078,35 @@ end
 ---@param msg string
 ---@param timestamp? number
 ---@param image_count? integer
-function Chat:add_user_message(msg, timestamp, image_count)
-    self._history:add_user_message(msg, timestamp, image_count)
+---@param queue_type? "steer"|"follow_up"
+---@param loop_meta? { id?: string, iteration?: integer, self_paced?: boolean }
+function Chat:add_user_message(msg, timestamp, image_count, queue_type, loop_meta)
+    self._history:add_user_message(msg, timestamp, image_count, queue_type, loop_meta)
 end
 
 --- Submit a loop-triggered prompt without touching the prompt buffer,
 --- attachments or vision state (only called when the session is idle).
 ---@param text string
----@param meta { loop_id: string, iteration: integer }
+---@param meta { loop_id: string, iteration: integer, self_paced?: boolean }
 ---@param cb? fun(res: pi.RpcEvent)
 ---@return boolean sent
 function Chat:submit_loop_prompt(text, meta, cb)
     if not self._agent or type(self._agent.send) ~= "function" then
         return false
     end
+    meta = meta or {}
+    local self_paced = meta.self_paced == true
     local expanded = Mentions.expand(text, self._cwd)
+    if self_paced then
+        local ok, marker = pcall(require, "pi.loop_marker")
+        if ok and type(marker) == "table" and type(marker.append_instruction) == "function" then
+            expanded = marker.append_instruction(expanded)
+        end
+    end
     self._history:add_user_message(text, nil, nil, nil, {
         id = meta.loop_id,
         iteration = meta.iteration,
+        self_paced = self_paced,
     })
     ---@type pi.RpcCommand
     local cmd = { type = "prompt", message = expanded }

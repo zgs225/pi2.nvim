@@ -298,6 +298,10 @@
 ---@field default_tz? string IANA time zone used for cron/at loops when `tz=` is omitted (default nil: local timezone)
 ---@field jitter_ms integer Maximum random delay added to cron occurrences in milliseconds (default 0: off)
 
+---@class pi.LoopSelfPacedConfig
+---@field min_interval_ms integer Minimum delay for self-paced loops in milliseconds (default 60000 = 1 min)
+---@field max_interval_ms integer Maximum delay for self-paced loops in milliseconds (default 3600000 = 1 h)
+
 ---@class pi.LoopConfig
 ---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
 ---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
@@ -305,6 +309,7 @@
 ---@field persist_dir? string Directory for per-session loop state (default nil: `stdpath("data")/pi/loops`)
 ---@field panel pi.LoopPanelConfig
 ---@field cron pi.LoopCronConfig Cron/at schedule options
+---@field self_paced pi.LoopSelfPacedConfig Delay bounds for `pace=auto` loops
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
 ---@field enabled? boolean Bound the file lists before pi summarises (default true)
@@ -882,6 +887,10 @@ local defaults = {
         cron = {
             default_tz = nil,
             jitter_ms = 0,
+        },
+        self_paced = {
+            min_interval_ms = 60000,
+            max_interval_ms = 3600000,
         },
         panel = {
             position = "right",

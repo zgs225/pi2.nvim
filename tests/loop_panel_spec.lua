@@ -590,6 +590,87 @@ describe("loops panel", function()
             assert.are.equal("○ next in 5m", compact_line)
             assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
         end)
+
+        it("shows self-paced metadata on rows only when present", function()
+            local legacy = make_loop({ id = "legacy01", prompt = "legacy" })
+            local legacy_line = Panel.format_line({ loop = legacy }, 0, 160, now)
+            assert.is_nil(legacy_line:find("pace=", 1, true))
+            assert.is_nil(legacy_line:find("last_delay=", 1, true))
+            assert.is_nil(legacy_line:find("delay_source=", 1, true))
+            assert.is_nil(legacy_line:find("reason=", 1, true))
+
+            local paced = make_loop({
+                id = "pace0001",
+                prompt = "check",
+                self_paced = true,
+                last_delay_ms = 180000,
+                last_delay_source = "marker",
+                last_delay_reason = "waiting for CI",
+                last_paced_at = now - 45000,
+            })
+            local line = Panel.format_line({ loop = paced }, 0, 160, now)
+            assert.is_truthy(line:find("pace=auto", 1, true))
+            assert.is_truthy(line:find("last_delay=3m", 1, true))
+            assert.is_truthy(line:find("delay_source=marker", 1, true))
+            assert.is_truthy(line:find("reason=waiting for CI", 1, true))
+
+            local fixed = make_loop({
+                id = "fixed001",
+                prompt = "check",
+                self_paced = false,
+                last_delay_ms = 180000,
+                last_delay_source = "marker",
+                last_delay_reason = "waiting for CI",
+            })
+            local fixed_line = Panel.format_line({ loop = fixed }, 0, 160, now)
+            assert.is_nil(fixed_line:find("pace=", 1, true))
+            assert.is_truthy(fixed_line:find("last_delay=3m", 1, true))
+
+            local dirty = make_loop({
+                id = "pace0002",
+                prompt = "check",
+                self_paced = true,
+                last_delay_ms = 60000,
+                last_delay_source = "\27[31mmarker\27[0m",
+                last_delay_reason = "\27[32mline one\nline two\27[0m",
+            })
+            local dirty_line = Panel.format_line({ loop = dirty }, 0, 160, now)
+            assert.is_truthy(dirty_line:find("delay_source=marker", 1, true))
+            assert.is_truthy(dirty_line:find("reason=line one line two", 1, true))
+            assert.is_nil(dirty_line:find("\27", 1, true))
+        end)
+
+        it("fits self-paced rows in narrow widths and uses the compact fallback", function()
+            local loop = make_loop({
+                id = "pacen001",
+                prompt = string.rep("pace prompt ", 10),
+                self_paced = true,
+                last_delay_ms = 180000,
+                last_delay_source = "marker",
+                last_delay_reason = "waiting for CI",
+                next_due_at = now + 300000,
+            })
+            for _, width in ipairs({ 160, 120, 100, 60, 40, 20 }) do
+                local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                for _, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                end
+            end
+            local wide_line = Panel.format_line({ loop = loop }, 0, 160, now)
+            assert.is_truthy(wide_line:find("pace=auto", 1, true))
+            assert.is_truthy(wide_line:find("last_delay=3m", 1, true))
+            assert.is_truthy(wide_line:find("delay_source=marker", 1, true))
+            assert.is_truthy(wide_line:find("reason=waiting for CI", 1, true))
+            local compact_line = Panel.format_line({ loop = loop }, 0, 16, now)
+            assert.are.equal("○ next in 5m", compact_line)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
+        end)
     end)
 
     describe("buffer safety", function()
@@ -938,6 +1019,59 @@ describe("loops panel", function()
             local builtin = preview_text({ prompt_source = "builtin", prompt_path = "" })
             assert.is_truthy(builtin:find("source: builtin", 1, true))
             assert.is_nil(builtin:find("prompt path:", 1, true))
+        end)
+
+        it("shows self-paced metadata in preview only when present", function()
+            local function preview_text(fields)
+                loops_by_session[session] = {
+                    make_loop(vim.tbl_extend("force", { id = "prevpace", prompt = "paced prompt" }, fields or {})),
+                }
+                if panel_win() == nil then
+                    Panel.open()
+                else
+                    Panel._render()
+                end
+                cursor_on_row(1)
+                press("p")
+                local _, preview_buf = find_win_by_ft("pi-loops-preview")
+                assert.is_not_nil(preview_buf)
+                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+                press("p")
+                assert.is_nil(find_win_by_ft("pi-loops-preview"))
+                return text
+            end
+
+            local legacy = preview_text({})
+            assert.is_nil(legacy:find("pace:", 1, true))
+            assert.is_nil(legacy:find("last delay:", 1, true))
+            assert.is_nil(legacy:find("delay source:", 1, true))
+            assert.is_nil(legacy:find("last paced:", 1, true))
+            assert.is_nil(legacy:find("delay reason:", 1, true))
+
+            local paced = preview_text({
+                self_paced = true,
+                last_delay_ms = 180000,
+                last_delay_source = "marker",
+                last_paced_at = now - 45000,
+                last_delay_reason = "waiting for CI",
+            })
+            assert.is_truthy(paced:find("pace: auto", 1, true))
+            assert.is_truthy(paced:find("last delay: 3m", 1, true))
+            assert.is_truthy(paced:find("delay source: marker", 1, true))
+            assert.is_truthy(paced:find("last paced: 45s ago", 1, true))
+            assert.is_truthy(paced:find("delay reason: waiting for CI", 1, true))
+
+            local fallback = preview_text({
+                self_paced = true,
+                last_delay_ms = 600000,
+                last_delay_source = "\27[31mfallback\27[0m",
+                last_paced_at = now - 120000,
+                last_delay_reason = "\27[32mmissing marker\nmove on\27[0m",
+            })
+            assert.is_truthy(fallback:find("delay source: fallback", 1, true))
+            assert.is_truthy(fallback:find("last paced: 2m ago", 1, true))
+            assert.is_truthy(fallback:find("delay reason: missing marker move on", 1, true))
+            assert.is_nil(fallback:find("\27", 1, true))
         end)
 
         it("previews cron/tz and an absolute UTC next wall without interval metadata", function()

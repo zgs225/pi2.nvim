@@ -1003,6 +1003,504 @@ local ok_body, err = pcall(function()
         end)
     )
 
+    -- Issue #145 self-paced loops: outbound instruction suffix, marker-hidden
+    -- history/copy, marker delay scheduling, fallback clamp/dedupe, extra run
+    -- and next=stop, with fixed loops left untouched.
+    Loop._reset()
+    require("pi.loop_store")._set_base_dir(loop_store_dir)
+    clock = 6000000
+    wall = utc_epoch(2026, 1, 2, 0, 0, 0) * 1000
+    Loop._set_clock(function()
+        return clock
+    end)
+    Loop._set_wall_clock(function()
+        return wall
+    end)
+    local Marker = require("pi.loop_marker")
+    local Config = require("pi.config")
+    local History = require("pi.ui.chat.history")
+    local saved_flush_ms = History._stream_flush_ms
+    History._stream_flush_ms = 1
+    local saved_self_paced_cfg = vim.deepcopy(Config.options.loop.self_paced)
+    local saved_notify = package.loaded["pi.notify"]
+    local notify_log = {}
+    package.loaded["pi.notify"] = {
+        info = function(message)
+            notify_log[#notify_log + 1] = { kind = "info", message = message }
+        end,
+        warn = function(message)
+            notify_log[#notify_log + 1] = { kind = "warn", message = message }
+        end,
+        error = function(message)
+            notify_log[#notify_log + 1] = { kind = "error", message = message }
+        end,
+    }
+    local function sp_count_warns(fragment)
+        local count = 0
+        for _, entry in ipairs(notify_log) do
+            if entry.kind == "warn" and entry.message:find(fragment, 1, true) then
+                count = count + 1
+            end
+        end
+        return count
+    end
+    local function sp_has_notification(fragment, kind)
+        for _, entry in ipairs(notify_log) do
+            if (kind == nil or entry.kind == kind) and entry.message:find(fragment, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+    local function sp_history_rows()
+        if not history_buf or not vim.api.nvim_buf_is_valid(history_buf) then
+            return {}
+        end
+        return vim.api.nvim_buf_get_lines(history_buf, 0, -1, false)
+    end
+    local function sp_history_row(needle)
+        for i, line in ipairs(sp_history_rows()) do
+            if line:find(needle, 1, true) then
+                return i - 1
+            end
+        end
+        return nil
+    end
+    local function sp_finish_send(index)
+        if callbacks[index] then
+            callbacks[index]({ success = true, data = { disposition = "started" } })
+            vim.wait(30)
+        end
+    end
+
+    chat:clear()
+    vim.wait(20)
+    local sp_sent_before = #sent
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop 5m pace=auto check pace deploy" })
+    chat:_send_message(nil)
+    check("self-paced /loop clears the prompt", chat._prompt:text() == "")
+    check(
+        "self-paced /loop submits round 1 immediately",
+        wait_until(function()
+            return #sent == sp_sent_before + 1
+        end),
+        "got=" .. (#sent - sp_sent_before) .. " want=1"
+    )
+    local sp_send1 = sp_sent_before + 1
+    local sp_loops = Loop.list(session)
+    local sp_loop = #sp_loops == 1 and sp_loops[1] or nil
+    check(
+        "self-paced loop registered with pace=auto",
+        sp_loop ~= nil and sp_loop.pace == "auto" and sp_loop.self_paced == true,
+        "got=" .. tostring(sp_loop and sp_loop.pace)
+    )
+    if #sent >= sp_send1 and sp_loop then
+        local sp_id = sp_loop.id
+        check(
+            "self-paced outbound contains exact instruction suffix",
+            sent[sp_send1].type == "prompt"
+                and sent[sp_send1].message == "check pace deploy" .. Marker.INSTRUCTION_SUFFIX
+                and sent[sp_send1].message:find(Marker.INSTRUCTION_MARKER, 1, true) ~= nil,
+            "got=" .. tostring(sent[sp_send1].message)
+        )
+        check(
+            "self-paced history displays the clean prompt",
+            wait_until(function()
+                local text = buffer_text(history_buf)
+                return text:find("check pace deploy", 1, true) ~= nil
+                    and text:find("pi-loop-instruction", 1, true) == nil
+            end),
+            "buffer=" .. buffer_text(history_buf)
+        )
+        local sp_user_row, sp_user_target
+        wait_until(function()
+            sp_user_row = sp_history_row("check pace deploy")
+            if not sp_user_row then
+                return false
+            end
+            sp_user_target = chat._history:copy_target_at(sp_user_row)
+            return sp_user_target ~= nil and sp_user_target.kind == "user"
+        end)
+        check(
+            "self-paced history user copy source is clean",
+            sp_user_target ~= nil and sp_user_target.kind == "user" and sp_user_target.text == "check pace deploy",
+            "got=" .. tostring(sp_user_target and sp_user_target.text)
+        )
+
+        sp_finish_send(sp_send1)
+        clock = clock + 1234
+        local marker_settle_clock = clock
+        local marker_reply = 'Everything green.\n<!-- pi-loop next=90s reason="waiting" -->'
+        manager.handle_event(session, {
+            type = "message_update",
+            assistantMessageEvent = { type = "text_delta", delta = "Everything green.\n<!-- pi-loop " },
+        })
+        manager.handle_event(session, {
+            type = "message_update",
+            assistantMessageEvent = { type = "text_delta", delta = 'next=90s reason="waiting" -->' },
+        })
+        check(
+            "self-paced streamed marker is hidden in the live buffer",
+            wait_until(function()
+                local text = buffer_text(history_buf)
+                return text:find("Everything green.", 1, true) ~= nil
+                    and text:find("pi-loop", 1, true) == nil
+                    and text:find("next=90s", 1, true) == nil
+            end),
+            "buffer=" .. buffer_text(history_buf)
+        )
+        manager.handle_event(session, {
+            type = "message_end",
+            message = {
+                role = "assistant",
+                content = marker_reply,
+                stopReason = "stop",
+                usage = {},
+            },
+        })
+        chat:on_agent_end(nil)
+        local sp_assistant_copy
+        wait_until(function()
+            local lines = sp_history_rows()
+            for row = #lines - 1, 0, -1 do
+                local target = chat._history:copy_target_at(row)
+                if target and target.kind == "assistant" and target.text ~= "" then
+                    sp_assistant_copy = target.text
+                    return true
+                end
+            end
+            return false
+        end)
+        check(
+            "self-paced assistant copy source excludes marker",
+            sp_assistant_copy == "Everything green.",
+            "got=" .. tostring(sp_assistant_copy)
+        )
+        check(
+            "self-paced history buffer excludes marker after settle",
+            buffer_text(history_buf):find("pi-loop", 1, true) == nil
+                and buffer_text(history_buf):find("next=90s", 1, true) == nil
+        )
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        check(
+            "self-paced settle returns the loop to waiting",
+            wait_until(function()
+                local s = Loop.status(session, sp_id)
+                return s ~= nil and s.state == "waiting"
+            end),
+            "state=" .. tostring((Loop.status(session, sp_id) or {}).state)
+        )
+        local sp_waiting = Loop.status(session, sp_id)
+        check(
+            "self-paced snapshot records marker delay/reason/source/next due",
+            sp_waiting ~= nil
+                and sp_waiting.last_delay_ms == 90000
+                and sp_waiting.last_delay_reason == "waiting"
+                and sp_waiting.last_delay_source == "marker"
+                and sp_waiting.last_paced_at == marker_settle_clock
+                and sp_waiting.next_due_at == marker_settle_clock + 90000,
+            ("delay=%s reason=%s source=%s paced=%s due=%s want_due=%s"):format(
+                tostring(sp_waiting and sp_waiting.last_delay_ms),
+                tostring(sp_waiting and sp_waiting.last_delay_reason),
+                tostring(sp_waiting and sp_waiting.last_delay_source),
+                tostring(sp_waiting and sp_waiting.last_paced_at),
+                tostring(sp_waiting and sp_waiting.next_due_at),
+                tostring(marker_settle_clock + 90000)
+            )
+        )
+
+        clock = marker_settle_clock + 89999
+        Loop._tick(clock)
+        vim.wait(60)
+        check(
+            "self-paced does not fire before the marker delay",
+            #sent == sp_send1,
+            "got=" .. (#sent - sp_send1) .. " want=0"
+        )
+        clock = marker_settle_clock + 90000
+        Loop._tick(clock)
+        local sp_send2 = sp_send1 + 1
+        check(
+            "self-paced second round submits at the marker delay",
+            wait_until(function()
+                return #sent == sp_send2
+            end),
+            "got=" .. (#sent - sp_send1) .. " want=1"
+        )
+        if #sent >= sp_send2 then
+            check(
+                "self-paced second round keeps the instruction suffix",
+                sent[sp_send2].message == "check pace deploy" .. Marker.INSTRUCTION_SUFFIX,
+                "got=" .. tostring(sent[sp_send2].message)
+            )
+            sp_finish_send(sp_send2)
+
+            -- Fallback: missing marker uses the interval, clamped to configured
+            -- bounds; a missing/invalid fallback sequence warns only once.
+            Config.options.loop.self_paced = { min_interval_ms = 600000, max_interval_ms = 1200000 }
+            clock = clock + 500
+            local fallback_clock = clock
+            local fallback_reply = "No marker this time."
+            manager.handle_event(session, {
+                type = "message_update",
+                assistantMessageEvent = { type = "text_delta", delta = fallback_reply },
+            })
+            manager.handle_event(session, {
+                type = "message_end",
+                message = {
+                    role = "assistant",
+                    content = fallback_reply,
+                    stopReason = "stop",
+                    usage = {},
+                },
+            })
+            chat:on_agent_end(nil)
+            vim.wait(30)
+            manager.handle_event(session, { type = "agent_settled", aborted = false })
+            check(
+                "self-paced fallback returns to waiting",
+                wait_until(function()
+                    local s = Loop.status(session, sp_id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+            )
+            local sp_fallback = Loop.status(session, sp_id)
+            check(
+                "self-paced fallback uses clamped interval delay",
+                sp_fallback ~= nil
+                    and sp_fallback.last_delay_ms == 600000
+                    and sp_fallback.last_delay_source == "fallback"
+                    and sp_fallback.last_delay_reason == nil
+                    and sp_fallback.last_paced_at == fallback_clock
+                    and sp_fallback.next_due_at == fallback_clock + 600000,
+                ("delay=%s source=%s reason=%s due=%s want_due=%s"):format(
+                    tostring(sp_fallback and sp_fallback.last_delay_ms),
+                    tostring(sp_fallback and sp_fallback.last_delay_source),
+                    tostring(sp_fallback and sp_fallback.last_delay_reason),
+                    tostring(sp_fallback and sp_fallback.next_due_at),
+                    tostring(fallback_clock + 600000)
+                )
+            )
+            local sp_warn_count = sp_count_warns(sp_id)
+            check("self-paced fallback warns once", sp_warn_count == 1, "got=" .. sp_warn_count)
+
+            clock = fallback_clock + 600000
+            Loop._tick(clock)
+            local sp_send3 = sp_send2 + 1
+            check(
+                "self-paced fallback delay schedules the next round",
+                wait_until(function()
+                    return #sent == sp_send3
+                end),
+                "got=" .. (#sent - sp_send2) .. " want=1"
+            )
+            if #sent >= sp_send3 then
+                sp_finish_send(sp_send3)
+                clock = clock + 500
+                local invalid_clock = clock
+                manager.handle_event(session, {
+                    type = "message_end",
+                    message = {
+                        role = "assistant",
+                        content = "Done <!-- pi-loop bogus -->",
+                        stopReason = "stop",
+                        usage = {},
+                    },
+                })
+                chat:on_agent_end(nil)
+                vim.wait(30)
+                manager.handle_event(session, { type = "agent_settled", aborted = false })
+                wait_until(function()
+                    local s = Loop.status(session, sp_id)
+                    return s ~= nil and s.state == "waiting"
+                end)
+                local sp_invalid = Loop.status(session, sp_id)
+                check(
+                    "self-paced invalid marker falls back without duplicate warn",
+                    sp_invalid ~= nil
+                        and sp_invalid.last_delay_ms == 600000
+                        and sp_invalid.last_delay_source == "fallback"
+                        and sp_invalid.last_delay_reason == nil
+                        and sp_invalid.next_due_at == invalid_clock + 600000
+                        and sp_count_warns(sp_id) == sp_warn_count,
+                    ("delay=%s source=%s due=%s want_due=%s warns=%d want=%d"):format(
+                        tostring(sp_invalid and sp_invalid.last_delay_ms),
+                        tostring(sp_invalid and sp_invalid.last_delay_source),
+                        tostring(sp_invalid and sp_invalid.next_due_at),
+                        tostring(invalid_clock + 600000),
+                        sp_count_warns(sp_id),
+                        sp_warn_count
+                    )
+                )
+
+                Config.options.loop.self_paced = vim.deepcopy(saved_self_paced_cfg)
+                local due_before_extra = sp_invalid and sp_invalid.next_due_at
+                clock = clock + 10000
+                local sp_send4 = sp_send3 + 1
+                vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop run " .. sp_id })
+                chat:_send_message(nil)
+                check(
+                    "self-paced /loop run submits an extra round immediately",
+                    wait_until(function()
+                        return #sent == sp_send4
+                    end),
+                    "got=" .. (#sent - sp_send3) .. " want=1"
+                )
+                if #sent >= sp_send4 and due_before_extra then
+                    check(
+                        "self-paced extra outbound contains instruction suffix",
+                        sent[sp_send4].message == "check pace deploy" .. Marker.INSTRUCTION_SUFFIX,
+                        "got=" .. tostring(sent[sp_send4].message)
+                    )
+                    sp_finish_send(sp_send4)
+                    clock = clock + 500
+                    local extra_clock = clock
+                    manager.handle_event(session, {
+                        type = "message_end",
+                        message = {
+                            role = "assistant",
+                            content = 'Extra done.\n<!-- pi-loop next=90s reason="extra round" -->',
+                            stopReason = "stop",
+                            usage = {},
+                        },
+                    })
+                    chat:on_agent_end(nil)
+                    vim.wait(30)
+                    manager.handle_event(session, { type = "agent_settled", aborted = false })
+                    wait_until(function()
+                        local s = Loop.status(session, sp_id)
+                        return s ~= nil and s.state == "waiting"
+                    end)
+                    local sp_extra = Loop.status(session, sp_id)
+                    check(
+                        "self-paced extra records source=extra without moving due",
+                        sp_extra ~= nil
+                            and sp_extra.next_due_at == due_before_extra
+                            and sp_extra.last_delay_ms == 90000
+                            and sp_extra.last_delay_reason == "extra round"
+                            and sp_extra.last_delay_source == "extra"
+                            and sp_extra.last_paced_at == extra_clock,
+                        ("due=%s want_due=%s delay=%s reason=%s source=%s paced=%s"):format(
+                            tostring(sp_extra and sp_extra.next_due_at),
+                            tostring(due_before_extra),
+                            tostring(sp_extra and sp_extra.last_delay_ms),
+                            tostring(sp_extra and sp_extra.last_delay_reason),
+                            tostring(sp_extra and sp_extra.last_delay_source),
+                            tostring(sp_extra and sp_extra.last_paced_at)
+                        )
+                    )
+
+                    clock = due_before_extra
+                    Loop._tick(clock)
+                    local sp_send5 = sp_send4 + 1
+                    check(
+                        "self-paced scheduled round submits after extra",
+                        wait_until(function()
+                            return #sent == sp_send5
+                        end),
+                        "got=" .. (#sent - sp_send4) .. " want=1"
+                    )
+                    if #sent >= sp_send5 then
+                        check(
+                            "self-paced scheduled round keeps the instruction suffix",
+                            sent[sp_send5].message == "check pace deploy" .. Marker.INSTRUCTION_SUFFIX,
+                            "got=" .. tostring(sent[sp_send5].message)
+                        )
+                        sp_finish_send(sp_send5)
+                        clock = clock + 500
+                        manager.handle_event(session, {
+                            type = "message_end",
+                            message = {
+                                role = "assistant",
+                                content = 'All done <!-- pi-loop next=stop reason="finished" -->',
+                                stopReason = "stop",
+                                usage = {},
+                            },
+                        })
+                        chat:on_agent_end(nil)
+                        vim.wait(30)
+                        manager.handle_event(session, { type = "agent_settled", aborted = false })
+                        check(
+                            "self-paced next=stop removes the loop",
+                            wait_until(function()
+                                return #Loop.list(session) == 0
+                            end),
+                            "got=" .. #Loop.list(session) .. " want=0"
+                        )
+                        check("self-paced next=stop notification", sp_has_notification("self-paced next=stop", "info"))
+                    end
+                end
+            end
+        end
+    end
+
+    -- Fixed loops remain outbound-clean and interval-scheduled.
+    local sp_fixed_send = #sent + 1
+    vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop 5m fixed pace check" })
+    chat:_send_message(nil)
+    check(
+        "fixed loop submits round 1",
+        wait_until(function()
+            return #sent == sp_fixed_send
+        end),
+        "got=" .. (#sent - sp_fixed_send + 1) .. " want=1"
+    )
+    local sp_fixed_loop = Loop.list(session)[1]
+    if #sent >= sp_fixed_send and sp_fixed_loop then
+        check(
+            "fixed loop outbound has no instruction suffix",
+            sent[sp_fixed_send].message == "fixed pace check"
+                and sent[sp_fixed_send].message:find(Marker.INSTRUCTION_MARKER, 1, true) == nil,
+            "got=" .. tostring(sent[sp_fixed_send].message)
+        )
+        check("fixed loop snapshot stays fixed", sp_fixed_loop.pace == "fixed" and sp_fixed_loop.self_paced == false)
+        sp_finish_send(sp_fixed_send)
+        clock = clock + 500
+        local fixed_clock = clock
+        manager.handle_event(session, {
+            type = "message_end",
+            message = {
+                role = "assistant",
+                content = "Fixed done <!-- pi-loop next=1m -->",
+                stopReason = "stop",
+                usage = {},
+            },
+        })
+        chat:on_agent_end(nil)
+        vim.wait(30)
+        manager.handle_event(session, { type = "agent_settled", aborted = false })
+        wait_until(function()
+            local s = Loop.status(session, sp_fixed_loop.id)
+            return s ~= nil and s.state == "waiting"
+        end)
+        local sp_fixed_waiting = Loop.status(session, sp_fixed_loop.id)
+        check(
+            "fixed loop ignores marker and keeps interval",
+            sp_fixed_waiting ~= nil
+                and sp_fixed_waiting.next_due_at == fixed_clock + 300000
+                and sp_fixed_waiting.last_delay_ms == nil
+                and sp_fixed_waiting.last_delay_source == nil,
+            ("due=%s want_due=%s delay=%s source=%s"):format(
+                tostring(sp_fixed_waiting and sp_fixed_waiting.next_due_at),
+                tostring(fixed_clock + 300000),
+                tostring(sp_fixed_waiting and sp_fixed_waiting.last_delay_ms),
+                tostring(sp_fixed_waiting and sp_fixed_waiting.last_delay_source)
+            )
+        )
+        vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop stop " .. sp_fixed_loop.id })
+        chat:_send_message(nil)
+        check(
+            "stopping fixed loop",
+            wait_until(function()
+                return #Loop.list(session) == 0
+            end)
+        )
+    end
+
+    Config.options.loop.self_paced = saved_self_paced_cfg
+    package.loaded["pi.notify"] = saved_notify
+    History._stream_flush_ms = saved_flush_ms
+
     -- Lifecycle: starting another loop and stopping the session clears loops.
     local extra = assert(Loop.start(session, { prompt = "cleanup", interval = "5m" }))
     check("second loop created for lifecycle check", extra ~= nil and #Loop.list(session) == 1)
