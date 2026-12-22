@@ -1020,7 +1020,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `abort.enabled` | `true` | Double-`<Esc>` aborts the running agent (same as `:PiAbort`) or compaction (same as `:PiCompactAbort`). |
 | `abort.timeout` | `1500` | Window in ms for the second `<Esc>`. |
 | `abort.message` | `"Press <Esc> again to abort"` | Hint shown in the statusline center on the first `<Esc>`. |
-| `tree.enabled` | `true` | Inject the bundled session-tree extension (`extensions/tree.ts`) for `:PiTree`. |
+| `tree.enabled` | `true` | Inject the bundled session-tree extension (`extensions/tree.ts`) for `:PiTree`. The extension also registers the backend `/tree` command, which is what `/` completion shows while it is on; the frontend's own `/tree` is the fallback completion entry when it is off. |
 | `search_tools.enabled` | `true` | Inject the bundled search-tools extension: bash stops advertising grep/find and the model is pointed at the dedicated tools, whose output is capped. |
 | `worktree.setup_cmd` | `nil` | Command run in a fresh checkout before its session starts (`string[]`, no shell, worktree root as cwd). A non-zero exit keeps the checkout but fails the creation. |
 | `worktree.repo_setup` | `false` | Run the `[setup]` commands a repository declares in its own `.pi-worktrees.toml`. Off by default because a cloned repository is untrusted input. |

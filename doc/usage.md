@@ -282,7 +282,7 @@ Task state changes (`started`, `completed`, …) and every other custom extensio
 
 A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes — at wall-clock times with a cron expression or `at=HH:MM`, or with `pace=auto` on a dynamic interval chosen by the model within configured bounds. By default (`context=reuse`) the loop submits the prompt as an ordinary user message to the session conversation; with `context=fresh` each round instead runs in its own clean-context `loop_round` child session (see [Context modes](#context-modes)). Loops are local to π² (no extension, no model tool): the plugin only submits the prompt to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool.
 
-`/loop` appears in the prompt's `/` completion alongside the backend commands, with source metadata `local`. After `/loop ` on the first line, its arguments also complete in both completion paths — see [Prompt argument completion](#commands) under Commands.
+`/loop` appears in the prompt's `/` completion alongside the backend commands and the other [frontend-local commands](#slash-commands), with source metadata `local`. After `/loop ` on the first line, its arguments also complete in both completion paths — see [Prompt argument completion](#commands) under Commands.
 
 ### Commands
 
@@ -569,13 +569,13 @@ Output is trimmed and capped at 256 KB per provider (larger payloads are truncat
 
 ## Slash commands
 
-Slash commands come from the **pi backend**, not from pi2.nvim. They cover three sources:
+Slash commands mostly come from the **pi backend**, not from pi2.nvim; a handful are handled by the frontend itself (see below). The backend covers three sources:
 
 - **Extension commands** — registered by pi extensions (e.g. `/permission-toggle-auto-accept`).
 - **Prompt templates** — reusable prompt snippets, expanded server-side before being sent to the LLM.
 - **Skills** — invoked as `/skill:name`, also expanded server-side.
 
-pi2.nvim fetches the available command list from the running session over RPC and refreshes it periodically, so the set of `/commands` you can use depends on which extensions, templates, and skills the backend has loaded for the current session.
+pi2.nvim fetches the available command list from the running session over RPC and refreshes it periodically, so the set of `/commands` you can use depends on which extensions, templates, and skills the backend has loaded for the current session. Commands the frontend handles itself are added to that list locally, so they complete even before the backend list has been fetched.
 
 To invoke a command, type it on the **first line** of the prompt:
 
@@ -593,9 +593,11 @@ Only the first line is recognized as a command — everything else in the same m
 
 Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, and `/loop` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
 
+All five are part of the prompt's `/` completion alongside the backend commands, with source metadata `local` and a one-line description. A backend command of the same name always wins the dedupe: `/tree` normally shows the bundled tree extension's own entry (`tree.enabled`, on by default), and the local entry is only the fallback for when that extension is disabled or the command cache is still empty. `/new` is recognized after trimming surrounding whitespace; the frontend intercepts `/tree`, `/fork` and `/clone` only as the bare command (so `/tree <entryId> ...` still reaches the backend extension when enabled), while `/loop` takes the arguments described under [Loops](#loops).
+
 That said, this only applies to the explicit `/command` invocation path. Skills in particular are surfaced to the model as part of the system context: per the [Agent Skills spec](https://agentskills.io/specification), each skill's `name` and `description` are loaded at startup for _all_ available skills ("progressive disclosure"), and the full `SKILL.md` body is only loaded once the model decides to activate that skill. As a result, most models will pick up the right skill even when you _mention_ it inline ("please use the `commit` skill to write the message"), without you having to invoke `/skill:commit` explicitly. How reliably this works depends on the model and on how much other context it's juggling, so for anything load-bearing it's still safer to invoke the command explicitly on the first line.
 
-While typing, the prompt buffer highlights `/commands` in real time, but **only if the command name actually matches one in the backend's command list**. If you don't see the highlight, either the command doesn't exist, you have a typo, or the cache hasn't been populated yet (it's fetched the first time the chat opens and refreshed every 30 seconds).
+While typing, the prompt buffer highlights `/commands` in real time, but **only if the command name actually matches one in the backend's command list or one of the frontend-local commands**. If you don't see the highlight, either the command doesn't exist, you have a typo, or the cache hasn't been populated yet (it's fetched the first time the chat opens and refreshed every 30 seconds).
 
 You can also invoke a command programmatically from Lua, without going through the prompt buffer:
 
@@ -633,7 +635,7 @@ The π prompt buffer ships with completion for `@mentions`, `/commands` and `/lo
 This is the default Vim user-defined completion key. It will:
 
 - Complete `@path` mentions against the project files of the session's workspace (resolved relative to the session cwd, so a [worktree session](worktrees.md) completes against its checkout), plus [dynamic mention providers](#dynamic-mentions) (`@git-diff`, `@git-log`, `@lsp-errors`, `@quickfix`, and any custom `mention_providers`) ahead of file matches.
-- Complete `/commands` against the backend's command list plus the frontend-local `/loop` command — but only when the cursor is on the first line of the prompt and that line starts with `/`.
+- Complete `/commands` against the backend's command list plus the frontend-local commands (`/new`, `/tree`, `/fork`, `/clone`, `/loop`) — but only when the cursor is on the first line of the prompt and that line starts with `/`.
 - Complete `/loop` arguments after `/loop ` on the first line when you invoke `<C-x><C-u>` — interval/duration presets, start-option prefixes and their values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — with short hints in the popup's `menu`/`info`. Already-used options and incompatible combinations are filtered out, and argument completion stops once the prompt text begins; `@mention` completion takes over there. See [Loops → Commands](#commands).
 
 The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available; `/loop` argument candidates also carry a short description/hint (the built-in popup's `menu`/`info`, blink.cmp's `labelDetails.description`).
