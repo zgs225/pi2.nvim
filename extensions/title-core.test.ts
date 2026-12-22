@@ -14,10 +14,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+	LOOP_TITLE_TRIGGER_PREFIX,
 	buildBasis,
 	buildPrompt,
 	displayWidth,
 	finalizeTitle,
+	parseLoopTitleTrigger,
 	parseTitleReply,
 	pickSiblingNames,
 	stripUserPreamble,
@@ -562,4 +564,44 @@ test("finalizeTitle: unusable replies give up with an empty string", () => {
 	assert.equal(finalizeTitle("", CFG), "");
 	assert.equal(finalizeTitle("```\nTitle: 修复登录\n```", CFG), "");
 	assert.equal(finalizeTitle("语言：中文", CFG), "");
+});
+
+/* ------------------------------------------------------------------ */
+/* parseLoopTitleTrigger (fresh-context loop parent naming)            */
+/* ------------------------------------------------------------------ */
+
+test("parseLoopTitleTrigger: only the exact prefix from an rpc prompt is a trigger", () => {
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}fix the login redirect`, "rpc"), "fix the login redirect");
+	// The payload is trimmed; a multi-line loop prompt is one basis string.
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}  port the migration\n`, "rpc"), "port the migration");
+});
+
+test("parseLoopTitleTrigger: a prefix sent from anywhere but rpc is ordinary input", () => {
+	// Typed into the prompt panel, or injected by another extension.
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}fix it`, "interactive"), null);
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}fix it`, "extension"), null);
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}fix it`, undefined), null);
+});
+
+test("parseLoopTitleTrigger: a different prefix is not a trigger", () => {
+	assert.equal(parseLoopTitleTrigger("fix the login redirect", "rpc"), null);
+	assert.equal(parseLoopTitleTrigger("__pi2_internal_loop_title fix it", "rpc"), null);
+	assert.equal(parseLoopTitleTrigger("__pi2_internal_todo__ fix it", "rpc"), null);
+	// The prefix must be at the START: a prompt that merely mentions it is a prompt.
+	assert.equal(parseLoopTitleTrigger(`please run ${LOOP_TITLE_TRIGGER_PREFIX}fix it`, "rpc"), null);
+});
+
+test("parseLoopTitleTrigger: an empty or whitespace-only payload is not a trigger", () => {
+	assert.equal(parseLoopTitleTrigger(LOOP_TITLE_TRIGGER_PREFIX, "rpc"), null);
+	assert.equal(parseLoopTitleTrigger(`${LOOP_TITLE_TRIGGER_PREFIX}   \n\t`, "rpc"), null);
+	// Non-string payloads (images-only prompts) can never match.
+	assert.equal(parseLoopTitleTrigger(undefined, "rpc"), null);
+	assert.equal(parseLoopTitleTrigger(null, "rpc"), null);
+});
+
+test("parseLoopTitleTrigger: the prefix is one token with a trailing space", () => {
+	// The Lua side concatenates the loop prompt directly after it, so a missing
+	// trailing space would glue prefix and prompt into an unparseable word.
+	assert.ok(LOOP_TITLE_TRIGGER_PREFIX.endsWith(" "), LOOP_TITLE_TRIGGER_PREFIX);
+	assert.equal(LOOP_TITLE_TRIGGER_PREFIX.trim(), LOOP_TITLE_TRIGGER_PREFIX.trimEnd());
 });

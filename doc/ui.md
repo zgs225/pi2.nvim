@@ -195,8 +195,9 @@ the row adds `round=<status>` and the short `round_id=<first 8 chars>` part. A r
 `source=<prompt_source>` metadata part, and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts. A self-paced
 loop adds `pace=auto`; when present, the last settled delay adds `last_delay=<duration>`, its source adds
 `delay_source=<source>`, and a non-empty reason adds sanitized `reason=<text>`.
-In very narrow windows a row adapts to a compact status-dot
-+ state/countdown line (dropping the id and prompt) so it never overflows the window. Preview metadata
+When a row does not fit, metadata is dropped first and the row keeps the loop id and a truncated prompt;
+only when even that prompt fragment cannot fit (e.g. a 16-column panel) does it adapt to a compact
+status-dot + state/countdown line. No row ever overflows the window. Preview metadata
 uses `PiLoopsPreviewMeta`: `context` (always, `reuse` or `fresh`), `round status`, `round session` (full id) and
 `round file` (path) when present, `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
 file, `prompt truncated` when truncated, id, state, `interval` for interval loops or `cron` plus optional `tz`

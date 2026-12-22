@@ -728,6 +728,111 @@ describe("loops panel", function()
                 end
             end
         end)
+
+        it("degrades fresh rows by dropping metadata before the prompt at panel widths", function()
+            local fresh_waiting = make_loop({
+                id = "freshw01",
+                prompt = "fresh task",
+                context = "fresh",
+                state = "waiting",
+                iterations = 1,
+                max_iterations = 2,
+                next_due_at = now + 300000,
+                round_status = "completed",
+                round_session_id = "abcdef1234567890",
+            })
+            local fresh_running = make_loop({
+                id = "freshr01",
+                prompt = "fresh task",
+                context = "fresh",
+                state = "running",
+                iterations = 1,
+                max_iterations = 2,
+                last_started_at = now - 5000,
+                next_due_at = nil,
+                round_status = "running",
+                round_session_id = "abcdef1234567890",
+            })
+
+            local function assert_valid_row(loop, line, chunks, width)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                for i, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                    assert.is_true(line:sub(chunk[1] + 1, chunk[2]) ~= "", "chunk covers an empty range")
+                    if i > 1 then
+                        assert.is_true(chunk[1] >= chunks[i - 1][2])
+                    end
+                end
+                local expected_dot = loop.state == "running" and "●" or "○"
+                assert.equals(expected_dot, line:sub(chunks[1][1] + 1, chunks[1][2]))
+                local id_piece
+                for _, chunk in ipairs(chunks) do
+                    if chunk[3] == "PiLoopsListDotDim" then
+                        id_piece = line:sub(chunk[1] + 1, chunk[2])
+                    end
+                end
+                assert.equals(loop.id, id_piece)
+            end
+
+            for _, width in ipairs({ 42, 60, 80, 100 }) do
+                for _, loop in ipairs({ fresh_waiting, fresh_running }) do
+                    local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
+                    assert_valid_row(loop, line, chunks, width)
+                    assert.is_truthy(line:find(loop.id, 1, true), "missing id at width " .. width .. ": " .. line)
+                    assert.is_truthy(line:find("fresh", 1, true), "missing prompt at width " .. width .. ": " .. line)
+                end
+            end
+            -- Metadata is dropped first: the 100-column waiting row has only 2
+            -- cells left once metadata is kept, so it must degrade to id+prompt.
+            for _, width in ipairs({ 42, 60, 80, 100 }) do
+                local line = Panel.format_line({ loop = fresh_waiting }, 0, width, now)
+                assert.is_nil(line:find("context=fresh", 1, true))
+                assert.is_nil(line:find("round=", 1, true))
+                assert.is_nil(line:find("round_id=", 1, true))
+            end
+            for _, width in ipairs({ 42, 60, 80 }) do
+                local line = Panel.format_line({ loop = fresh_running }, 0, width, now)
+                assert.is_nil(line:find("context=fresh", 1, true))
+            end
+
+            -- Dropping the id keeps the prompt at narrow-but-not-compact widths.
+            local narrow_waiting, narrow_chunks = Panel.format_line({ loop = fresh_waiting }, 0, 20, now)
+            assert.is_nil(narrow_waiting:find("freshw01", 1, true))
+            assert.is_truthy(narrow_waiting:find("fresh task", 1, true))
+            for _, chunk in ipairs(narrow_chunks) do
+                assert.is_true(chunk[1] >= 0)
+                assert.is_true(chunk[2] >= chunk[1])
+                assert.is_true(chunk[2] <= #narrow_waiting)
+            end
+
+            for _, loop in ipairs({ fresh_waiting, fresh_running }) do
+                local line, chunks = Panel.format_line({ loop = loop }, 0, 160, now)
+                assert_valid_row(loop, line, chunks, 160)
+                assert.is_truthy(line:find(loop.id, 1, true))
+                assert.is_truthy(line:find("fresh task", 1, true))
+                assert.is_truthy(line:find("context=fresh", 1, true))
+                assert.is_truthy(line:find("round=" .. loop.round_status, 1, true))
+                assert.is_truthy(line:find("round_id=abcdef12", 1, true))
+                assert.is_nil(line:find("abcdef1234567890", 1, true))
+            end
+
+            local waiting_compact = Panel.format_line({ loop = fresh_waiting }, 0, 16, now)
+            assert.are.equal("○ next in 5m", waiting_compact)
+            assert.is_nil(waiting_compact:find("freshw01", 1, true))
+            local running_compact, running_chunks = Panel.format_line({ loop = fresh_running }, 0, 16, now)
+            assert.are.equal("● " .. Panel.spinner_frame(0) .. " running 5s", running_compact)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. running_compact) <= 16)
+            for _, chunk in ipairs(running_chunks) do
+                assert.is_true(chunk[1] >= 0)
+                assert.is_true(chunk[2] >= chunk[1])
+                assert.is_true(chunk[2] <= #running_compact)
+            end
+        end)
     end)
 
     describe("buffer safety", function()
