@@ -53,6 +53,19 @@ local function find_buf(ft)
     end
 end
 
+---@param ft string
+---@return integer?, integer?
+local function find_win_buf(ft)
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_is_valid(win) then
+            local b = vim.api.nvim_win_get_buf(win)
+            if vim.bo[b].filetype == ft then
+                return win, b
+            end
+        end
+    end
+end
+
 ---@param buf integer
 ---@return string
 local function buffer_text(buf)
@@ -326,12 +339,38 @@ local ok_body, err = pcall(function()
         assert(f:close())
     end
 
-    -- Bare /loop with no project or user file falls back to the builtin prompt.
+    -- Bare /loop opens the interactive Loop Builder form without submitting or
+    -- creating a loop; q cancels it with no side effects.
     local sent_before = #sent
     vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { "/loop" })
     chat:_send_message(nil)
+    check("bare /loop clears the prompt", chat._prompt:text() == "", "got=" .. tostring(chat._prompt:text()))
+    local form_win, form_buf
+    wait_until(function()
+        form_win, form_buf = find_win_buf("pi-loop-form")
+        return form_win ~= nil
+    end)
+    check("bare /loop opens the pi-loop-form float", form_win ~= nil and form_buf ~= nil)
+    check("bare /loop submits nothing", #sent == sent_before, "got=" .. (#sent - sent_before) .. " want=0")
+    check("bare /loop creates no loop", #Loop.list(session) == 0, "got=" .. #Loop.list(session))
+    if form_win then
+        vim.api.nvim_set_current_win(form_win)
+        local key = vim.api.nvim_replace_termcodes("q", true, false, true)
+        vim.api.nvim_feedkeys(key, "x", false)
+        check(
+            "q closes the Loop Builder form",
+            wait_until(function()
+                return find_win_buf("pi-loop-form") == nil
+            end)
+        )
+    end
+
+    -- Explicit non-interactive `:PiLoop start` uses the builtin default prompt.
+    require("pi.commands").setup()
+    sent_before = #sent
+    vim.cmd("PiLoop start")
     check(
-        "bare /loop submits the builtin default prompt",
+        ":PiLoop start submits the builtin default prompt",
         wait_until(function()
             return #sent == sent_before + 1
         end),
@@ -339,12 +378,12 @@ local ok_body, err = pcall(function()
     )
     if #sent >= sent_before + 1 then
         check(
-            "bare /loop sent the builtin text",
+            ":PiLoop start sent the builtin text",
             sent[sent_before + 1].message == LoopPrompt.BUILTIN,
             "got=" .. tostring(sent[sent_before + 1].message)
         )
         local builtin_loops = Loop.list(session)
-        check("bare /loop registered one default loop", #builtin_loops == 1, "got=" .. #builtin_loops)
+        check(":PiLoop start registered one default loop", #builtin_loops == 1, "got=" .. #builtin_loops)
         local builtin_loop = builtin_loops[1]
         if builtin_loop then
             check(

@@ -52,6 +52,7 @@ What π² does bind on its own:
 - The [background tasks](#background-tasks-panel-pitasks) panel keys inside the list.
 - The [compactions timeline](#compactions-panel-picompactions) keys inside the list.
 - The [Loops panel](#loops-panel-piloop) keys inside the list.
+- The [Loop builder](#loop-builder-loop-piloop-form) keys inside the form.
 
 ## Background tasks panel (`:PiTasks`)
 
@@ -95,6 +96,7 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 | `a`, `i` | Return to chat and type at the prompt's end |
 | `<Space>` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
+| `n` | New loop (interactive form) |
 | `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
@@ -102,6 +104,20 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 | `?` | Toggle the help overlay |
 
 The read-only preview float (filetype `pi-loops-preview`) carries buffer-local `p` and `q` mappings that close it.
+
+## Loop builder (`/loop`, `:PiLoop form`)
+
+Bare `/loop`, `:PiLoop form`, and `n` in the Loops panel open the Loop Builder form (see
+[Usage → Loop Builder form](usage.md#loop-builder-form) and [Interface → Loop builder](ui.md#loop-builder-loop-piloop-form)).
+All mappings are **buffer-local** on the read-only form float (filetype `pi-loop-form`) and normal
+mode only:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the visible fields and the **Start loop** row |
+| `<CR>` | Edit the selected text field, open the select dialog for a choice field, or submit on the **Start loop** row |
+| `s` | Submit the form and start the loop |
+| `q`, `<Esc>` | Cancel and close the form with no side effects |
 
 ## Ask float
 
@@ -161,6 +177,7 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
 | `pi-loops` | The [Loops panel](#loops-panel-piloop) list (`:PiLoop`) |
 | `pi-loops-preview` | The read-only loop details preview float (`p` in the Loops panel) |
+| `pi-loop-form` | The interactive [Loop builder](#loop-builder-loop-piloop-form) form float (bare `/loop`, `:PiLoop form`, `n` in the Loops panel) |
 | `pi-diff-review` | The `:PiDiff` session diff review file list (left area of the panel) |
 
 ## Recommended extras

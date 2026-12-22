@@ -240,6 +240,18 @@ The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`
 | `PiLoopsListFloatTitle` | Float title for the Loops panel window |
 | `PiLoopsPreviewMeta` | Dimmed metadata header of the loop preview float (`p` in the Loops panel) |
 
+## Loop Builder
+
+| Group | Role |
+| --- | --- |
+| `PiLoopFormTitle` | Float title (`Loop Builder`) of the Loop Builder form window |
+| `PiLoopFormLabel` | Label column (`Schedule:`, `Interval:`, …) of the form rows |
+| `PiLoopFormValue` | Value column of the form rows and the `Start loop` action label |
+| `PiLoopFormHint` | Hint/example line for the selected field and the key-hint line |
+| `PiLoopFormSelected` | Line background of the selected row in the form |
+| `PiLoopFormError` | Validation/start error line in the form |
+| `PiLoopFormSummary` | One-line summary of the options that will start |
+
 ## Sub-session viewer
 
 | Group | Role |

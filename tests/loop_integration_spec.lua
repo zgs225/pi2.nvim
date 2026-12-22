@@ -339,16 +339,20 @@ describe("loop integration", function()
     describe("/loop local interception", function()
         local chat
         local sent
-        local saved_manager, saved_loop
+        local saved_manager, saved_loop, saved_form
         local captured
+        local form_calls
+        local fake
 
         before_each(function()
             sent = {}
             chat = Chat.new(TAB, "side", fake_agent(sent))
             saved_manager = package.loaded["pi.sessions.manager"]
             saved_loop = package.loaded["pi.loop"]
+            saved_form = package.loaded["pi.ui.loop_form"]
             captured = {}
-            local fake = fake_session()
+            form_calls = {}
+            fake = fake_session()
             package.loaded["pi.sessions.manager"] = {
                 get = function()
                     return fake
@@ -369,11 +373,18 @@ describe("loop integration", function()
                     return true
                 end,
             }
+            package.loaded["pi.ui.loop_form"] = {
+                open = function(opts)
+                    form_calls[#form_calls + 1] = opts
+                    return true
+                end,
+            }
         end)
 
         after_each(function()
             package.loaded["pi.sessions.manager"] = saved_manager
             package.loaded["pi.loop"] = saved_loop
+            package.loaded["pi.ui.loop_form"] = saved_form
             teardown_chat(chat)
         end)
 
@@ -386,16 +397,18 @@ describe("loop integration", function()
             assert.are.equal(1, #captured)
             assert.are.equal("/loop 5m check", captured[1].text)
             assert.is_not_nil(captured[1].session)
+            assert.are.equal(0, #form_calls)
         end)
 
-        it("intercepts a bare /loop locally and clears the prompt", function()
+        it("bare /loop opens the Loop Builder form instead of submitting", function()
             vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "/loop" })
             chat:_send_message(nil)
             pump()
             assert.are.equal("", chat._prompt:text())
             assert.are.equal(0, #sent)
-            assert.are.equal(1, #captured)
-            assert.are.equal("/loop", captured[1].text)
+            assert.are.equal(0, #captured)
+            assert.are.equal(1, #form_calls)
+            assert.are.equal(fake, form_calls[1].session)
         end)
 
         it("still sends a prompt that merely starts with /loopx", function()
@@ -406,6 +419,7 @@ describe("loop integration", function()
             assert.are.equal("prompt", sent[1].cmd.type)
             assert.are.equal("/loopx check", sent[1].cmd.message)
             assert.are.equal(0, #captured)
+            assert.are.equal(0, #form_calls)
         end)
     end)
 
@@ -523,8 +537,10 @@ describe("loop integration", function()
         it("sends :PiLoop with no args to the panel toggle and :PiLoop start to run_command", function()
             local saved_loops = package.loaded["pi.ui.loops"]
             local saved_loop = package.loaded["pi.loop"]
+            local saved_form = package.loaded["pi.ui.loop_form"]
             local toggles = 0
             local calls = {}
+            local form_calls = {}
             package.loaded["pi.ui.loops"] = {
                 toggle = function()
                     toggles = toggles + 1
@@ -536,10 +552,17 @@ describe("loop integration", function()
                     return true
                 end,
             }
+            package.loaded["pi.ui.loop_form"] = {
+                open = function(opts)
+                    form_calls[#form_calls + 1] = opts
+                    return true
+                end,
+            }
             require("pi.commands").setup()
             vim.cmd("PiLoop")
             assert.are.equal(1, toggles)
             assert.are.equal(0, #calls)
+            assert.are.equal(0, #form_calls)
             vim.cmd("PiLoop start")
             assert.are.equal(1, toggles, ":PiLoop start must not toggle the panel")
             assert.are.equal(1, #calls)
@@ -548,8 +571,14 @@ describe("loop integration", function()
             vim.cmd("PiLoop start 5m")
             assert.are.equal(2, #calls)
             assert.are.equal("start 5m", calls[2].args)
+            vim.cmd("PiLoop form")
+            assert.are.equal(1, toggles, ":PiLoop form must not toggle the panel")
+            assert.are.equal(2, #calls, ":PiLoop form must not call run_command")
+            assert.are.equal(1, #form_calls)
+            assert.are.equal(current_session, form_calls[1].session)
             package.loaded["pi.ui.loops"] = saved_loops
             package.loaded["pi.loop"] = saved_loop
+            package.loaded["pi.ui.loop_form"] = saved_form
             package.loaded["pi.sessions.manager"] = saved_manager
         end)
 

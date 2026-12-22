@@ -187,7 +187,7 @@ in the right column at `compaction.panel.order = 4`.
 tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per
 tab. The panel uses the shared side-panel header (`Loops · N active`, `N paused`, or both when
 mixed); when the tab has no session it shows `no session in this tab` with `open one from
-:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop`
+:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop or n`
 and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
 truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
 plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and when round fields exist
@@ -212,6 +212,7 @@ fields are present.
 | `a`, `i` | Return to chat and type at the prompt's end |
 | `<Space>` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
+| `n` | New loop (interactive form) |
 | `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
@@ -226,6 +227,43 @@ focused), and `open_with_chat` (`false` — also open it together with the chat)
 [Configuration → Layout and panels](configuration.md#layout-and-panels). Loops restored for a
 reopened session appear in the panel when opened but do not auto-open it; `auto_open` still applies
 when a loop starts.
+
+### Loop builder (`/loop`, `:PiLoop form`)
+
+The **Loop Builder** is a single-screen modal form float (title `Loop Builder`, filetype
+`pi-loop-form`) opened by bare `/loop` in the prompt, `:PiLoop form`, or `n` in the Loops panel.
+It collects the same start options as the `/loop <args>` / `:PiLoop start` grammar and starts the
+loop through the same `pi.loop.start` path. It is normal-mode only (the read-only buffer refuses
+insert mode) and one form is kept per tab: opening it again focuses the existing form. With no
+active session it warns `No active session` and opens nothing.
+
+The rows are **Schedule** (`interval` / `cron` / `at`), **Interval**, **Cron**, **At**, **Time zone**,
+**Pace** (`fixed` / `auto`), **Context** (`reuse` / `fresh`), **Max rounds**, **Expires in**,
+**Until marker**, **Prompt** (multiline), and the **Start loop** action row. Visibility is
+dynamic: the schedule choice shows only Interval, Cron or At and shows Time zone for `cron`/`at`
+only; Pace offers `auto` only for interval schedules (switching to cron/at settles it to `fixed`).
+Empty values show a placeholder naming the backing default (interval from `loop.default_interval_ms`,
+context from `loop.context`, default prompt from `loop.md`/builtin, and so on).
+
+Each row renders its label with `PiLoopFormLabel` and its value with `PiLoopFormValue`; the selected
+row gets a `PiLoopFormSelected` line highlight. Below the rows, the selected field's hint (or the
+Start-loop hint) and the key hint use `PiLoopFormHint`, live validation errors use `PiLoopFormError`,
+warnings use `PiWarning`, and a valid form shows a one-line `PiLoopFormSummary` of what will start.
+Validation runs the same option validator as the CLI while editing, so invalid combinations are
+visible before submitting; a rejected submit keeps the form open with the error, and a successful
+submit closes it.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the visible fields and the Start loop row |
+| `<CR>` | Edit the selected text field, open the select dialog for a choice field, or submit on the Start loop row |
+| `s` | Submit the form and start the loop |
+| `q`, `<Esc>` | Cancel and close the form with no side effects |
+
+All keys are buffer-local on the `pi-loop-form` buffer. Cancelling (including closing the float by
+other means) creates no loop and restores insert mode when the form was opened from insert mode;
+submitting starts the loop via `pi.loop.start` (with the usual notifications) and closes the form.
+See [Usage → Loop Builder form](usage.md#loop-builder-form).
 
 ## Statusline
 

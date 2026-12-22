@@ -1111,10 +1111,7 @@ describe("loop argument completion", function()
             assert.same(text_edit_for("/loop", 0, "/loop"), loop_item.textEdit)
             assert.are.equal("0loop", loop_item.sortText)
             assert.are.equal(0, loop_item.score_offset)
-            assert.are.equal(
-                "Repeat a prompt on an interval, cron or self-paced schedule",
-                loop_item.labelDetails.description
-            )
+            assert.are.equal("Start a timed loop (opens a form without arguments)", loop_item.labelDetails.description)
             assert.is_true(loop_result.is_incomplete_forward)
             assert.is_true(loop_result.is_incomplete_backward)
 
@@ -1125,10 +1122,7 @@ describe("loop argument completion", function()
             assert.are.equal(Kinds.Keyword, l_item.kind)
             assert.same(text_edit_for("/loo", 0, "/loop"), l_item.textEdit)
             assert.are.equal("0loop", l_item.sortText)
-            assert.are.equal(
-                "Repeat a prompt on an interval, cron or self-paced schedule",
-                l_item.labelDetails.description
-            )
+            assert.are.equal("Start a timed loop (opens a form without arguments)", l_item.labelDetails.description)
         end)
     end)
 
@@ -1465,7 +1459,7 @@ describe("loop argument completion", function()
                     word = "/loop",
                     kind = "c",
                     menu = "[Pi]",
-                    info = "local: Repeat a prompt on an interval, cron or self-paced schedule",
+                    info = "local: Start a timed loop (opens a form without arguments)",
                 },
             }, items)
         end)
