@@ -419,6 +419,21 @@ local function format_meta(loop, now_ms)
             parts[#parts + 1] = due <= now_ms and "due now" or ("next in " .. format_duration(due - now_ms))
         end
     end
+    if loop.context == "fresh" then
+        parts[#parts + 1] = "context=fresh"
+    end
+    if type(loop.round_status) == "string" and loop.round_status ~= "" then
+        local round_status = sanitize_text(loop.round_status)
+        if round_status ~= "" then
+            parts[#parts + 1] = "round=" .. round_status
+        end
+    end
+    if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+        local round_id = sanitize_text(loop.round_session_id)
+        if round_id ~= "" then
+            parts[#parts + 1] = "round_id=" .. round_id:sub(1, 8)
+        end
+    end
     local cron = cron_of(loop)
     if cron ~= "" then
         parts[#parts + 1] = "cron=" .. cron
@@ -874,6 +889,25 @@ local function preview_content(loop, now_ms)
     add("id", loop.id or "?")
     local state = loop.state or "waiting"
     add("state", state)
+    add("context", loop.context == "fresh" and "fresh" or "reuse")
+    if type(loop.round_status) == "string" and loop.round_status ~= "" then
+        local round_status = sanitize_text(loop.round_status)
+        if round_status ~= "" then
+            add("round status", round_status)
+        end
+    end
+    if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+        local round_session = sanitize_text(loop.round_session_id)
+        if round_session ~= "" then
+            add("round session", round_session)
+        end
+    end
+    if type(loop.round_session_file) == "string" and loop.round_session_file ~= "" then
+        local round_file = sanitize_text(loop.round_session_file)
+        if round_file ~= "" then
+            add("round file", round_file)
+        end
+    end
     ---@type any
     local raw = loop
     local source = prompt_source_of(loop)

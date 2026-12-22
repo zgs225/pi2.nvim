@@ -100,6 +100,11 @@ local function can_reap(child_id, cwd)
     if type(entry) ~= "table" or not settled_status[entry.status] then
         return false
     end
+    -- Loop rounds are closed by their own settle lifecycle, never by the
+    -- sub-agent reaper (which would also patch the row to dormant).
+    if Manifest.is_loop_round(entry) then
+        return false
+    end
 
     -- (c) never close the session a tab is currently showing
     if is_viewed_child(child_id) then
@@ -145,6 +150,7 @@ function M.reap_oldest_settled(lineage_id, needed, exclude, cwd)
             and type(entry) == "table"
             and entry.parent_id == lineage_id
             and settled_status[entry.status]
+            and not Manifest.is_loop_round(entry)
             and not (exclude and exclude[id])
         then
             candidates[#candidates + 1] = {
@@ -258,7 +264,12 @@ local function sweep_scope(scope, minutes, cutoff)
     -- Manifest children: settled status + idle past the threshold; `reap`
     -- re-validates registry liveness and tab view at close time.
     for id, entry in pairs(manifest) do
-        if Manifest.is_entry_id(id) and type(entry) == "table" and entry.parent_id ~= nil then
+        if
+            Manifest.is_entry_id(id)
+            and type(entry) == "table"
+            and entry.parent_id ~= nil
+            and not Manifest.is_loop_round(entry)
+        then
             local last = entry.last_active_at
             if
                 settled_status[entry.status]

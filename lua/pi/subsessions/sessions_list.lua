@@ -18,6 +18,11 @@ function M.child_visible(entry, ctx)
     if type(entry) ~= "table" then
         return false
     end
+    -- Loop rounds are shown for as long as their manifest row exists (retention
+    -- trimming is the only thing that removes them).
+    if entry.kind == "loop_round" then
+        return true
+    end
     local child_id = entry._id
     local seen = function(id)
         if ctx and ctx.completion_seen then

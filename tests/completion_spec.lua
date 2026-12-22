@@ -362,7 +362,7 @@ describe("completion matcher", function()
 end)
 
 describe(":PiLoop command completion", function()
-    local start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=", "pace=" }
+    local start_options = { "cron=", "at=", "tz=", "max=", "for=", "until=", "pace=", "context=" }
 
     before_each(function()
         if vim.fn.exists(":PiLoop") ~= 2 then

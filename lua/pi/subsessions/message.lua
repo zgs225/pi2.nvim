@@ -319,6 +319,12 @@ function M.handle(parent, params, done)
         -- child": the parent learns nothing about children it does not own.
         return finish({ error = "sub-agent not found" })
     end
+    if Manifest.is_loop_round(entry) then
+        return finish({
+            error = "loop round session is not a sub-agent",
+            hint = "dispatch_subagents cannot be used for a loop round; control loops through the loop API instead",
+        })
+    end
 
     local subcfg = Config.options.subagent or {}
     local max_per_run = subcfg.max_messages_per_run

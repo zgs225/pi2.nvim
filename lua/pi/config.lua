@@ -305,6 +305,8 @@
 ---@class pi.LoopConfig
 ---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
 ---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
+---@field context? "reuse"|"fresh" Per-round context mode: `"reuse"` runs in the session conversation, `"fresh"` runs each round in a clean dedicated `loop_round` child session (default `"reuse"`; invalid values fall back to `"reuse"`)
+---@field keep_rounds? integer How many recent fresh-round manifest rows to keep per loop (default `5`; non-negative integer, invalid values fall back to `5`)
 ---@field persist? boolean Persist loops to disk per session file and restore them when the session is reopened (default: true)
 ---@field persist_dir? string Directory for per-session loop state (default nil: `stdpath("data")/pi/loops`)
 ---@field panel pi.LoopPanelConfig
@@ -882,6 +884,8 @@ local defaults = {
     loop = {
         default_interval_ms = 600000,
         max_consecutive_failures = 3,
+        context = "reuse",
+        keep_rounds = 5,
         persist = true,
         persist_dir = nil,
         cron = {

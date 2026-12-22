@@ -32,6 +32,9 @@ local MANIFEST_FILE = ".pi2-subsessions.json"
 ---@field last_message_downgraded? boolean True when a `steer` had to be re-sent as a queued follow-up.
 ---@field worktree? table Worktree metadata when the child runs in an isolated checkout (recorded by `pi.subsessions.spawn`).
 ---@field assigned_worktree? table Pre-existing linked worktree explicitly assigned to this child. Never owned: close/crash/reaper never release it, and a revive revalidates it instead of falling back.
+---@field kind? "loop_round" Dedicated role for timed-loop round sessions. They are not sub-agents: they never occupy Agent quota or batch/reuse slots.
+---@field loop_id? string Loop that owns this round row (only when `kind == "loop_round"`).
+---@field iteration? integer Loop round iteration number (only when `kind == "loop_round"`).
 
 local LINEAGE_KEY = "__lineage__"
 
@@ -79,6 +82,13 @@ end
 ---@return boolean
 function M.is_entry_id(id)
     return is_child_entry_key(id)
+end
+
+--- True when `entry` is a timed-loop round row rather than a sub-agent row.
+---@param entry? pi.SubsessionManifestEntry|table
+---@return boolean
+function M.is_loop_round(entry)
+    return type(entry) == "table" and entry.kind == "loop_round"
 end
 
 --- Manifest file path for a workspace cwd.
@@ -549,6 +559,102 @@ function M.upsert(id, entry, cwd)
     M.save(manifest, cwd)
 end
 
+--- Delete one manifest row and persist the manifest. Transcript JSONL files are
+--- never removed here.
+---@param id string
+---@param cwd? string workspace cwd (default: Neovim's current cwd)
+---@return boolean removed True when a row existed and was deleted.
+function M.remove(id, cwd)
+    if type(id) ~= "string" or id == "" then
+        return false
+    end
+    local manifest = M.load(cwd)
+    if manifest[id] == nil then
+        return false
+    end
+    manifest[id] = nil
+    M.save(manifest, cwd)
+    return true
+end
+
+--- Keep only the newest `keep` loop-round rows for one parent/loop pair.
+--- Rows are ordered by iteration descending (ties by created_at desc, then id),
+--- and the manifest is written at most once. Transcript JSONL files are never
+--- deleted; retention only trims manifest rows.
+---@param parent_id string Lineage id that owns the rounds.
+---@param loop_id string Loop id to trim.
+---@param keep integer Number of newest rounds to retain (<= 0 removes all).
+---@param cwd? string workspace cwd (default: Neovim's current cwd)
+---@return integer removed Number of manifest rows deleted.
+function M.trim_loop_rounds(parent_id, loop_id, keep, cwd)
+    local manifest = M.load(cwd)
+    local rows = {}
+    for id, entry in pairs(manifest) do
+        if
+            is_child_entry_key(id)
+            and type(entry) == "table"
+            and entry.parent_id == parent_id
+            and entry.kind == "loop_round"
+            and entry.loop_id == loop_id
+        then
+            rows[#rows + 1] = { id = id, entry = entry }
+        end
+    end
+    if #rows == 0 then
+        return 0
+    end
+    table.sort(rows, function(a, b)
+        local ia = type(a.entry.iteration) == "number" and a.entry.iteration or 0
+        local ib = type(b.entry.iteration) == "number" and b.entry.iteration or 0
+        if ia ~= ib then
+            return ia > ib
+        end
+        local ca = tostring(a.entry.created_at or "")
+        local cb = tostring(b.entry.created_at or "")
+        if ca ~= cb then
+            return ca > cb
+        end
+        return a.id < b.id
+    end)
+    local keep_n = math.max(tonumber(keep) or 0, 0)
+    local removed = 0
+    for i, row in ipairs(rows) do
+        if i > keep_n then
+            manifest[row.id] = nil
+            removed = removed + 1
+        end
+    end
+    if removed > 0 then
+        M.save(manifest, cwd)
+    end
+    return removed
+end
+
+--- Delete every loop-round row owned by one parent (all loops). Transcript
+--- JSONL files are never deleted.
+---@param parent_id string Lineage id that owns the rounds.
+---@param cwd? string workspace cwd (default: Neovim's current cwd)
+---@return integer removed Number of manifest rows deleted.
+function M.clear_loop_rounds(parent_id, cwd)
+    local manifest = M.load(cwd)
+    local removed = 0
+    for id, entry in pairs(manifest) do
+        if
+            is_child_entry_key(id)
+            and type(entry) == "table"
+            and entry.parent_id == parent_id
+            and entry.kind == "loop_round"
+        then
+            manifest[id] = nil
+            removed = removed + 1
+        end
+    end
+    if removed > 0 then
+        M.save(manifest, cwd)
+    end
+    return removed
+end
+
 --- Patch a row in the workspace that owns it.
 ---
 --- Writes to `cwd`'s manifest when the row is there; otherwise locates the row
@@ -763,6 +869,7 @@ function M.count_active_children(parent_id, cwd)
             and type(entry) == "table"
             and entry.parent_id == parent_id
             and entry.status == "active"
+            and not M.is_loop_round(entry)
         then
             n = n + 1
         end
@@ -784,7 +891,13 @@ function M.count_alive_children(lineage_id, is_alive, cwd)
     local manifest = M.load(cwd)
     local n = 0
     for id, entry in pairs(manifest) do
-        if is_child_entry_key(id) and type(entry) == "table" and entry.parent_id == lineage_id and is_alive(id) then
+        if
+            is_child_entry_key(id)
+            and type(entry) == "table"
+            and entry.parent_id == lineage_id
+            and not M.is_loop_round(entry)
+            and is_alive(id)
+        then
             n = n + 1
         end
     end

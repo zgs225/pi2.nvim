@@ -105,6 +105,8 @@ describe("loop integration", function()
             assert.is_table(cfg)
             assert.are.equal(600000, cfg.default_interval_ms)
             assert.are.equal(3, cfg.max_consecutive_failures)
+            assert.are.equal("reuse", cfg.context)
+            assert.are.equal(5, cfg.keep_rounds)
             assert.is_true(cfg.persist)
             assert.is_nil(cfg.persist_dir)
             assert.is_table(cfg.cron)
@@ -1456,6 +1458,171 @@ describe("loop integration", function()
             assert.are.equal("marker", snap.last_delay_source)
             assert.are.equal(clock, snap.last_paced_at)
             assert.are.equal(clock + 90000, snap.next_due_at)
+        end)
+    end)
+    describe("fresh context integration (#147)", function()
+        local saved_subsessions
+        local saved_manager
+        local saved_notify
+        local current_session
+        local spawn_calls
+        local trim_calls
+        local clear_calls
+        local cancel_calls
+        local notify_log
+        local notices
+
+        local function last_error()
+            for i = #notify_log, 1, -1 do
+                if notify_log[i].kind == "error" then
+                    return notify_log[i].message
+                end
+            end
+            return nil
+        end
+
+        local function make_context_session()
+            local session = fake_session()
+            session.id = "parent-integration"
+            session.session_file = "/tmp/parent-integration.jsonl"
+            session.cwd = "/tmp/workspace"
+            session.chat.add_notice = function(_, text)
+                notices[#notices + 1] = text
+            end
+            return session
+        end
+
+        before_each(function()
+            saved_subsessions = package.loaded["pi.subsessions"]
+            saved_manager = package.loaded["pi.sessions.manager"]
+            saved_notify = package.loaded["pi.notify"]
+            spawn_calls = {}
+            trim_calls = {}
+            clear_calls = {}
+            cancel_calls = {}
+            notify_log = {}
+            notices = {}
+            package.loaded["pi.notify"] = {
+                info = function(message)
+                    notify_log[#notify_log + 1] = { kind = "info", message = message }
+                end,
+                warn = function(message)
+                    notify_log[#notify_log + 1] = { kind = "warn", message = message }
+                end,
+                error = function(message)
+                    notify_log[#notify_log + 1] = { kind = "error", message = message }
+                end,
+            }
+            package.loaded["pi.subsessions"] = {
+                spawn_round = function(session, opts, handlers)
+                    local call = { session = session, opts = opts, handlers = handlers }
+                    spawn_calls[#spawn_calls + 1] = call
+                    call.handle = {
+                        cancel = function(reason)
+                            cancel_calls[#cancel_calls + 1] = { call = call, reason = reason }
+                        end,
+                    }
+                    return call.handle
+                end,
+                trim_rounds = function(session, loop_id, keep)
+                    trim_calls[#trim_calls + 1] = { session = session, loop_id = loop_id, keep = keep }
+                end,
+                clear_rounds = function(session)
+                    clear_calls[#clear_calls + 1] = { session = session }
+                end,
+            }
+            current_session = make_context_session()
+            package.loaded["pi.sessions.manager"] = {
+                get = function()
+                    return current_session
+                end,
+                get_for_tab = function()
+                    return current_session
+                end,
+            }
+            Config.options.loop.persist = false
+        end)
+
+        after_each(function()
+            Loop._reset()
+            package.loaded["pi.subsessions"] = saved_subsessions
+            package.loaded["pi.sessions.manager"] = saved_manager
+            package.loaded["pi.notify"] = saved_notify
+        end)
+
+        it("forwards context through /loop and :PiLoop start", function()
+            require("pi.commands").setup()
+            vim.cmd("PiLoop start context=fresh 5m cmd fresh check")
+            local cmd_loop = Loop.list(current_session)[1]
+            assert.is_not_nil(cmd_loop)
+            assert.are.equal("fresh", cmd_loop.context)
+            assert.are.equal(1, #spawn_calls)
+            assert.is_truthy(spawn_calls[1].opts.prompt:find("context=fresh", 1, true))
+            assert.is_truthy(spawn_calls[1].opts.prompt:find("cmd fresh check", 1, true))
+            assert.are.equal("loop " .. cmd_loop.id .. " #1", spawn_calls[1].opts.name)
+            assert.are.equal(0, current_session.submits)
+            spawn_calls[1].handlers.on_started({ id = "child-cmd", session_file = "/tmp/cmd.jsonl" })
+            local cmd_snap = assert(Loop.status(current_session, cmd_loop.id))
+            assert.are.equal("child-cmd", cmd_snap.round_session_id)
+            assert.are.equal("running", cmd_snap.round_status)
+            assert.is_truthy(notices[#notices]:find("child-cmd", 1, true))
+
+            current_session = make_context_session()
+            vim.cmd("PiLoop start context=reuse 5m cmd reuse check")
+            local reuse_loop = Loop.list(current_session)[1]
+            assert.are.equal("reuse", reuse_loop.context)
+            assert.are.equal(1, #spawn_calls)
+            assert.are.equal(1, current_session.submits)
+            assert.are.equal("running", reuse_loop.round_status)
+            assert.are.equal("parent-integration", reuse_loop.round_session_id)
+
+            current_session = make_context_session()
+            assert.is_true(Loop.handle_slash(current_session, "/loop context=fresh 5m slash check"))
+            local slash_loop = Loop.list(current_session)[1]
+            assert.are.equal("fresh", slash_loop.context)
+            assert.are.equal(2, #spawn_calls)
+            assert.are.equal(0, current_session.submits)
+            assert.is_truthy(spawn_calls[2].opts.prompt:find("slash check", 1, true))
+
+            current_session = make_context_session()
+            assert.is_true(Loop.handle_slash(current_session, "/loop context=bad 5m nope"))
+            assert.are.equal(0, #Loop.list(current_session))
+            assert.are.equal("context must be fresh or reuse", last_error())
+        end)
+
+        it("honors pi.loop_start context overrides and config fallbacks", function()
+            local Pi = require("pi")
+            Config.options.loop.context = "fresh"
+            current_session = make_context_session()
+            local reuse_id, reuse_err = Pi.loop_start({ prompt = "api reuse", interval = "5m", context = "reuse" })
+            assert.is_nil(reuse_err)
+            assert.is_not_nil(reuse_id)
+            local reuse = assert(Pi.loop_status(reuse_id))
+            assert.are.equal("reuse", reuse.context)
+            assert.are.equal(0, #spawn_calls)
+            assert.are.equal(1, current_session.submits)
+
+            Config.options.loop.context = "bogus"
+            current_session = make_context_session()
+            local fallback_id, fallback_err = Pi.loop_start({ prompt = "api fallback", interval = "5m" })
+            assert.is_nil(fallback_err)
+            local fallback = assert(Pi.loop_status(fallback_id))
+            assert.are.equal("reuse", fallback.context)
+            assert.are.equal(0, #spawn_calls)
+            assert.are.equal(1, current_session.submits)
+
+            Config.options.loop.context = "fresh"
+            current_session = make_context_session()
+            local fresh_id, fresh_err = Pi.loop_start({ prompt = "api fresh", interval = "5m" })
+            assert.is_nil(fresh_err)
+            local fresh = assert(Pi.loop_status(fresh_id))
+            assert.are.equal("fresh", fresh.context)
+            assert.are.equal(1, #spawn_calls)
+            assert.are.equal(0, current_session.submits)
+
+            local bad_id, bad_err = Pi.loop_start({ prompt = "bad", context = "other" })
+            assert.is_nil(bad_id)
+            assert.are.equal("context must be fresh or reuse", bad_err)
         end)
     end)
 end)

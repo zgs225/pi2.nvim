@@ -224,6 +224,7 @@ function recordedTranscriptPath(id: string, ctx: ExtensionContext): string | und
 	const manifest = loadManifest();
 	const entry = manifest[id];
 	if (!entry || typeof entry !== "object") return undefined;
+	if (entry.kind === "loop_round") return undefined;
 	if (entry.parent_id !== resolveLineage(parent, manifest)) return undefined;
 	const file = entry.session_file;
 	if (typeof file !== "string" || file === "") return undefined;
@@ -414,7 +415,13 @@ export default function subagentBridge(pi: ExtensionAPI) {
 			const manifest = loadManifest();
 			const lineage = resolveLineage(parent, manifest);
 			const subagents = Object.entries(manifest)
-				.filter(([id, e]) => isChildEntry(id) && typeof e === "object" && e.parent_id === lineage)
+				.filter(
+					([id, e]) =>
+						isChildEntry(id) &&
+						typeof e === "object" &&
+						e.parent_id === lineage &&
+						e.kind !== "loop_round",
+				)
 				.map(([id, e]) => ({
 					id,
 					name: e.name,
@@ -450,6 +457,14 @@ export default function subagentBridge(pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// Loop-round rows are not sub-agents: reject them from the manifest
+			// before either the recorded path or the workspace scan can open their
+			// transcript.
+			const manifest = loadManifest();
+			const entry = manifest[params.target];
+			if (entry && typeof entry === "object" && entry.kind === "loop_round") {
+				return toolResult({ error: "loop round session is not a sub-agent" });
+			}
 			// Recorded path first: authoritative, and the only way to reach a
 			// child whose JSONL lives in another checkout.
 			const path = recordedTranscriptPath(params.target, ctx) ?? findSessionFile(params.target);

@@ -105,6 +105,10 @@ When a user-spawned child finishes, its last assistant message is injected into 
 
 A settle that finds **no readable transcript** anywhere (no backend-reported session file, nothing recorded on the row, no id lookup in the child's workspace) books the run with its real final status, clears any stale `last_error`, arms the idle reaper, and warns `sub-session "<name>" settled with no readable transcript — its report was not delivered`. There is no report to deliver in that case, but the row must not stay `active` (the reaper never closes an `active` row) and the loss must be visible rather than silently swallowed.
 
+### Fresh loop rounds
+
+A loop started with `context=fresh` (or `loop.context = "fresh"`) runs each round in its own clean-context `loop_round` child session, created on demand when the round actually fires. These round sessions appear in `:PiSessions` (under their parent session, like other sub-session rows) and in `:PiSubView`, named `loop_round`, and can be opened in the read-only viewer or inspected for their transcript. They are loop rounds rather than Agent sub-agents: `list_subagents`, `read_subagent`, `dispatch_subagents` and `message_subagent` do not treat them as sub-agents and do not list or dispatch to them, and they never occupy `subagent.max_children`. The loop keeps the most recent `loop.keep_rounds` fresh-round manifest rows per loop (default `5`), while every round's session JSONL file stays on disk; closing a round session (or its RPC after settle) does not affect the parent session's loop, which is anchored to the parent. A round left `running` when the loop state is restored is marked `interrupted`. See [Usage → Context modes](usage.md#context-modes).
+
 ### Failed runs
 
 A child run can also end without finishing: the provider rejects the call (quota exhausted, invalid key, rate limit) or the network dies. pi persists that turn as an assistant message with `stopReason: "error"`, **no content**, and the reason in `errorMessage` — a shape that looks exactly like a finished turn to anything that only asks "is the last message from the assistant?". It is read as what it is:
