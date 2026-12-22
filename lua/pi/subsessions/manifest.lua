@@ -541,6 +541,23 @@ function M.save(manifest, cwd)
     return M.save_at(manifest, M.path(cwd))
 end
 
+--- Drop the in-memory copy of a workspace's manifest so the next `M.load`
+--- re-reads the file.
+---
+--- Every write in this module goes through `M.save_at`, which refreshes the cache,
+--- but the manifest file can also change *behind* it: another process writes its
+--- own rows, a caller restores a backup, a test rewrites a fixture. The resume
+--- path additionally keys a derived child-id set (and a decoded manifest inside
+--- `HistoryCache`) off the file's stat, so serving a stale in-memory manifest
+--- would report session ids that no longer are — or no longer are not — children.
+--- Callers therefore invalidate before consulting the file again.
+---@param cwd? string workspace cwd (default: Neovim's current cwd)
+function M.invalidate(cwd)
+    local path = M.path(cwd)
+    cache[path] = nil
+    decode_failed_paths[path] = nil
+end
+
 --- Sentinel for `M.patch`: a field set to this value is **deleted** from the
 --- entry. `pairs` skips `nil` values, so `{ last_error = nil }` cannot clear a
 --- field — this is how a successful run drops a previous failure reason.
