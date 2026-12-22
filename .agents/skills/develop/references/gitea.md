@@ -12,14 +12,22 @@ Gitea instance: `https://git.yuez.me`. Two identities are used, selected by how 
 
 - Account: `yuez <i@yuez.me>`; SSH key: `yuez@devbook`.
 - `gt` authenticates with the keyring token for `yuez` (`gt auth status` shows `yuez`).
+- `~/.gitconfig` keeps the human identity `yuez <i@yuez.me>` and is not modified; agent identity is injected only into agent process trees through wrappers / `agent-git-exec`, never sourced into interactive shells.
 - `~/.zshrc.local` sets only `GITEA_URL`; it no longer exports `GITEA_TOKEN`.
 
-### Coding agent (`pi`) — `pi-bot`
+### Coding agents — `pi-bot`
 
-Every standard launch path (pi2.nvim spawns `/home/yuez/.local/bin/pi-gitea-bot` via `cli.bin`; the standalone zsh `pi` function wraps it) injects an agent-only identity from `~/.config/pi/gitea-bot-env.sh`:
+All primary coding-agent entry points launch through the shared **fail-closed** helper `~/.local/bin/agent-git-exec` (environment loaded from `~/.config/pi/gitea-bot-env.sh`), which injects the agent-only identity into every agent process tree:
 
-- **Git commits:** author/committer `pi-bot <pi-bot@yuez.me>` via `GIT_AUTHOR_*` / `GIT_COMMITTER_*` and `~/.config/pi/gitea-bot.gitconfig` (`user.name` / `user.email`).
-- **Git SSH pushes/fetches:** `GIT_SSH_COMMAND` uses dedicated key `~/.ssh/id_ed25519_pi_bot` (authenticates as `pi-bot`); HTTPS to `git.yuez.me` uses helper `~/.local/bin/gitea-bot-credential` with the bot token.
+- **pi:** zsh `pi` function, pi2.nvim (`cli.bin`), i3 dropdown, and the bare `pi` wrapper (`~/.local/bin/pi`).
+- **opencode:** shell wrapper (`~/.local/bin/opencode`) and the explicit Neovim wrapper.
+- **dsh:** wrapper (`~/.local/bin/dsh`) and zsh function.
+- Cursor and `claude` are not included (and `claude` is currently not installed).
+
+The injected environment keeps `GIT_CONFIG_GLOBAL` (pointing at `~/.config/pi/gitea-bot.gitconfig`), `GIT_AUTHOR_NAME/EMAIL`, `GIT_COMMITTER_NAME/EMAIL`, and `GITEA_*`. It no longer sets `GIT_SSH_COMMAND`; the env file also unsets any inherited `GIT_SSH_COMMAND` / `GIT_SSH`.
+
+- **Git commits:** author/committer `pi-bot <pi-bot@yuez.me>` via env vars and `~/.config/pi/gitea-bot.gitconfig` (`user.name` / `user.email`).
+- **Git SSH pushes/fetches:** `~/.config/pi/gitea-bot.gitconfig` sets `core.sshCommand = ssh -F ~/.config/pi/gitea-bot.ssh_config`. That dedicated SSH config includes `~/.ssh/config` and overrides only `git.yuez.me` to use `~/.ssh/id_ed25519_pi_bot` with `IdentitiesOnly`; other hosts such as GitHub keep the human SSH configuration. HTTPS to `git.yuez.me` uses helper `~/.local/bin/gitea-bot-credential` with the bot token.
 - **Gitea API / `gt`:** `GITEA_TOKEN` (bot PAT, scopes `read:user,read:repository,write:issue`) plus `GITEA_INSTANCE_URL=https://git.yuez.me` makes `gt` act as `pi-bot` — non-admin, collaborator write **only** on `yuez/pi2.nvim`. In the agent environment, `gt auth status` shows an active environment-token row with blank username plus an inactive keyring row for `yuez`; all `gt` actions nevertheless use the env token (`gt api user` reports login `pi-bot`, non-admin), and issue create/comment/label/close appear as `pi-bot`.
 
 **Agent rules:** never override the git author/committer (no `--author`, `-c user.name=...`, etc.), never unset or override these environment variables, never use `curl`, and never print tokens.
@@ -43,7 +51,7 @@ export GITEA_INSTANCE_URL=https://git.yuez.me          # or keep using $GITEA_TO
 
 - `pi-bot` is a Gitea **Bot** account with email `pi-bot@yuez.me`.
 - **chezmoi-managed (encrypted):** token env file `~/.config/pi/gitea-bot.env` and SSH key `~/.ssh/id_ed25519_pi_bot`.
-- **chezmoi-managed:** `~/.config/pi/gitea-bot-env.sh`, `~/.config/pi/gitea-bot.gitconfig`, `~/.local/bin/pi-gitea-bot`, `~/.local/bin/gitea-bot-credential`, `~/.zsh/configs/98-pi.zsh`, and the `cli.bin` setting in `~/.config/nvim/lua/plugins/pi.lua`.
+- **chezmoi-managed:** `~/.config/pi/gitea-bot-env.sh`, `~/.config/pi/gitea-bot.gitconfig`, `~/.config/pi/gitea-bot.ssh_config`, `~/.local/bin/agent-git-exec`, `~/.local/bin/pi`, `~/.local/bin/opencode`, `~/.local/bin/dsh`, `~/.local/bin/pi-gitea-bot`, `~/.local/bin/gitea-bot-credential`, `~/.zsh/configs/98-pi.zsh`, `~/.zsh/configs/99-agent-git.zsh`, `~/.config/nvim/lua/plugins/pi.lua` (including its `cli.bin` setting), `~/.config/nvim/lua/plugins/opencode.lua`, and `~/.config/i3/scripts/pi-dropdown.sh`.
 - To grant the agent write access on a new repo, add `pi-bot` as a collaborator with write permission in Gitea (currently only `yuez/pi2.nvim`).
 
 ## Repo discovery
