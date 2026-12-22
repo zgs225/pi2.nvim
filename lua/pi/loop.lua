@@ -4534,4 +4534,12 @@ function M._tick(now_ms)
     end
 end
 
+-- Exported constants and parsers reused by prompt argument completion.
+M.MIN_INTERVAL_MS = MIN_INTERVAL_MS
+M.MAX_TTL_MS = MAX_TTL_MS
+M.DEFAULT_INTERVAL_MS = DEFAULT_INTERVAL_MS
+M.looks_duration_token = looks_duration_token
+M.parse_duration_token = parse_duration_token
+M.MANAGEMENT_COMMANDS = MANAGEMENT_COMMANDS
+
 return M
