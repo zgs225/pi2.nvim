@@ -5,6 +5,10 @@ local M = {}
 
 local Matcher = require("pi.completion")
 local Icons = require("pi.icons")
+local LoopArgs = require("pi.completion.loop_args")
+
+---@type { bufnr: integer, line: string, before: string, start_col: integer }?
+local last_arg_find = nil
 
 --- Popup abbreviation for a file item: the glyph (only when `completion.icons`
 --- is on), one space, then the display label without the glyph. `abbr`
@@ -36,13 +40,27 @@ local kind_letter = { file = "f", dir = "m" }
 ---@return integer|table[]
 function M.completefunc(findstart, base)
     if findstart == 1 then
+        last_arg_find = nil
         local line = vim.api.nvim_get_current_line()
         local col = vim.fn.col(".") - 1
-
-        -- Check for / at start of line (commands)
         local cursor_row = vim.fn.line(".")
+
+        -- Check for / at start of line (commands and /loop arguments)
         if cursor_row == 1 and line:byte(1) == 47 then -- /
-            return 0
+            local before = line:sub(1, col)
+            local completion = LoopArgs.complete(before)
+            if completion then
+                last_arg_find = {
+                    bufnr = vim.api.nvim_get_current_buf(),
+                    line = line,
+                    before = before,
+                    start_col = completion.start_col,
+                }
+                return completion.start_col
+            end
+            if not before:find("%s") then
+                return 0
+            end
         end
 
         -- Check for @ (mentions)
@@ -52,11 +70,42 @@ function M.completefunc(findstart, base)
             if byte == 64 then -- @
                 return col
             end
-            if byte == 32 then -- space
+            if line:sub(col + 1, col + 1):match("%s") then
                 return -3
             end
         end
         return -3
+    end
+
+    -- /loop argument completion
+    local pending = last_arg_find
+    last_arg_find = nil
+    if pending then
+        local ok_buf, current_buf = pcall(vim.api.nvim_get_current_buf)
+        local ok_line, current_line = pcall(vim.api.nvim_get_current_line)
+        if
+            ok_buf
+            and ok_line
+            and current_buf == pending.bufnr
+            and pending.before:sub(pending.start_col + 1) == base
+            and current_line:sub(1, pending.start_col) == pending.before:sub(1, pending.start_col)
+        then
+            local completion = LoopArgs.complete(pending.before)
+            if completion then
+                local items = {}
+                for _, item in ipairs(completion.items) do
+                    local is_value = item.kind == "value" or item.kind == "duration" or item.kind == "loop"
+                    items[#items + 1] = {
+                        word = item.insert,
+                        abbr = item.label,
+                        menu = "[Pi] loop",
+                        info = item.description,
+                        kind = is_value and "v" or "c",
+                    }
+                end
+                return items
+            end
+        end
     end
 
     -- /command completion

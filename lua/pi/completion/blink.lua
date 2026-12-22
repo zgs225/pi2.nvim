@@ -4,6 +4,8 @@
 local Matcher = require("pi.completion")
 local FilesCache = require("pi.cache.files")
 local Icons = require("pi.icons")
+local LoopArgs = require("pi.completion.loop_args")
+local Kinds = vim.lsp.protocol.CompletionItemKind
 
 --- Popup label and label detail for a file item: the glyph (only when
 --- `completion.icons` is on), one space, then the display label without the
@@ -67,7 +69,7 @@ local function find_trigger(line, col, trigger)
         if byte == trigger then
             return i
         end
-        if byte == 32 then -- space
+        if line:sub(i, i):match("%s") then
             return nil
         end
     end
@@ -100,6 +102,36 @@ end
 function source:get_completions(ctx, callback)
     local line = ctx.line
     local col = ctx.cursor[2]
+
+    -- /loop argument completion first (line 1 only), so `/loop\t` reaches it
+    if ctx.cursor[1] == 1 then
+        local completion = LoopArgs.complete(line:sub(1, col))
+        if completion then
+            local row = ctx.cursor[1] - 1
+            local items = {}
+            for idx, item in ipairs(completion.items) do
+                local is_value = item.kind == "value" or item.kind == "duration" or item.kind == "loop"
+                items[#items + 1] = {
+                    label = item.label,
+                    kind = is_value and Kinds.Value or Kinds.Keyword,
+                    insertText = item.insert,
+                    filterText = item.label,
+                    textEdit = {
+                        newText = item.insert,
+                        range = {
+                            start = { line = row, character = completion.start_col },
+                            ["end"] = { line = row, character = col },
+                        },
+                    },
+                    sortText = string.format("0%03d", idx) .. item.label,
+                    score_offset = 0,
+                    labelDetails = { description = item.description },
+                }
+            end
+            callback({ items = items, is_incomplete_forward = true, is_incomplete_backward = true })
+            return
+        end
+    end
 
     -- Try /command completion first — only at start of first line
     if ctx.cursor[1] == 1 then
