@@ -249,6 +249,8 @@ import { dirname, join } from "node:path";
 import type { Writable } from "node:stream";
 import { Type, type Static, type TSchema } from "typebox";
 
+import { parseLoopTitleTrigger } from "./title-core.ts";
+
 const CUSTOM_TYPE = "pi2_bg_task";
 const BACKGROUND_PREFIX = "&";
 
@@ -2010,6 +2012,11 @@ export default function bgTasks(pi: ExtensionAPI) {
 	// ------------------------------------------------------------------
 	pi.on("input", (event) => {
 		if (event.source === "extension") {
+			return undefined;
+		}
+		// A fresh-loop title trigger is an internal frontend signal, not user
+		// presence: it must not reset this wake budget or mark running tasks stale.
+		if (parseLoopTitleTrigger(event.text, event.source) !== null) {
 			return undefined;
 		}
 		lastUserAt = Date.now();

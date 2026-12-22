@@ -156,10 +156,15 @@ local function make_session(opts)
         summaries = {},
         summary_calls = 0,
         last_summary = nil,
+        rpc_sent = {},
     }
     session.rpc = {
         is_running = function()
             return session.rpc_running
+        end,
+        send = function(_, cmd)
+            session.rpc_sent[#session.rpc_sent + 1] = cmd
+            return true
         end,
     }
     if not session.no_chat then
@@ -3707,6 +3712,158 @@ describe("pi.loop", function()
                 assert.is_not_nil(Loop.stop(session, loop.id))
                 assert.are.equal(case.expected, trim_calls[#trim_calls].keep)
             end
+        end)
+
+        -- The parent of a fresh-context loop never completes a turn, so the
+        -- bundled title extension can only name it from the loop prompt, sent
+        -- as a private `prompt` RPC the extension consumes (`handled`).
+        describe("parent title trigger", function()
+            local TRIGGER_PREFIX = "__pi2_internal_loop_title__ "
+            local saved_title
+
+            before_each(function()
+                saved_title = vim.deepcopy(Config.options.title)
+            end)
+
+            after_each(function()
+                Config.options.title = saved_title
+            end)
+
+            local function title_prompts(session)
+                local out = {}
+                for _, cmd in ipairs(session.rpc_sent) do
+                    if cmd.type == "prompt" and type(cmd.message) == "string" then
+                        out[#out + 1] = cmd.message
+                    end
+                end
+                return out
+            end
+
+            it("requests one title from the resolved loop prompt when a fresh loop starts", function()
+                local notices = {}
+                local session = make_fresh_session(notices)
+                start_fresh(session, { prompt = "port the migration" })
+                local sent = title_prompts(session)
+                assert.are.equal(1, #sent)
+                assert.are.equal(TRIGGER_PREFIX .. "port the migration", sent[1])
+                -- Nothing else is sent: no prompt reaches the parent chat.
+                assert.are.equal(1, #session.rpc_sent)
+                assert.are.equal(0, #session.submissions)
+            end)
+
+            it("resolves the project default prompt before requesting a title", function()
+                write_file(test_cwd .. "/.pi/loop.md", "ship the release")
+                local notices = {}
+                local session = make_fresh_session(notices)
+                local loop = assert(Loop.start(session, { interval = "5m", context = "fresh" }))
+                assert.are.equal("ship the release", loop.prompt)
+                assert.are.equal("project", loop.prompt_source)
+                local sent = title_prompts(session)
+                assert.are.equal(1, #sent)
+                assert.are.equal(TRIGGER_PREFIX .. "ship the release", sent[1])
+            end)
+
+            it("does not request a title for a reuse loop", function()
+                local session = make_session()
+                assert(Loop.start(session, { prompt = "reuse work", interval = "5m", context = "reuse" }))
+                assert.are.equal(0, #title_prompts(session))
+                assert.are.equal(0, #session.rpc_sent)
+                assert.are.equal(1, #session.submissions)
+            end)
+
+            it("sends nothing when title generation is disabled", function()
+                Config.options.title.enabled = false
+                local notices = {}
+                local session = make_fresh_session(notices)
+                start_fresh(session, { prompt = "silent loop" })
+                assert.are.equal(0, #session.rpc_sent)
+                assert.are.equal(1, #spawn_calls)
+            end)
+
+            it("defers the title trigger until a busy parent session is idle", function()
+                local notices = {}
+                local session = make_fresh_session(notices)
+                session._detached_busy = true
+                start_fresh(session, { prompt = "busy loop" })
+                assert.are.equal(0, #title_prompts(session))
+                session._detached_busy = false
+                Loop.on_session_settled(session, {})
+                assert.is_true(vim.wait(1000, function()
+                    return #title_prompts(session) == 1
+                end, 5))
+                assert.are.equal(TRIGGER_PREFIX .. "busy loop", title_prompts(session)[1])
+            end)
+
+            it("is harmless without a live rpc and never notifies", function()
+                local notices = {}
+                local session = make_fresh_session(notices)
+                session.rpc_running = false
+                local loop = start_fresh(session, { prompt = "offline loop" })
+                assert.is_not_nil(loop.id)
+                assert.are.equal(0, #session.rpc_sent)
+                assert.are.equal(0, count_notifications("title", "error"))
+                assert.are.equal(0, count_notifications("title", "warn"))
+            end)
+
+            it("tolerates a session.rpc without send", function()
+                local notices = {}
+                local session = make_fresh_session(notices)
+                session.rpc = {
+                    is_running = function()
+                        return true
+                    end,
+                }
+                local loop = start_fresh(session, { prompt = "no sender" })
+                assert.is_not_nil(loop.id)
+                assert.are.equal(1, #spawn_calls)
+            end)
+
+            it("requests one title when fresh loops are restored from persistence", function()
+                Loop._set_wall_clock(function()
+                    return WALL0
+                end)
+                local notices = {}
+                local session = make_fresh_session(notices)
+                local record = {
+                    version = 1,
+                    loops = {
+                        ["abc00001"] = {
+                            id = "abc00001",
+                            prompt = "restored fresh prompt",
+                            prompt_source = "literal",
+                            context = "fresh",
+                            interval_ms = 300000,
+                            created_at = WALL0 - 10000,
+                            expires_at = WALL0 + DAY_MS,
+                            iterations = 0,
+                            state = "waiting",
+                            next_due_at = WALL0 + 60000,
+                        },
+                        ["abc00002"] = {
+                            id = "abc00002",
+                            prompt = "restored reuse prompt",
+                            prompt_source = "literal",
+                            context = "reuse",
+                            interval_ms = 300000,
+                            created_at = WALL0 - 10000,
+                            expires_at = WALL0 + DAY_MS,
+                            iterations = 0,
+                            state = "waiting",
+                            next_due_at = WALL0 + 120000,
+                        },
+                    },
+                }
+                local restored, dropped, err = Loop.restore(session, record, nil)
+                assert.is_nil(err)
+                assert.are.equal(2, restored)
+                assert.are.equal(0, dropped)
+                assert.are.equal(0, #title_prompts(session), "restore must not send synchronously")
+                assert.is_true(vim.wait(1000, function()
+                    return #title_prompts(session) == 1
+                end, 5))
+                -- ONE request for the whole record, from the fresh loop only.
+                assert.are.equal(TRIGGER_PREFIX .. "restored fresh prompt", title_prompts(session)[1])
+            end)
         end)
     end)
 end)

@@ -126,6 +126,10 @@ local function find_win_buf(ft)
 end
 
 local ok_body, err = pcall(function()
+    -- Headless defaults to 80 columns (a 16-column panel, i.e. the compact
+    -- fallback). Use a normal wide terminal so the default 0.2 panel width is
+    -- ~42 columns and the fresh row must keep its id and prompt.
+    vim.o.columns = 210
     require("pi").show({ layout = "side", cwd = project_dir })
     wait_until(function()
         return find_buf("pi-chat-prompt") ~= nil and find_buf("pi-chat-history") ~= nil
@@ -350,7 +354,21 @@ local ok_body, err = pcall(function()
     local first_prompt = first.prompts[1]
 
     check("parent chat received no prompt command", parent_chat_prompts == 0, "got=" .. parent_chat_prompts)
-    check("parent RPC received no prompt command", #parent_rpc_prompts == 0, "got=" .. #parent_rpc_prompts)
+    local title_trigger = "__pi2_internal_loop_title__ " .. task
+    local unexpected_parent_prompts = {}
+    local title_triggers = 0
+    for _, message in ipairs(parent_rpc_prompts) do
+        if message == title_trigger then
+            title_triggers = title_triggers + 1
+        else
+            unexpected_parent_prompts[#unexpected_parent_prompts + 1] = message
+        end
+    end
+    check(
+        "parent RPC received only the private title trigger",
+        #unexpected_parent_prompts == 0 and title_triggers == 1,
+        string.format("triggers=%d unexpected=%d", title_triggers, #unexpected_parent_prompts)
+    )
     check(
         "parent history gained the UI-only started notice",
         wait_until(function()
@@ -425,16 +443,47 @@ local ok_body, err = pcall(function()
             return false
         end)
     )
+    local panel_win = Loops.win(tab)
+    local panel_width = panel_win and vim.api.nvim_win_get_width(panel_win) or 0
+    local formatted_real = panel_row and panel_width > 0 and Loops.format_line(panel_row, 0, panel_width, clock) or ""
+    check(
+        "panel row keeps id and prompt at real panel width",
+        panel_width >= 40
+            and formatted_real:find(id, 1, true) ~= nil
+            and formatted_real:find("fresh round", 1, true) ~= nil,
+        ("width=%d line=%s"):format(panel_width, formatted_real)
+    )
+    local rendered_real = ""
+    if panel_win then
+        local panel_buf = vim.api.nvim_win_get_buf(panel_win)
+        local row_index
+        for i, row in ipairs(Loops._rows(tab)) do
+            if row.loop and row.loop.id == id then
+                row_index = i
+                break
+            end
+        end
+        if row_index then
+            local lnum = Loops._header_lines() + row_index - 1
+            rendered_real = vim.api.nvim_buf_get_lines(panel_buf, lnum, lnum + 1, false)[1] or ""
+        end
+    end
+    check(
+        "rendered panel row contains id and prompt at real width",
+        rendered_real:find(id, 1, true) ~= nil and rendered_real:find("fresh round", 1, true) ~= nil,
+        ("width=%d line=%s"):format(panel_width, rendered_real)
+    )
     local formatted = panel_row and Loops.format_line(panel_row, 0, 160, clock) or ""
     check(
-        "panel row shows context=fresh, round=running, short round_id",
-        formatted:find("context=fresh", 1, true) ~= nil
+        "panel row shows id, prompt and context=fresh/round/round_id at wide width",
+        formatted:find(id, 1, true) ~= nil
+            and formatted:find("fresh round", 1, true) ~= nil
+            and formatted:find("context=fresh", 1, true) ~= nil
             and formatted:find("round=running", 1, true) ~= nil
             and formatted:find("round_id=" .. first.id:sub(1, 8), 1, true) ~= nil,
         formatted
     )
     local prev_win = vim.api.nvim_get_current_win()
-    local panel_win = Loops.win(tab)
     if panel_win then
         vim.api.nvim_set_current_win(panel_win)
         vim.api.nvim_win_set_cursor(panel_win, { Loops._header_lines() + 1, 0 })

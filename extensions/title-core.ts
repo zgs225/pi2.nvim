@@ -36,6 +36,42 @@ export interface TitleConfig {
 /** `first` = draft after turn 0, `refine` = settle once, `regenerate` = user asked. */
 export type PromptMode = "first" | "refine" | "regenerate";
 
+/**
+ * Prefix of the private RPC prompt pi2.nvim's loop module sends so a
+ * fresh-context loop's *parent* session can be named.
+ *
+ * Why it exists: in fresh mode every round runs in a child session
+ * (`pi.subsessions.spawn_round`), so the parent never gets a `turn_end` or an
+ * `agent_settled` and the T1/T2 phases never fire — :PiSessions would show
+ * `(unnamed)` for the whole loop. The loop prompt is the session's request, so
+ * it travels here as a synthetic `prompt` RPC command that `title.ts`'s `input`
+ * handler always consumes (`{ action: "handled" }`): it never becomes a user
+ * message and never starts a run.
+ *
+ * Must stay byte-identical to `TITLE_TRIGGER_PREFIX` in `lua/pi/loop.lua`. The
+ * double-underscore prefix is deliberately not a slash command (pi would route
+ * that to an extension command) and not something a user types by accident.
+ */
+export const LOOP_TITLE_TRIGGER_PREFIX = "__pi2_internal_loop_title__ ";
+
+/**
+ * Payload of a loop-title trigger, or `null` when this input is not one.
+ *
+ * Two gates keep a real prompt safe: only the RPC source can be a trigger (a
+ * user typing the prefix, or another extension sending it through
+ * `sendUserMessage`, stays an ordinary message), and the payload must be
+ * non-empty after trimming (there is nothing to name otherwise). The returned
+ * payload is trimmed, so the caller can hand it straight to
+ * `stripUserPreamble`/`buildBasis`.
+ */
+export function parseLoopTitleTrigger(text: unknown, source: unknown): string | null {
+	if (source !== "rpc") return null;
+	if (typeof text !== "string") return null;
+	if (!text.startsWith(LOOP_TITLE_TRIGGER_PREFIX)) return null;
+	const payload = text.slice(LOOP_TITLE_TRIGGER_PREFIX.length).trim();
+	return payload === "" ? null : payload;
+}
+
 /** What one code point costs in display columns. */
 function charWidth(code: number): number {
 	// Zero-width: combining marks and the format/joiner block. Counting them as
