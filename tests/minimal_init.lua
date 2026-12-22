@@ -44,3 +44,8 @@ end
 -- into the user's real pi data dir (specs that construct a Chat fall back to
 -- the process cwd and would otherwise persist to stdpath("data")).
 require("pi.prompt_history")._set_base_dir(vim.fn.tempname())
+
+-- Same guard for the session-metadata cache (`History.list`): its default lives
+-- in `stdpath("cache")/pi/session-history`, so without this every spec would
+-- write cache files for its temp workspaces into the user's real cache.
+require("pi.sessions.history_cache")._set_base_dir(vim.fn.tempname())

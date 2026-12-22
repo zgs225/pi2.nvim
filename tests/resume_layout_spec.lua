@@ -304,6 +304,50 @@ describe("pi resume layout", function()
         assert.are.same({ "2025-06-01  hello there", "2025-06-02  (empty)" }, summary(rows))
     end)
 
+    it("renders … for a header-only pending session and keeps (empty) once filled", function()
+        local pending = {
+            path = "/sessions/pending.jsonl",
+            timestamp = "2025-06-03T10:00:00.000Z",
+            modified = 30,
+            first_message = "",
+            _pending = true,
+        }
+        assert.equals("2025-06-03  …", Layout.format_session(pending))
+        -- Once the fill lands (`_pending = nil`), the historical placeholder
+        -- returns for a truly empty transcript.
+        pending._pending = nil
+        assert.equals("2025-06-03  (empty)", Layout.format_session(pending))
+
+        local empty = {
+            path = "/sessions/empty.jsonl",
+            timestamp = "2025-06-03T10:00:00.000Z",
+            modified = 20,
+            first_message = "",
+        }
+        local loading = {
+            file = "/sessions/pending.jsonl",
+            session = {
+                path = "/sessions/pending.jsonl",
+                timestamp = "2025-06-03T10:00:00.000Z",
+                modified = 30,
+                first_message = "",
+                _pending = true,
+            },
+        }
+        local empty_item = { file = "/sessions/empty.jsonl", session = empty }
+        local items = { loading, empty_item }
+
+        -- While loading, a query does not accidentally match `(empty)`.
+        assert.are.same(
+            { "2025-06-03  (empty)" },
+            summary(Layout.rows(items, { repo_name = "pi2.nvim", query = "(empty)" }))
+        )
+        assert.are.same(
+            { "2025-06-03  …", "2025-06-03  (empty)" },
+            summary(Layout.rows(items, { repo_name = "pi2.nvim" }))
+        )
+    end)
+
     it("keeps a title for a partition the query narrows to, and drops empty ones", function()
         local items = mixed_items()
 

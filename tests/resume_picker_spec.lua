@@ -12,10 +12,15 @@
 -- responses — no real pi process, no real telescope (a fake module tree is
 -- injected into package.loaded for the telescope-branch specs).
 
+-- Hermetic agent dir (G17), before any pi module require.
+local isolate_env = require("isolate_env")
+local iso = isolate_env.setup()
+
 local Config = require("pi.config")
 local Rpc = require("pi.rpc")
 local Sessions = require("pi.sessions.manager")
 local History = require("pi.sessions.history")
+local HistoryCache = require("pi.sessions.history_cache")
 local Worktree = require("pi.worktree")
 local Pi = require("pi")
 
@@ -30,6 +35,7 @@ local fake_sessions_list
 
 local real_rpc = { start = Rpc.start, stop = Rpc.stop, send = Rpc.send }
 local real_history_list = History.list
+local real_history_list_fast = History.list_fast
 local real_notify = vim.notify
 local real_select = vim.ui.select
 -- The resume picker's partition titles come from `Worktree.detect` and its
@@ -175,11 +181,13 @@ local function restore_stub(first_tab)
     Rpc.stop = real_rpc.stop
     Rpc.send = real_rpc.send
     History.list = real_history_list
+    History.list_fast = real_history_list_fast
     vim.notify = real_notify
     vim.ui.select = real_select
     Worktree.detect = real_worktree.detect
     Worktree.list = real_worktree.list
     Worktree.snapshot_worktrees = real_worktree.snapshot_worktrees
+    isolate_env.check(iso)
 end
 
 --- Wait until fn() is truthy; fail the spec with `what` otherwise.
@@ -347,6 +355,12 @@ describe("pi resume picker", function()
                         first_message = "",
                     },
                 }
+        end
+        -- `collect_resume_sessions` reads through `list_fast`; mirror the
+        -- per-test `History.list` stub (and restore the real one in
+        -- `restore_stub`) so every resume spec keeps driving the same rows.
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
         end
         fake_sessions_list = nil
         first_tab = vim.api.nvim_get_current_tabpage()
@@ -1017,9 +1031,9 @@ describe("pi resume picker", function()
 
     it("excludes sub-sessions registered in the manifest", function()
         local Manifest = require("pi.subsessions.manifest")
-        local orig_is_child = Manifest.is_child_session
-        Manifest.is_child_session = function(id)
-            return id == "child-session-id"
+        local orig_load = Manifest.load
+        Manifest.load = function()
+            return { ["child-session-id"] = { parent_id = "parent-session-id" } }
         end
 
         History.list = function()
@@ -1043,7 +1057,7 @@ describe("pi resume picker", function()
 
         Sessions.resume_session()
         local call = last_select_call("pi-resume-session")
-        Manifest.is_child_session = orig_is_child
+        Manifest.load = orig_load
 
         assert.equals(1, #call.items)
         assert.equals("parent-session-id", call.items[1].item.session.id)
@@ -1097,7 +1111,8 @@ end)
 -- those live in `tests/resume_layout_spec.lua`.
 describe("pi resume picker cross-checkout collection", function()
     local Manifest = require("pi.subsessions.manifest")
-    local real_is_child = Manifest.is_child_session
+    local real_load = Manifest.load
+    local real_path = Manifest.path
 
     local dir
     local ext
@@ -1198,10 +1213,14 @@ describe("pi resume picker cross-checkout collection", function()
         History.list = function()
             return { session(dir .. "/main.jsonl", "main", 100, "main work") }
         end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
+        end
     end)
 
     after_each(function()
-        Manifest.is_child_session = real_is_child
+        Manifest.load = real_load
+        Manifest.path = real_path
         pcall(vim.fn.delete, dir, "rf")
         remove_fake_telescope()
         restore_stub(first_tab)
@@ -1233,8 +1252,11 @@ describe("pi resume picker cross-checkout collection", function()
             end
             return { session(dir .. "/main.jsonl", "main", 100, "main work") }
         end
-        Manifest.is_child_session = function(id)
-            return id == "kid"
+        Manifest.load = function(cwd)
+            if cwd == ext then
+                return { kid = { parent_id = "parent" } }
+            end
+            return {}
         end
 
         Sessions.resume_session()
@@ -1267,8 +1289,11 @@ describe("pi resume picker cross-checkout collection", function()
             end
             return { session(dir .. "/main.jsonl", "main", 100, "main work") }
         end
-        Manifest.is_child_session = function(id)
-            return id == "k"
+        Manifest.load = function(cwd)
+            if cwd == recovered_child then
+                return { k = { parent_id = "parent" } }
+            end
+            return {}
         end
 
         Sessions.resume_session()
@@ -1299,8 +1324,11 @@ describe("pi resume picker cross-checkout collection", function()
             end
             return { session(dir .. "/main.jsonl", "main", 100, "main work") }
         end
-        Manifest.is_child_session = function(id, cwd)
-            return id == "kid" and cwd == dir
+        Manifest.load = function(cwd)
+            if cwd == dir then
+                return { kid = { parent_id = "parent" } }
+            end
+            return {}
         end
 
         Sessions.resume_session()
@@ -1321,5 +1349,66 @@ describe("pi resume picker cross-checkout collection", function()
         local titles, sessions = collect_rows()
         assert.same({}, titles)
         assert.same({ "2025-06-01  main work" }, sessions)
+    end)
+
+    it("caches the manifest child set and re-reads only when the manifest changes", function()
+        local manifest_file = vim.fn.tempname() .. "-manifest.json"
+        local function write_manifest(entries)
+            local file = assert(io.open(manifest_file, "w"))
+            file:write(vim.json.encode(entries))
+            file:close()
+        end
+        write_manifest({ ["child-1"] = { parent_id = "parent-1" } })
+        HistoryCache._reset()
+
+        -- One workspace's manifest scope: no extra checkouts to query.
+        Worktree.detect = function()
+            return { kind = "main", path = dir, repo_root = dir, common_dir = dir .. "/.git" }
+        end
+        Worktree.list = function(_, cb)
+            cb({}, nil)
+        end
+        Worktree.snapshot_worktrees = function()
+            return {}
+        end
+        History.list = function()
+            return {
+                session(dir .. "/main.jsonl", "main", 100, "main work"),
+                session(dir .. "/child-1.jsonl", "child-1", 200, "child one"),
+                session(dir .. "/child-2.jsonl", "child-2", 300, "child two"),
+            }
+        end
+        Manifest.path = function()
+            return manifest_file
+        end
+        local load_calls = 0
+        Manifest.load = function(cwd)
+            load_calls = load_calls + 1
+            return real_load(cwd)
+        end
+
+        Sessions.resume_session()
+        assert.equals(1, load_calls)
+        local _, first = collect_rows()
+        assert.same({ "2025-06-01  main work", "2025-06-01  child two" }, first)
+
+        -- Unchanged manifest: the validated child set serves the picker from cache.
+        Sessions.resume_session()
+        assert.equals(1, load_calls)
+        local _, second = collect_rows()
+        assert.same({ "2025-06-01  main work", "2025-06-01  child two" }, second)
+
+        -- Rewriting changes the stat fingerprint; the cache misses, invalidates
+        -- the in-memory manifest and reads the new child row.
+        write_manifest({
+            ["child-1"] = { parent_id = "parent-1" },
+            ["child-2"] = { parent_id = "parent-1" },
+        })
+        Sessions.resume_session()
+        assert.equals(2, load_calls)
+        local _, third = collect_rows()
+        assert.same({ "2025-06-01  main work" }, third)
+
+        pcall(vim.fn.delete, manifest_file)
     end)
 end)

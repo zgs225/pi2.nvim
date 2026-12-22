@@ -60,11 +60,14 @@ local WORKTREE_ICON = "󰙅 "
 local DEFAULT_THRESHOLD = 2
 
 --- Row text for one session: `<date>  <name|first message|(empty)>`.
+--- A header-only `_pending` session renders a single ellipsis until the
+--- background metadata fill lands, instead of claiming it is empty.
 ---@param session pi.ResumeSessionInfo
 ---@return string
 function M.format_session(session)
     local date = session.timestamp:match("^(%d%d%d%d%-%d%d%-%d%d)") or session.timestamp
-    local label = session.name or (session.first_message ~= "" and session.first_message or "(empty)")
+    local label = session.name
+        or (session.first_message ~= "" and session.first_message or (session._pending and "…" or "(empty)"))
     return date .. "  " .. label
 end
 
@@ -248,7 +251,9 @@ local function name_tier(name, needle)
 end
 
 --- Search label of a session: non-empty name, else non-empty first message,
---- else `(empty)`. The date prefix of the rendered row is not searched.
+--- else `(empty)`. A header-only `_pending` session uses `…` while loading, so
+--- a query does not match `(empty)` before the fill lands. The date prefix of
+--- the rendered row is not searched.
 ---@param session pi.ResumeSessionInfo
 ---@return string
 local function session_label(session)
@@ -257,6 +262,9 @@ local function session_label(session)
     end
     if type(session.first_message) == "string" and session.first_message ~= "" then
         return session.first_message
+    end
+    if session._pending then
+        return "…"
     end
     return "(empty)"
 end

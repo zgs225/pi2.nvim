@@ -163,6 +163,7 @@ local ok, err = pcall(function()
     local parent_path = "/tmp/pi-sessions-e2e-parent.jsonl"
     local child_path = "/tmp/pi-sessions-e2e-child.jsonl"
     local orig_list = History.list
+    local orig_list_fast = History.list_fast
     History.list = function()
         return {
             {
@@ -182,6 +183,9 @@ local ok, err = pcall(function()
                 modified = 3,
             },
         }
+    end
+    History.list_fast = function(cwd)
+        return History.list(cwd), {}
     end
     Manifest.upsert(
         "child-resume-id",
@@ -210,6 +214,7 @@ local ok, err = pcall(function()
         return captured_items ~= nil
     end, 20)
     History.list = orig_list
+    History.list_fast = orig_list_fast
     vim.ui.select = orig_select
 
     assert(opened and type(captured_items) == "table", "resume_session should open picker")
