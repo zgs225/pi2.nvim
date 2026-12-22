@@ -13,6 +13,7 @@ local Sidebar = require("pi.ui.sidebar")
 -- lazy-requires both, but specs should never reach the real implementations).
 local saved_manager = package.loaded["pi.sessions.manager"]
 local saved_loop = package.loaded["pi.loop"]
+local saved_form = package.loaded["pi.ui.loop_form"]
 local sessions_by_tab = {}
 local manager_stub = {
     get_for_tab = function(tab)
@@ -21,17 +22,25 @@ local manager_stub = {
 }
 local loops_by_session = {}
 local api_calls = {}
+local form_calls = {}
 local core_stub = {}
 local now = 0
 
 local function install_stubs()
     package.loaded["pi.sessions.manager"] = manager_stub
     package.loaded["pi.loop"] = core_stub
+    package.loaded["pi.ui.loop_form"] = {
+        open = function(opts)
+            form_calls[#form_calls + 1] = opts
+            return true
+        end,
+    }
 end
 
 local function restore_stubs()
     package.loaded["pi.sessions.manager"] = saved_manager
     package.loaded["pi.loop"] = saved_loop
+    package.loaded["pi.ui.loop_form"] = saved_form
 end
 
 local function find_loop(session, id)
@@ -95,6 +104,7 @@ local EXPECTED_HELP = {
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
+    { "n", "New loop (interactive form)" },
     { "p", "Preview loop details (read-only float)" },
     { "x", "Stop the loop under the cursor (current round continues)" },
     { "R", "Refresh the list" },
@@ -270,6 +280,7 @@ describe("loops panel", function()
         sessions_by_tab = { [tab] = session }
         loops_by_session = {}
         api_calls = {}
+        form_calls = {}
         chat_calls = session._calls
     end)
 
@@ -331,7 +342,7 @@ describe("loops panel", function()
             assert.equals("  Loops", panel_lines()[2])
             local text = panel_text()
             assert.is_truthy(text:find("no active loops", 1, true))
-            assert.is_truthy(text:find("start one with /loop", 1, true))
+            assert.is_truthy(text:find("start one with /loop or n", 1, true))
             assert.is_truthy(text:find("? help · q close", 1, true))
         end)
 
@@ -761,6 +772,7 @@ describe("loops panel", function()
                 i = "Return to chat and type at the prompt's end",
                 ["<Space>"] = "Pause / resume the loop under the cursor",
                 e = "Run the loop under the cursor once now",
+                n = "New loop (interactive form)",
                 p = "Preview loop details (read-only float)",
                 x = "Stop the loop under the cursor (current round continues)",
                 R = "Refresh the list",
@@ -839,6 +851,28 @@ describe("loops panel", function()
             assert.equals("run_now", api_calls[1].name)
             assert.equals(session, api_calls[1].session)
             assert.equals("loop0002", api_calls[1].id)
+        end)
+
+        it("n opens the interactive form for the tab's session and keeps the panel open", function()
+            Panel.open()
+            press("n")
+            assert.equals(1, #form_calls)
+            assert.equals(session, form_calls[1].session)
+            assert.is_not_nil(panel_win(), "the panel stays open")
+        end)
+
+        it("n warns and does not open the form when the tab has no session", function()
+            sessions_by_tab = {}
+            Panel.open()
+            local notified = {}
+            vim.notify = function(msg, level)
+                notified[#notified + 1] = { msg = msg, level = level }
+            end
+            press("n")
+            assert.equals(0, #form_calls)
+            assert.equals(1, #notified)
+            assert.equals(vim.log.levels.WARN, notified[1].level)
+            assert.is_truthy(notified[1].msg:find("No active session", 1, true))
         end)
 
         it("x confirms before stopping and notes the running round continues", function()

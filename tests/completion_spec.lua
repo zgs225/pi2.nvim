@@ -402,7 +402,7 @@ describe("completion matcher", function()
                 },
                 {
                     name = "loop",
-                    description = "Repeat a prompt on an interval, cron or self-paced schedule",
+                    description = "Start a timed loop (opens a form without arguments)",
                     source = "local",
                 },
             }, CommandsCache.match(""))
@@ -478,7 +478,7 @@ describe(":PiLoop command completion", function()
 
     it("keeps subcommand completion working", function()
         assert.same(
-            { "start", "list", "status", "pause", "resume", "run", "stop" },
+            { "start", "form", "list", "status", "pause", "resume", "run", "stop" },
             vim.fn.getcompletion("PiLoop ", "cmdline")
         )
         assert.same({ "start", "status", "stop" }, vim.fn.getcompletion("PiLoop st", "cmdline"))

@@ -277,7 +277,7 @@ describe("completion popup items", function()
                     textEdit = text_edit_for("/loo", "/", "/loop"),
                     sortText = "0loop",
                     score_offset = 0,
-                    labelDetails = { description = "Repeat a prompt on an interval, cron or self-paced schedule" },
+                    labelDetails = { description = "Start a timed loop (opens a form without arguments)" },
                 },
             }, blink("/loo"))
         end)
@@ -289,7 +289,7 @@ describe("completion popup items", function()
                 tree = "Open the session tree navigator",
                 fork = "Fork a new session from a past user message",
                 clone = "Clone the current branch into a new session",
-                loop = "Repeat a prompt on an interval, cron or self-paced schedule",
+                loop = "Start a timed loop (opens a form without arguments)",
             }
             for name, description in pairs(expected) do
                 local text = "/" .. name
@@ -464,7 +464,7 @@ describe("completion popup items", function()
                     word = "/loop",
                     kind = "c",
                     menu = "[Pi]",
-                    info = "local: Repeat a prompt on an interval, cron or self-paced schedule",
+                    info = "local: Start a timed loop (opens a form without arguments)",
                 },
             }, items)
         end)
@@ -476,7 +476,7 @@ describe("completion popup items", function()
                 tree = "Open the session tree navigator",
                 fork = "Fork a new session from a past user message",
                 clone = "Clone the current branch into a new session",
-                loop = "Repeat a prompt on an interval, cron or self-paced schedule",
+                loop = "Start a timed loop (opens a form without arguments)",
             }
             for name, description in pairs(expected) do
                 local text = "/" .. name

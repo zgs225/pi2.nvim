@@ -152,7 +152,7 @@ local EMPTY_NO_SESSION = {
 ---@type pi.PanelEmpty
 local EMPTY_NO_LOOPS = {
     headline = "no active loops",
-    detail = "start one with /loop",
+    detail = "start one with /loop or n",
     hint = EMPTY_HINT,
 }
 
@@ -756,6 +756,7 @@ local HELP_ENTRIES = {
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
+    { "n", "New loop (interactive form)" },
     { "p", "Preview loop details (read-only float)" },
     { "x", "Stop the loop under the cursor (current round continues)" },
     { "R", "Refresh the list" },
@@ -1215,6 +1216,16 @@ local function stop_under_cursor()
     end
 end
 
+--- Open the interactive Loop Builder form for the current tab's session.
+local function new_loop_form()
+    local session = current_session()
+    if not session then
+        notify("warn", "No active session")
+        return
+    end
+    require("pi.ui.loop_form").open({ session = session })
+end
+
 -- Buffer & windows ------------------------------------------------------------
 
 --- Toggle `target`'s modifiable flag around `fn`, always restoring the
@@ -1276,6 +1287,7 @@ local function ensure_buf()
     map("e", function()
         run_action_under_cursor("run_now")
     end, "Run the loop under the cursor once now")
+    map("n", new_loop_form, "New loop (interactive form)")
     map("p", function()
         toggle_preview(vim.api.nvim_get_current_win())
     end, "Preview loop details (read-only float)")

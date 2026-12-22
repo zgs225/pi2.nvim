@@ -3455,21 +3455,14 @@ function M.parse_start_args(text)
     return opts, nil
 end
 
---- Start a loop in a session.
----@param session pi.Session
+--- Validate and normalize start options for live form validation and `M.start`.
 ---@param opts table
----@return pi.Loop|nil, string|nil
-function M.start(session, opts)
-    if session == nil then
-        return nil, "No active session"
-    end
+---@return table|nil, string|nil
+function M.validate_start_opts(opts)
     if type(opts) ~= "table" then
         return nil, "start options table is required"
     end
     local prompt = nil
-    local prompt_source = nil
-    local prompt_path = nil
-    local prompt_truncated = nil
     if opts.prompt ~= nil then
         if type(opts.prompt) ~= "string" then
             return nil, "prompt must be a string"
@@ -3479,7 +3472,6 @@ function M.start(session, opts)
         if prompt_err then
             return nil, prompt_err
         end
-        prompt_source = "literal"
     end
     local pace = "fixed"
     if opts.pace ~= nil then
@@ -3632,6 +3624,49 @@ function M.start(session, opts)
         end
         until_marker = opts.until_marker
     end
+    return {
+        prompt = prompt,
+        interval_ms = interval_ms,
+        pace = pace,
+        context = context,
+        cron = cron_expr,
+        tz = cron_tz,
+        max_iterations = max_iterations,
+        expires_in_ms = expires_in_ms,
+        until_marker = until_marker,
+        warnings = warnings,
+    }
+end
+
+--- Start a loop in a session.
+---@param session pi.Session
+---@param opts table
+---@return pi.Loop|nil, string|nil
+function M.start(session, opts)
+    if session == nil then
+        return nil, "No active session"
+    end
+    local normalized, validation_err = M.validate_start_opts(opts)
+    if not normalized then
+        return nil, validation_err
+    end
+    local prompt = normalized.prompt
+    local prompt_source = nil
+    local prompt_path = nil
+    local prompt_truncated = nil
+    if prompt ~= nil then
+        prompt_source = "literal"
+    end
+    local pace = normalized.pace
+    local context = normalized.context
+    local interval_ms = normalized.interval_ms
+    local cron_expr = normalized.cron
+    local cron_tz = normalized.tz
+    local max_iterations = normalized.max_iterations
+    local expires_in_ms = normalized.expires_in_ms
+    local until_marker = normalized.until_marker
+    local warnings = normalized.warnings
+    local is_cron = cron_expr ~= nil
     local existing = get_state(session)
     local active_count = 0
     if existing then

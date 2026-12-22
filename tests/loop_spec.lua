@@ -714,6 +714,223 @@ describe("pi.loop", function()
         end)
     end)
 
+    describe("validate_start_opts", function()
+        local saved_loop_cfg
+
+        local function expect_err(opts, expected)
+            local normalized, err = Loop.validate_start_opts(opts)
+            assert.is_nil(normalized)
+            if expected then
+                assert.are.equal(expected, err)
+            else
+                assert.is_truthy(err)
+            end
+        end
+
+        before_each(function()
+            saved_loop_cfg = vim.deepcopy(Config.options.loop)
+        end)
+
+        after_each(function()
+            Config.options.loop = saved_loop_cfg
+        end)
+
+        it("normalizes interval defaults, strings, numbers and clamps short values", function()
+            local defaults = assert(Loop.validate_start_opts({}))
+            assert.are.equal(600000, defaults.interval_ms)
+            assert.is_nil(defaults.prompt)
+            assert.is_nil(defaults.cron)
+            assert.is_nil(defaults.tz)
+            assert.are.equal("fixed", defaults.pace)
+            assert.are.equal("reuse", defaults.context)
+            assert.is_nil(defaults.max_iterations)
+            assert.are.equal(30 * DAY_MS, defaults.expires_in_ms)
+            assert.is_nil(defaults.until_marker)
+            assert.are.same({}, defaults.warnings)
+
+            Config.options.loop.default_interval_ms = 120000
+            local custom = assert(Loop.validate_start_opts({}))
+            assert.are.equal(120000, custom.interval_ms)
+
+            local str = assert(Loop.validate_start_opts({ interval = "5m" }))
+            assert.are.equal(300000, str.interval_ms)
+            assert.are.same({}, str.warnings)
+
+            local num = assert(Loop.validate_start_opts({ interval = 90000 }))
+            assert.are.equal(90000, num.interval_ms)
+
+            local ms_opt = assert(Loop.validate_start_opts({ interval_ms = 120000 }))
+            assert.are.equal(120000, ms_opt.interval_ms)
+
+            local short = assert(Loop.validate_start_opts({ interval = "30s" }))
+            assert.are.equal(MIN_MS, short.interval_ms)
+            assert.are.same({ "interval is below the 1m minimum; clamping to 1m" }, short.warnings)
+
+            local short_ms = assert(Loop.validate_start_opts({ interval_ms = 1000 }))
+            assert.are.equal(MIN_MS, short_ms.interval_ms)
+            assert.are.same({ "interval is below the 1m minimum; clamping to 1m" }, short_ms.warnings)
+
+            expect_err({ interval = "bad" }, "invalid interval: invalid duration 'bad'")
+            expect_err({ interval = "-5m" }, "invalid interval: duration must be positive")
+            expect_err({ interval = true }, "interval must be a duration string or number of milliseconds")
+            expect_err({ interval = -1 }, "interval must be a positive number of milliseconds")
+            expect_err({ interval_ms = 0 }, "interval_ms must be a positive number of milliseconds")
+            expect_err({ interval_ms = "5m" }, "interval_ms must be a positive number of milliseconds")
+        end)
+
+        it("normalizes cron and at expressions and rejects conflicts", function()
+            local cron = assert(Loop.validate_start_opts({ cron = "0 9 * * 1-5" }))
+            assert.are.equal("0 9 * * 1,2,3,4,5", cron.cron)
+            assert.is_nil(cron.interval_ms)
+            assert.is_nil(cron.tz)
+
+            local at = assert(Loop.validate_start_opts({ at = "09:05" }))
+            assert.are.equal("5 9 * * *", at.cron)
+            assert.is_nil(at.interval_ms)
+
+            expect_err({ cron = "0 9 * * *", at = "09:00" }, "cron and at cannot be combined")
+            expect_err({ cron = "0 9 * * *", interval = "5m" }, "cron/at cannot be combined with an interval")
+            expect_err({ at = "09:00", interval_ms = 300000 }, "cron/at cannot be combined with an interval")
+            expect_err({ cron = "0 9 * * *", pace = "auto" }, "pace=auto cannot be combined with cron or at")
+            expect_err({ at = "09:00", pace = "auto" }, "pace=auto cannot be combined with cron or at")
+            expect_err({ tz = "UTC" }, "tz requires cron or at")
+            expect_err({ tz = "local", interval = "5m" }, "tz requires cron or at")
+            expect_err({ cron = "" }, "cron must be a non-empty string")
+            expect_err({ cron = 12 }, "cron must be a non-empty string")
+            expect_err({ at = "   " }, "at must be a non-empty string")
+            expect_err({ at = 900 }, "at must be a non-empty string")
+            expect_err({ cron = "0 9 * * *", tz = "" }, "tz must be a non-empty string")
+            expect_err({ cron = "0 9 * * *", tz = 42 }, "tz must be a non-empty string")
+            expect_err({ cron = "not a cron" })
+            expect_err({ at = "25:00" })
+        end)
+
+        it("resolves tz from explicit values, local and config defaults for cron/at", function()
+            Config.options.loop.cron.default_tz = "Asia/Shanghai"
+            local implied = assert(Loop.validate_start_opts({ cron = "0 9 * * *" }))
+            assert.are.equal("Asia/Shanghai", implied.tz)
+
+            local explicit_local = assert(Loop.validate_start_opts({ cron = "0 9 * * *", tz = "local" }))
+            assert.is_nil(explicit_local.tz)
+
+            local explicit = assert(Loop.validate_start_opts({ at = "09:00", tz = "UTC" }))
+            assert.are.equal("UTC", explicit.tz)
+
+            Config.options.loop.cron.default_tz = nil
+            local none = assert(Loop.validate_start_opts({ cron = "0 9 * * *" }))
+            assert.is_nil(none.tz)
+
+            Config.options.loop.cron.default_tz = "local"
+            local cfg_local = assert(Loop.validate_start_opts({ at = "09:00" }))
+            assert.is_nil(cfg_local.tz)
+        end)
+
+        it("validates limits, duration, until_marker and prompt", function()
+            local full = assert(Loop.validate_start_opts({
+                max_iterations = 5,
+                duration = "2h",
+                until_marker = "DONE",
+                prompt = "  do work  ",
+            }))
+            assert.are.equal(5, full.max_iterations)
+            assert.are.equal(2 * 3600000, full.expires_in_ms)
+            assert.are.equal("DONE", full.until_marker)
+            assert.are.equal("do work", full.prompt)
+
+            local num_dur = assert(Loop.validate_start_opts({ duration = 90000 }))
+            assert.are.equal(90000, num_dur.expires_in_ms)
+
+            local alias = assert(Loop.validate_start_opts({ expires_in_ms = 1000, duration = "2h" }))
+            assert.are.equal(1000, alias.expires_in_ms)
+
+            expect_err({ max_iterations = 0 }, "max_iterations must be a positive integer")
+            expect_err({ max_iterations = 1.5 }, "max_iterations must be a positive integer")
+            expect_err({ max_iterations = "3" }, "max_iterations must be a positive integer")
+            expect_err({ duration = "31d" }, "duration cannot exceed 30 days")
+            expect_err({ expires_in_ms = 31 * DAY_MS }, "duration cannot exceed 30 days")
+            expect_err({ duration = 0 }, "duration must be a positive number of milliseconds")
+            expect_err({ duration = true }, "duration must be a duration string or number of milliseconds")
+            expect_err({ duration = "bad" })
+            expect_err({ prompt = "" }, "prompt is required")
+            expect_err({ prompt = "   " }, "prompt is required")
+            expect_err({ prompt = 42 }, "prompt must be a string")
+            expect_err({ prompt = "/loop again" }, "prompt cannot start with local command '/loop'")
+            expect_err({ prompt = "/new thing" }, "prompt cannot start with local command '/new'")
+            expect_err({ until_marker = "" }, "until_marker must be a non-empty string")
+            expect_err({ until_marker = "   " }, "until_marker must be a non-empty string")
+            expect_err({ until_marker = 42 }, "until_marker must be a non-empty string")
+        end)
+
+        it("normalizes pace/context enums and reads config defaults at call time", function()
+            Config.options.loop.context = "fresh"
+            local cfg_fresh = assert(Loop.validate_start_opts({}))
+            assert.are.equal("fresh", cfg_fresh.context)
+            assert.are.equal("fixed", cfg_fresh.pace)
+
+            local overridden = assert(Loop.validate_start_opts({ context = "reuse", pace = "auto" }))
+            assert.are.equal("reuse", overridden.context)
+            assert.are.equal("auto", overridden.pace)
+
+            Config.options.loop.context = "bogus"
+            local fallback = assert(Loop.validate_start_opts({}))
+            assert.are.equal("reuse", fallback.context)
+
+            expect_err({ pace = "fast" }, "pace must be auto or fixed")
+            expect_err({ context = "maybe" }, "context must be fresh or reuse")
+            expect_err("not a table", "start options table is required")
+            expect_err(nil, "start options table is required")
+        end)
+
+        it("keeps start behavior and error messages aligned with validate_start_opts", function()
+            local session = make_session()
+            local raw = { prompt = "  check deploy  ", interval = "30s" }
+            local normalized = assert(Loop.validate_start_opts(raw))
+            local loop = assert(Loop.start(session, raw))
+            assert.are.equal(normalized.prompt, loop.prompt)
+            assert.are.equal("check deploy", loop.prompt)
+            assert.are.equal("literal", loop.prompt_source)
+            assert.are.equal(normalized.interval_ms, loop.interval_ms)
+            assert.are.equal(MIN_MS, loop.interval_ms)
+            assert.are.equal("fixed", loop.pace)
+            assert.are.equal("reuse", loop.context)
+            assert.are.equal(normalized.expires_in_ms, loop.expires_at - loop.created_at)
+            assert.is_truthy(has_notification("clamping to 1m", "warn"))
+
+            local default_session = make_session()
+            local default_normalized = assert(Loop.validate_start_opts({ interval = "5m" }))
+            assert.is_nil(default_normalized.prompt)
+            local default_loop = assert(Loop.start(default_session, { interval = "5m" }))
+            assert.are.equal("builtin", default_loop.prompt_source)
+            assert.are.equal(LoopPrompt.BUILTIN, default_loop.prompt)
+
+            local no_session, no_session_err = Loop.start(nil, "bad")
+            assert.is_nil(no_session)
+            assert.are.equal("No active session", no_session_err)
+
+            local cases = {
+                { prompt = "  " },
+                { prompt = "/loop again" },
+                { pace = "fast" },
+                { context = "maybe" },
+                { cron = "0 9 * * *", at = "09:00" },
+                { cron = "0 9 * * *", interval = "5m" },
+                { cron = "0 9 * * *", pace = "auto" },
+                { tz = "UTC" },
+                { interval = "bad" },
+                { interval_ms = 0 },
+                { max_iterations = 0 },
+                { duration = "31d" },
+                { until_marker = "" },
+            }
+            for _, opts in ipairs(cases) do
+                local _, validate_err = Loop.validate_start_opts(opts)
+                local started, start_err = Loop.start(make_session(), opts)
+                assert.is_nil(started)
+                assert.are.equal(validate_err, start_err)
+            end
+        end)
+    end)
+
     describe("default prompt resolution", function()
         local function project_file()
             return test_cwd .. "/.pi/loop.md"

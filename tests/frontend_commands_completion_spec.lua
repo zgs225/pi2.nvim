@@ -29,7 +29,7 @@ local LOCAL = {
     { name = "tree", description = "Open the session tree navigator" },
     { name = "fork", description = "Fork a new session from a past user message" },
     { name = "clone", description = "Clone the current branch into a new session" },
-    { name = "loop", description = "Repeat a prompt on an interval, cron or self-paced schedule" },
+    { name = "loop", description = "Start a timed loop (opens a form without arguments)" },
 }
 
 --- A fuzzy query that only the named command matches ("l"/"c"/"n"/"t"/"f" are
@@ -236,6 +236,12 @@ describe("frontend-local slash command dispatch", function()
                 calls[#calls + 1] = "loop:" .. text
             end,
         })
+        stub("pi.ui.loop_form", {
+            open = function(opts)
+                local session = opts and opts.session
+                calls[#calls + 1] = "loop-form:" .. tostring(session and session.id or "nil")
+            end,
+        })
         stub("pi.sessions.manager", {
             get = function()
                 return { id = "fake-session" }
@@ -291,7 +297,7 @@ describe("frontend-local slash command dispatch", function()
     it("dispatches each completion-inserted command locally, never to the backend", function()
         for _, cmd in ipairs(LOCAL) do
             local text = "/" .. cmd.name
-            local expected = cmd.name == "loop" and ("loop:" .. text) or cmd.name
+            local expected = cmd.name == "loop" and "loop-form:fake-session" or cmd.name
             calls = {}
             local self, state = fake_chat(text)
             local ok, err = pcall(Chat._send_message, self, nil)

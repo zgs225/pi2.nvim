@@ -28,7 +28,7 @@ local local_commands = {
     { name = "tree", description = "Open the session tree navigator", source = "local" },
     { name = "fork", description = "Fork a new session from a past user message", source = "local" },
     { name = "clone", description = "Clone the current branch into a new session", source = "local" },
-    { name = "loop", description = "Repeat a prompt on an interval, cron or self-paced schedule", source = "local" },
+    { name = "loop", description = "Start a timed loop (opens a form without arguments)", source = "local" },
 }
 
 ---@type boolean

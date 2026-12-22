@@ -286,11 +286,11 @@ A **loop** repeats a saved prompt in the current session on an interval — for 
 
 ### Commands
 
-Start a loop from the prompt with `/loop` or from the command line with `:PiLoop start`. The prompt is optional: bare `/loop` or an options-only start uses the resolved default prompt (see [Prompt source](#prompt-source)):
+Start a loop from the prompt with `/loop <args>` or from the command line with `:PiLoop start`; bare `/loop` (no arguments) or `:PiLoop form` opens the interactive [Loop Builder](#loop-builder-form) form instead. The prompt is optional: an options-only start (`/loop 5m`) or the form's default prompt/`:PiLoop start` uses the resolved default prompt (see [Prompt source](#prompt-source)):
 
 ```
-/loop
 /loop 5m
+:PiLoop start
 /loop 5m run the test suite and fix the first failure
 :PiLoop start 5m run the test suite and fix the first failure
 /loop pace=auto 5m run the test suite and fix the first failure
@@ -334,9 +334,32 @@ Management subcommands are matched only when the first token is exactly `list`, 
 
 Candidates follow what you have already typed: an already-used option is not offered again, and incompatible combinations are filtered out. For example, giving an interval duration suppresses `cron=`, `at=` and `tz=`; choosing `cron=` or `at=` suppresses the other schedule form and interval durations; and once `cron=`/`at=` or `tz=` is present, `pace=` offers only `fixed`. A leading `tz=` still lets `cron=`/`at=` complete afterwards, while interval durations stay hidden. `context=` is independent of these schedule conflicts. Options only exist before the prompt text: once the first non-option/non-duration token starts the prompt, `/loop` argument completion stops, while `@mention` completion inside the prompt is unaffected. Completing the `/loop` command name itself is unchanged.
 
-`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel). `:PiLoop start <args>` uses the same start grammar as above and starts a loop with a literal prompt or, when the prompt is omitted (`:PiLoop start`, `:PiLoop start 5m`), the resolved default prompt; because the subcommand is explicit, `:PiLoop start` is also the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`. The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
+`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel), and `:PiLoop form` opens the interactive [Loop Builder](#loop-builder-form); `:PiLoop start <args>` uses the same start grammar as above and starts a loop with a literal prompt or, when the prompt is omitted (`:PiLoop start`, `:PiLoop start 5m`), the resolved default prompt; because the subcommand is explicit, `:PiLoop start` is also the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`. The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
 
-A bare `/loop` (and an options-only `/loop 5m max=3`) starts a loop using the resolved default prompt below.
+A bare `/loop` opens the Loop Builder form without submitting or starting anything; an options-only `/loop <args>` (for example `/loop 5m max=3`) or `:PiLoop start` starts a loop using the resolved default prompt below.
+
+### Loop Builder form
+
+Bare `/loop` in the prompt (no arguments), `:PiLoop form`, and `n` in the [Loops panel](#the-loops-panel) all open the **Loop Builder**: a single-screen floating form (title `Loop Builder`, filetype `pi-loop-form`) that collects the same start options as the CLI grammar and starts the loop through the same `pi.loop.start` path. A bare `/loop` only clears the prompt (attachments and pending state are left untouched) and never submits a message or starts a loop by itself. One form is open per tab: opening it again focuses the existing form, and with no active session π² warns `No active session`.
+
+Fields, top to bottom:
+
+- **Schedule** — `interval` (repeat every duration), `cron` (five-field expression) or `at` (daily `HH:MM`). The choice controls which of **Interval**, **Cron** and **At** is shown; **Time zone** appears for `cron`/`at` only.
+- **Pace** — `fixed` or `auto` (self-paced, interval only); choosing `cron`/`at` settles pace back to `fixed`.
+- **Context** — `reuse` (this conversation) or `fresh` (clean `loop_round` child session per round).
+- **Max rounds** (`max=`), **Expires in** (`for=`), **Until marker** (`until=`) and **Prompt** (multiline; empty resolves the [Prompt source](#prompt-source), i.e. project/user `loop.md` then the builtin default).
+- **Start loop** — the action row at the bottom.
+
+Values start from the same defaults as the CLI (interval from `loop.default_interval_ms`, context from `loop.context`, pace `fixed`, unlimited max, 30-day expiry, default prompt). Empty values show a placeholder naming the default the backend will use. While editing, the selected field's hint/example, any validation error, warnings and a one-line summary of what will start are shown below the rows; validation uses the same option validator as `/loop` and `:PiLoop start`, so invalid combinations are visible before submitting. Submitting an invalid form stays open and reports the error; a successful submit closes the form.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move to the next / previous visible field (or the **Start loop** row) |
+| `<CR>` | Edit the selected text field, open the select dialog for a choice field, or submit when **Start loop** is selected |
+| `s` | Submit the form and start the loop |
+| `q`, `<Esc>` | Cancel: close the form with no loop and no side effects |
+
+The form is normal-mode only (buffer-local keys on the `pi-loop-form` buffer; it is read-only and refuses insert mode). Cancelling restores insert mode if you were typing when it opened; submitting starts the loop through `pi.loop.start` (raising the usual start notifications) and closes the form.
 
 ### Cron and at schedules
 
@@ -421,7 +444,7 @@ It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and i
 
 ### The Loops panel
 
-`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and a loop with an active/recorded round adds `round=<status>` and the short `round_id=<first 8 chars>` when present. A resolved prompt source adds `source=<prompt_source>` metadata, and a cron loop adds `cron=<expr>` (plus `tz=<zone>` when set). A self-paced loop adds `pace=auto`; its last settled round adds `last_delay=<duration>`, `delay_source=<source>` and, when present, sanitized `reason=<reason>` metadata. Preview metadata uses `PiLoopsPreviewMeta` and always includes `context: reuse|fresh`, then `round status`, `round session` (full id) and `round file` (path) when present; it also includes `source`, `prompt path` when read from a file, `prompt truncated` when truncated, `cron`/`tz` for cron loops (omitting `interval`), and an absolute `next wall` UTC time when the next wall occurrence is known; self-paced loops add `pace: auto`, `last delay`, `delay source`, `last paced` (elapsed) and `delay reason` when those fields are present.
+`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop or n` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and a loop with an active/recorded round adds `round=<status>` and the short `round_id=<first 8 chars>` when present. A resolved prompt source adds `source=<prompt_source>` metadata, and a cron loop adds `cron=<expr>` (plus `tz=<zone>` when set). A self-paced loop adds `pace=auto`; its last settled round adds `last_delay=<duration>`, `delay_source=<source>` and, when present, sanitized `reason=<reason>` metadata. Preview metadata uses `PiLoopsPreviewMeta` and always includes `context: reuse|fresh`, then `round status`, `round session` (full id) and `round file` (path) when present; it also includes `source`, `prompt path` when read from a file, `prompt truncated` when truncated, `cron`/`tz` for cron loops (omitting `interval`), and an absolute `next wall` UTC time when the next wall occurrence is known; self-paced loops add `pace: auto`, `last delay`, `delay source`, `last paced` (elapsed) and `delay reason` when those fields are present.
 
 | Key | Action |
 | --- | --- |
@@ -429,6 +452,7 @@ It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and i
 | `a`, `i` | Return to chat and type at the prompt's end |
 | `<Space>` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
+| `n` | New loop (interactive form) |
 | `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
@@ -442,6 +466,7 @@ The `?` help overlay lists exactly:
 a, i     Return to chat and type at the prompt's end
 <Space>  Pause / resume the loop under the cursor
 e        Run the loop under the cursor once now
+n        New loop (interactive form)
 p        Preview loop details (read-only float)
 x        Stop the loop under the cursor (current round continues)
 R        Refresh the list
@@ -591,7 +616,7 @@ Arguments, if the command takes any, follow on the same line:
 
 Only the first line is recognized as a command — everything else in the same message is treated as plain prompt text. This is a [pi backend convention](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md#get_commands), not a pi2.nvim restriction. If you want a command and a regular prompt to take effect together, send them as two separate messages.
 
-Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, and `/loop` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
+Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, a bare `/loop` opens the interactive [Loop Builder](#loop-builder-form) form, and `/loop <args>` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
 
 All five are part of the prompt's `/` completion alongside the backend commands, with source metadata `local` and a one-line description. A backend command of the same name always wins the dedupe: `/tree` normally shows the bundled tree extension's own entry (`tree.enabled`, on by default), and the local entry is only the fallback for when that extension is disabled or the command cache is still empty. `/new` is recognized after trimming surrounding whitespace; the frontend intercepts `/tree`, `/fork` and `/clone` only as the bare command (so `/tree <entryId> ...` still reaches the backend extension when enabled), while `/loop` takes the arguments described under [Loops](#loops).
 
@@ -638,7 +663,7 @@ This is the default Vim user-defined completion key. It will:
 - Complete `/commands` against the backend's command list plus the frontend-local commands (`/new`, `/tree`, `/fork`, `/clone`, `/loop`) — but only when the cursor is on the first line of the prompt and that line starts with `/`.
 - Complete `/loop` arguments after `/loop ` on the first line when you invoke `<C-x><C-u>` — interval/duration presets, start-option prefixes and their values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — with short hints in the popup's `menu`/`info`. Already-used options and incompatible combinations are filtered out, and argument completion stops once the prompt text begins; `@mention` completion takes over there. See [Loops → Commands](#commands).
 
-The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available; `/loop` argument candidates also carry a short description/hint (the built-in popup's `menu`/`info`, blink.cmp's `labelDetails.description`).
+The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available; `/loop` argument candidates also carry a short description/hint (the built-in popup's `menu`/`info`, blink.cmp's `labelDetails.description`). The frontend-local `/loop` command's description is `Start a timed loop (opens a form without arguments)`.
 
 **2. `blink.cmp` source (optional).** If you use [blink.cmp](https://github.com/Saghen/blink.cmp), pi2.nvim ships a source at `pi.completion.blink` that integrates natively with the blink popup, including auto-trigger on `@`, `/`, and `.`. It provides the same `/loop` argument completion as the built-in `completefunc` — interval/duration presets, option prefixes and values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — showing hints via `labelDetails.description`, with the same used-option and incompatible-combination filtering and the same stop once the prompt text begins. After `/loop `, blink's menu appears when you keep typing keyword characters of an argument name (e.g. `pa`) or invoke its manual completion key (e.g. `<C-Space>`); after accepting an option such as `pace=`, keep typing value characters or trigger completion manually for value candidates. Scope it to the π prompt filetype with `per_filetype` so it doesn't interfere with completion in your regular files:
 

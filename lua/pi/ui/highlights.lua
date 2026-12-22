@@ -11,6 +11,7 @@ M.SESSIONS_LIST_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,Fl
 M.TASKS_LIST_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiTasksListFloatTitle"
 M.DIFF_REVIEW_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiDiffReviewFloatTitle"
 M.DIFF_WINHIGHLIGHT = "WinBar:PiDiffWinbar,WinBarNC:PiDiffWinbar"
+M.LOOP_FORM_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiLoopFormTitle"
 
 --- Clear the Pi* groups we previously installed as defaults.
 ---
@@ -323,6 +324,23 @@ local function set_defaults()
     end
     vim.api.nvim_set_hl(0, "PiLoopsListFloatTitle", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiLoopsPreviewMeta", { default = true, link = "Comment" })
+    vim.api.nvim_set_hl(0, "PiLoopFormTitle", { default = true, fg = title.fg, bold = true })
+    -- Loop Builder form (lua/pi/ui/loop_form.lua): the label column is dim
+    -- chrome, the value column carries the normal foreground, the selected row
+    -- gets the cursorline background, hints/examples recede like a comment,
+    -- errors are the error hue with the label bold (a long backend message
+    -- truncates, so weight has to survive the truncation), and the summary lines
+    -- of what will start read as the plan rather than as chrome.
+    vim.api.nvim_set_hl(0, "PiLoopFormLabel", { default = true, fg = comment.fg })
+    vim.api.nvim_set_hl(0, "PiLoopFormValue", { default = true, fg = normal.fg })
+    vim.api.nvim_set_hl(0, "PiLoopFormHint", { default = true, fg = comment.fg, italic = true })
+    vim.api.nvim_set_hl(0, "PiLoopFormError", { default = true, fg = diagnostic_error.fg, bold = true })
+    if cursorline.bg then
+        vim.api.nvim_set_hl(0, "PiLoopFormSelected", { default = true, bg = cursorline.bg, bold = true })
+    else
+        vim.api.nvim_set_hl(0, "PiLoopFormSelected", { default = true, bold = true, reverse = true })
+    end
+    vim.api.nvim_set_hl(0, "PiLoopFormSummary", { default = true, fg = agent.fg })
     vim.api.nvim_set_hl(0, "PiDiffReviewFile", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiDiffReviewHint", { default = true, fg = comment.fg, italic = true })
     vim.api.nvim_set_hl(0, "PiDiffReviewWorktree", { default = true, fg = title.fg, bold = true, italic = true })
