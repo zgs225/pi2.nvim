@@ -17,6 +17,7 @@ local DEFAULT_SELF_PACED_MAX_MS = 3600000
 local MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000
 local MAX_ACTIVE_LOOPS = 50
 local DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+local DEFAULT_KEEP_ROUNDS = 5
 local BUSY_FALLBACK_MS = 30000
 
 local UNIT_MS = {
@@ -52,6 +53,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field interval_ms? integer Interval loops only (nil for cron/at loops)
 ---@field pace "fixed"|"auto" Pacing mode (default fixed)
 ---@field self_paced boolean True when pace is "auto"
+---@field context "reuse"|"fresh" Per-round context mode (always present)
+---@field round_session_id? string Session id of the current/most recent round
+---@field round_session_file? string Session file of the current/most recent round
+---@field round_status? "running"|"completed"|"failed"|"aborted"|"interrupted" Status of the current/most recent round
 ---@field cron? string Canonical 5-field cron expression for cron/at loops
 ---@field tz? string Effective IANA timezone for cron loops (nil = local timezone)
 ---@field next_wall_ms? integer Next scheduled wall-clock occurrence (epoch ms)
@@ -86,6 +91,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field prompt_truncated? boolean
 ---@field interval_ms? integer
 ---@field pace "fixed"|"auto"
+---@field context "reuse"|"fresh"
+---@field round_session_id? string
+---@field round_session_file? string
+---@field round_status? "running"|"completed"|"failed"|"aborted"|"interrupted"
 ---@field cron? string
 ---@field tz? string
 ---@field next_wall_ms? integer
@@ -115,6 +124,10 @@ local MANAGEMENT_COMMANDS = {
 ---@field loop_id string
 ---@field token integer
 ---@field kind "scheduled"|"extra"
+---@field context "reuse"|"fresh"
+---@field owner "parent"|"round"
+---@field round_handle? table Handle returned by `pi.subsessions.spawn_round` for fresh rounds
+---@field round_session_id? string Child session id of the active fresh round
 ---@field preserve_due_at? integer
 ---@field preserve_wall_ms? integer
 ---@field was_paused boolean
@@ -253,6 +266,119 @@ local function max_consecutive_failures()
         return math.floor(value)
     end
     return DEFAULT_MAX_CONSECUTIVE_FAILURES
+end
+
+---@return "reuse"|"fresh"
+local function config_context()
+    if loop_config().context == "fresh" then
+        return "fresh"
+    end
+    return "reuse"
+end
+
+---@return integer
+local function keep_rounds()
+    local value = loop_config().keep_rounds
+    if
+        type(value) == "number"
+        and value == value
+        and value >= 0
+        and value < math.huge
+        and value == math.floor(value)
+    then
+        return math.floor(value)
+    end
+    return DEFAULT_KEEP_ROUNDS
+end
+
+---@return table?
+local function get_subsessions()
+    local ok, Sub = pcall(require, "pi.subsessions")
+    if ok and type(Sub) == "table" then
+        return Sub
+    end
+    return nil
+end
+
+---@param session pi.Session
+---@param loop_id string
+local function trim_loop_rounds(session, loop_id)
+    local Sub = get_subsessions()
+    if Sub and type(Sub.trim_rounds) == "function" then
+        pcall(Sub.trim_rounds, session, loop_id, keep_rounds())
+    end
+end
+
+---@param session pi.Session
+local function clear_loop_rounds(session)
+    if session == nil then
+        return
+    end
+    local Sub = get_subsessions()
+    if Sub and type(Sub.clear_rounds) == "function" then
+        pcall(Sub.clear_rounds, session)
+    end
+end
+
+---@param session pi.Session
+---@param text string
+local function add_ui_notice(session, text)
+    local chat = session and session.chat
+    if chat and type(chat.add_notice) == "function" then
+        pcall(chat.add_notice, chat, text)
+    end
+end
+
+---@param state pi.LoopSessionState
+---@param reason string
+local function cancel_fresh_active_run(state, reason)
+    if not state then
+        return
+    end
+    local ar = state.active_run
+    if not ar or ar.context ~= "fresh" then
+        return
+    end
+    local loop = state.loops and state.loops[ar.loop_id] or nil
+    local session_id = (loop and loop.round_session_id) or ar.round_session_id
+    local handle = ar.round_handle
+    state.active_run = nil
+    state.running_loop_id = nil
+    state.dirty = true
+    if loop then
+        loop.round_status = "interrupted"
+    end
+    local cancelled = false
+    if type(handle) == "table" and type(handle.cancel) == "function" then
+        cancelled = pcall(handle.cancel, reason)
+    end
+    if not cancelled then
+        local Sub = get_subsessions()
+        if Sub and type(Sub.interrupt_round) == "function" and type(session_id) == "string" and session_id ~= "" then
+            pcall(Sub.interrupt_round, session_id, reason)
+        end
+    end
+end
+
+---@param session pi.Session
+---@param loop pi.LoopInternal
+---@param iteration integer
+---@return string
+local function build_fresh_prompt(session, loop, iteration)
+    local max_text = loop.max_iterations and ("/" .. tostring(loop.max_iterations)) or ""
+    local lines = {
+        string.format("Loop %s — iteration %d%s", loop.id, iteration, max_text),
+        "context=fresh",
+        "workspace: " .. tostring(session and session.cwd or ""),
+    }
+    if type(loop.until_marker) == "string" and loop.until_marker ~= "" then
+        lines[#lines + 1] = "until: " .. loop.until_marker
+    end
+    lines[#lines + 1] =
+        "This round runs in a fresh context with no parent conversation history. Carry state forward through workspace files and git (commits/diffs) so the next round can continue from them."
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = loop.prompt
+    return table.concat(lines, "\n")
 end
 
 ---@param value any
@@ -738,7 +864,17 @@ local function snapshot(loop)
         until_marker = loop.until_marker,
         pace = loop.pace or "fixed",
         self_paced = loop.pace == "auto",
+        context = loop.context == "fresh" and "fresh" or "reuse",
     }
+    if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+        result.round_session_id = loop.round_session_id
+    end
+    if type(loop.round_session_file) == "string" and loop.round_session_file ~= "" then
+        result.round_session_file = loop.round_session_file
+    end
+    if type(loop.round_status) == "string" and loop.round_status ~= "" then
+        result.round_status = loop.round_status
+    end
     if loop.last_delay_ms ~= nil then
         result.last_delay_ms = loop.last_delay_ms
     end
@@ -1237,7 +1373,17 @@ local function build_persist_record(Store, state, session, m0, w0)
             iterations = loop.iterations,
             consecutive_failures = loop.consecutive_failures or 0,
             pace = loop.pace == "auto" and "auto" or "fixed",
+            context = loop.context == "fresh" and "fresh" or "reuse",
         }
+        if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+            item.round_session_id = loop.round_session_id
+        end
+        if type(loop.round_session_file) == "string" and loop.round_session_file ~= "" then
+            item.round_session_file = loop.round_session_file
+        end
+        if type(loop.round_status) == "string" and loop.round_status ~= "" then
+            item.round_status = loop.round_status
+        end
         if is_cron then
             item.cron = loop.cron
             if type(loop.tz) == "string" and loop.tz ~= "" then
@@ -1517,6 +1663,44 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         end
         pace = raw.pace
     end
+    local context = "reuse"
+    if raw.context ~= nil then
+        if raw.context ~= "reuse" and raw.context ~= "fresh" then
+            return nil
+        end
+        context = raw.context
+    end
+    local round_session_id = nil
+    if raw.round_session_id ~= nil then
+        if type(raw.round_session_id) ~= "string" or raw.round_session_id == "" then
+            return nil
+        end
+        round_session_id = raw.round_session_id
+    end
+    local round_session_file = nil
+    if raw.round_session_file ~= nil then
+        if type(raw.round_session_file) ~= "string" or raw.round_session_file == "" then
+            return nil
+        end
+        round_session_file = raw.round_session_file
+    end
+    local round_status = nil
+    if raw.round_status ~= nil then
+        local status = raw.round_status
+        if
+            status ~= "running"
+            and status ~= "completed"
+            and status ~= "failed"
+            and status ~= "aborted"
+            and status ~= "interrupted"
+        then
+            return nil
+        end
+        if status == "running" then
+            status = "interrupted"
+        end
+        round_status = status
+    end
     local is_cron = raw.cron ~= nil
     if pace == "auto" and (is_cron or raw.at ~= nil) then
         return nil
@@ -1764,6 +1948,10 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
         pace = pace,
+        context = context,
+        round_session_id = round_session_id,
+        round_session_file = round_session_file,
+        round_status = round_status,
         created_at = created_at,
         expires_at = expires_at,
         max_iterations = max_iterations,
@@ -2031,6 +2219,7 @@ local function complete_success(state, session, loop, ar, now)
     state.dirty = true
     loop.last_settled_at = now
     loop.consecutive_failures = 0
+    loop.round_status = "completed"
     if loop.max_iterations and loop.iterations >= loop.max_iterations then
         remove_loop_internal(state, loop)
         notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
@@ -2081,6 +2270,13 @@ local function finish_settled_run(state, session, loop, ar, info, now)
     loop.last_settled_at = now
     local aborted = info.aborted == true
     local is_error = info.error == true
+    if aborted then
+        loop.round_status = "aborted"
+    elseif is_error then
+        loop.round_status = "failed"
+    else
+        loop.round_status = "completed"
+    end
     if aborted then
         loop.consecutive_failures = 0
         loop.state = "paused"
@@ -2237,6 +2433,9 @@ local function fail_start(state, loop, reason, now)
     state.active_run = nil
     state.running_loop_id = nil
     state.dirty = true
+    if loop.round_status == "running" then
+        loop.round_status = "failed"
+    end
     loop.consecutive_failures = loop.consecutive_failures + 1
     loop.state = "paused"
     loop.paused_reason = reason
@@ -2292,6 +2491,15 @@ start_loop = function(state, session, loop, kind, now)
     loop.iterations = loop.iterations + 1
     loop.last_started_at = now
     loop.paused_reason = nil
+    local context = loop.context == "fresh" and "fresh" or "reuse"
+    if context == "reuse" then
+        loop.round_session_id = type(session.id) == "string" and session.id ~= "" and session.id or nil
+        loop.round_session_file = type(session.session_file) == "string"
+                and session.session_file ~= ""
+                and session.session_file
+            or nil
+        loop.round_status = "running"
+    end
     if kind ~= "extra" then
         clear_loop_schedule_fields(loop, true)
     end
@@ -2300,6 +2508,10 @@ start_loop = function(state, session, loop, kind, now)
         loop_id = loop.id,
         token = token,
         kind = kind,
+        context = context,
+        owner = context == "fresh" and "round" or "parent",
+        round_handle = nil,
+        round_session_id = nil,
         preserve_due_at = kind == "extra" and preserve_due or nil,
         preserve_wall_ms = kind == "extra" and preserve_wall or nil,
         was_paused = kind == "extra" and was_paused or false,
@@ -2308,6 +2520,179 @@ start_loop = function(state, session, loop, kind, now)
     state.dirty = true
     local loop_id = loop.id
     local iteration = loop.iterations
+
+    if context == "fresh" then
+        local Sub = get_subsessions()
+        if not Sub or type(Sub.spawn_round) ~= "function" then
+            fail_start(state, loop, "pi.subsessions.spawn_round unavailable", current_ms())
+            after_run_transition(state, session, current_ms())
+            return
+        end
+
+        local function on_started(child)
+            if state._invalid then
+                return
+            end
+            local ar = state.active_run
+            if not ar or ar.token ~= token or ar.loop_id ~= loop_id or ar.context ~= "fresh" then
+                return
+            end
+            local current = state.loops[loop_id]
+            if not current then
+                return
+            end
+            local child_id = type(child) == "table" and type(child.id) == "string" and child.id ~= "" and child.id
+                or nil
+            local child_file = type(child) == "table"
+                    and type(child.session_file) == "string"
+                    and child.session_file ~= ""
+                    and child.session_file
+                or nil
+            current.round_session_id = child_id
+            current.round_session_file = child_file
+            current.round_status = "running"
+            ar.round_session_id = child_id
+            state.dirty = true
+            commit(state, session, current_ms())
+            add_ui_notice(
+                session,
+                string.format("Loop %s round #%d started in fresh session %s", loop_id, iteration, tostring(child_id))
+            )
+        end
+
+        local function on_settled(info)
+            if state._invalid then
+                return
+            end
+            local ar = state.active_run
+            if not ar or ar.token ~= token or ar.loop_id ~= loop_id or ar.context ~= "fresh" then
+                return
+            end
+            local current = state.loops[loop_id]
+            if not current then
+                state.active_run = nil
+                state.running_loop_id = nil
+                state.dirty = true
+                after_run_transition(state, session, current_ms())
+                return
+            end
+            if type(info) ~= "table" then
+                info = {}
+            end
+            if type(info.session_id) == "string" and info.session_id ~= "" then
+                current.round_session_id = info.session_id
+                ar.round_session_id = info.session_id
+            end
+            if type(info.session_file) == "string" and info.session_file ~= "" then
+                current.round_session_file = info.session_file
+            end
+            local aborted = info.aborted == true or info.status == "aborted"
+            local is_error = info.error == true or info.status == "failed"
+            local status = aborted and "aborted" or (is_error and "failed" or "completed")
+            current.round_status = status
+            local normalized = {}
+            for key, value in pairs(info) do
+                normalized[key] = value
+            end
+            normalized.aborted = aborted
+            normalized.error = is_error
+            normalized.status = status
+            local now2 = current_ms()
+            finish_settled_run(state, session, current, ar, normalized, now2)
+            trim_loop_rounds(session, loop_id)
+            local notice = string.format("Loop %s round #%d %s", loop_id, iteration, status)
+            if type(info.error_message) == "string" and info.error_message ~= "" then
+                local raw_error = info.error_message:gsub("[\r\n]+", " ")
+                notice = notice .. ": " .. raw_error
+            end
+            if type(info.final_text) == "string" and vim.trim(info.final_text) ~= "" then
+                local flat = info.final_text:gsub("%s+", " ")
+                local summary = vim.trim(flat)
+                if #summary > 160 then
+                    summary = summary:sub(1, 160) .. "…"
+                end
+                notice = notice .. " — " .. summary
+            end
+            add_ui_notice(session, notice)
+            after_run_transition(state, session, now2)
+        end
+
+        local function on_error(err, child)
+            if state._invalid then
+                return
+            end
+            local ar = state.active_run
+            if not ar or ar.token ~= token or ar.loop_id ~= loop_id or ar.context ~= "fresh" then
+                return
+            end
+            local current = state.loops[loop_id]
+            if not current then
+                state.active_run = nil
+                state.running_loop_id = nil
+                state.dirty = true
+                after_run_transition(state, session, current_ms())
+                return
+            end
+            if type(child) == "table" then
+                if type(child.id) == "string" and child.id ~= "" then
+                    current.round_session_id = child.id
+                    ar.round_session_id = child.id
+                end
+                if type(child.session_file) == "string" and child.session_file ~= "" then
+                    current.round_session_file = child.session_file
+                end
+            end
+            local text = tostring(err or "fresh round failed")
+            local lower = text:lower()
+            if lower:find("abort", 1, true) or lower:find("cancel", 1, true) then
+                current.round_status = "aborted"
+                local now2 = current_ms()
+                finish_settled_run(state, session, current, ar, {
+                    aborted = true,
+                    error = false,
+                    status = "aborted",
+                }, now2)
+                trim_loop_rounds(session, loop_id)
+                add_ui_notice(session, string.format("Loop %s round #%d aborted", loop_id, iteration))
+                after_run_transition(state, session, now2)
+                return
+            end
+            current.round_status = "failed"
+            fail_start(state, current, text, current_ms())
+            after_run_transition(state, session, current_ms())
+        end
+
+        local spawn_opts = {
+            loop_id = loop_id,
+            iteration = iteration,
+            prompt = build_fresh_prompt(session, loop, iteration),
+            name = "loop " .. loop_id .. " #" .. iteration,
+        }
+        local handlers = {
+            on_started = on_started,
+            on_settled = on_settled,
+            on_error = on_error,
+        }
+        local ok_spawn, handle_or_err = pcall(Sub.spawn_round, session, spawn_opts, handlers)
+        if not ok_spawn then
+            local ar = state.active_run
+            if ar and ar.token == token and ar.loop_id == loop_id then
+                fail_start(state, loop, "spawn_round failed: " .. tostring(handle_or_err), current_ms())
+                after_run_transition(state, session, current_ms())
+            end
+            return
+        end
+        local handle = handle_or_err
+        local ar = state.active_run
+        if ar and ar.token == token and ar.loop_id == loop_id then
+            ar.round_handle = handle
+            if handle == nil then
+                fail_start(state, loop, "spawn_round returned no handle", current_ms())
+                after_run_transition(state, session, current_ms())
+            end
+        end
+        return
+    end
 
     ---@param res any
     local function on_response(res)
@@ -2610,6 +2995,16 @@ local function loop_line(loop)
     if loop.self_paced == true or loop.pace == "auto" then
         schedule_text = schedule_text .. " pace=auto"
     end
+    schedule_text = schedule_text .. " context=" .. (loop.context == "fresh" and "fresh" or "reuse")
+    if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+        schedule_text = schedule_text .. " round_session_id=" .. loop.round_session_id
+    end
+    if type(loop.round_session_file) == "string" and loop.round_session_file ~= "" then
+        schedule_text = schedule_text .. " round_session_file=" .. loop.round_session_file
+    end
+    if type(loop.round_status) == "string" and loop.round_status ~= "" then
+        schedule_text = schedule_text .. " round_status=" .. loop.round_status
+    end
     if type(loop.last_delay_ms) == "number" then
         schedule_text = schedule_text .. " last_delay_ms=" .. tostring(loop.last_delay_ms)
     end
@@ -2653,6 +3048,16 @@ local function loop_status_text(loop)
     end
     if loop.self_paced == true or loop.pace == "auto" then
         parts[#parts + 1] = "pace=auto"
+    end
+    parts[#parts + 1] = "context=" .. (loop.context == "fresh" and "fresh" or "reuse")
+    if type(loop.round_session_id) == "string" and loop.round_session_id ~= "" then
+        parts[#parts + 1] = "round_session_id=" .. loop.round_session_id
+    end
+    if type(loop.round_session_file) == "string" and loop.round_session_file ~= "" then
+        parts[#parts + 1] = "round_session_file=" .. loop.round_session_file
+    end
+    if type(loop.round_status) == "string" and loop.round_status ~= "" then
+        parts[#parts + 1] = "round_status=" .. loop.round_status
     end
     parts[#parts + 1] = "source=" .. prompt_source_of(loop)
     parts[#parts + 1] = "prompt=" .. truncate_text(loop.prompt, 120)
@@ -2813,6 +3218,7 @@ function M.parse_start_args(text)
     local at_expr = nil
     local tz_value = nil
     local pace_value = nil
+    local context_value = nil
     local has_max = false
     local has_for = false
     local has_until = false
@@ -2820,11 +3226,12 @@ function M.parse_start_args(text)
     local has_at = false
     local has_tz = false
     local has_pace = false
+    local has_context = false
     local pos = skip_ws_at(trimmed, 1)
     if pos <= n then
         local word = trimmed:sub(pos):match("^%S+") or ""
         local is_option = false
-        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=" }) do
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=", "context=" }) do
             if word:sub(1, #prefix) == prefix then
                 is_option = true
                 break
@@ -2849,7 +3256,7 @@ function M.parse_start_args(text)
             break
         end
         local key = nil
-        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=" }) do
+        for _, prefix in ipairs({ "max=", "for=", "until=", "cron=", "at=", "tz=", "pace=", "context=" }) do
             if trimmed:sub(pos, pos + #prefix - 1) == prefix then
                 key = prefix
                 break
@@ -2879,7 +3286,7 @@ function M.parse_start_args(text)
             local value_start = pos + #key
             local value = nil
             local next_pos = value_start
-            if name == "cron" or name == "at" or name == "tz" or name == "pace" then
+            if name == "cron" or name == "at" or name == "tz" or name == "pace" or name == "context" then
                 local ch = value_start <= n and trimmed:sub(value_start, value_start) or ""
                 if ch == '"' or ch == "'" then
                     local close = trimmed:find(ch, value_start + 1, true)
@@ -2991,6 +3398,15 @@ function M.parse_start_args(text)
                     return nil, "pace must be auto or fixed"
                 end
                 pace_value = value
+            elseif name == "context" then
+                if has_context then
+                    return nil, "duplicate context= option"
+                end
+                has_context = true
+                if value ~= "fresh" and value ~= "reuse" then
+                    return nil, "context must be fresh or reuse"
+                end
+                context_value = value
             end
         end
     end
@@ -3024,6 +3440,9 @@ function M.parse_start_args(text)
     end
     if pace_value ~= nil then
         opts.pace = pace_value
+    end
+    if context_value ~= nil then
+        opts.context = context_value
     end
     if pos <= n then
         local prompt = trimmed:sub(pos)
@@ -3068,6 +3487,13 @@ function M.start(session, opts)
             return nil, "pace must be auto or fixed"
         end
         pace = opts.pace
+    end
+    local context = config_context()
+    if opts.context ~= nil then
+        if type(opts.context) ~= "string" or (opts.context ~= "fresh" and opts.context ~= "reuse") then
+            return nil, "context must be fresh or reuse"
+        end
+        context = opts.context
     end
     local has_cron = opts.cron ~= nil
     local has_at = opts.at ~= nil
@@ -3264,6 +3690,7 @@ function M.start(session, opts)
         prompt_truncated = prompt_truncated,
         interval_ms = interval_ms,
         pace = pace,
+        context = context,
         cron = cron_expr,
         tz = cron_tz,
         next_wall_ms = cron_target,
@@ -3503,6 +3930,9 @@ function M.stop(session, id)
     clear_loop_schedule_fields(loop, false)
     local removed = snapshot(loop)
     remove_loop_internal(state, loop)
+    if loop.context == "fresh" then
+        trim_loop_rounds(session, loop.id)
+    end
     notify("info", "Loop " .. loop.id .. " stopped")
     local now = current_ms()
     process_session(state, session, now)
@@ -3606,6 +4036,7 @@ function M.handle_slash(session, text)
         expires_in_ms = opts.expires_in_ms,
         until_marker = opts.until_marker,
         pace = opts.pace,
+        context = opts.context,
     })
     if not loop then
         notify("error", start_err or "failed to start loop")
@@ -3625,7 +4056,7 @@ function M.run_command(session, args)
     if trimmed == "" then
         notify(
             "error",
-            "Usage: :PiLoop start [interval] [cron=|at=] [tz=] [max=] [for=] [until=] [pace=auto|fixed] [prompt] | list | status [id] | pause|resume|run|stop [id]"
+            "Usage: :PiLoop start [interval] [cron=|at=] [tz=] [max=] [for=] [until=] [pace=auto|fixed] [context=fresh|reuse] [prompt] | list | status [id] | pause|resume|run|stop [id]"
         )
         return false
     end
@@ -3655,6 +4086,7 @@ function M.run_command(session, args)
             expires_in_ms = opts.expires_in_ms,
             until_marker = opts.until_marker,
             pace = opts.pace,
+            context = opts.context,
         })
         if not loop then
             notify("error", start_err or "failed to start loop")
@@ -3701,6 +4133,9 @@ function M.on_session_settled(session, info)
         commit(state, session, now)
         return
     end
+    if ar.context == "fresh" then
+        return
+    end
     if type(info) ~= "table" then
         info = {}
     end
@@ -3740,6 +4175,7 @@ function M.suspend(session)
     if not state or state._invalid then
         return
     end
+    cancel_fresh_active_run(state, "session suspended")
     if next(state.loops) ~= nil then
         save_persisted(state, session)
     else
@@ -3766,8 +4202,24 @@ end
 function M.discard(session, old_keys)
     local state = get_state(session)
     local owner_key = nil
+    local had_fresh = false
     if state then
         owner_key = state.owner_key
+        for _, existing in pairs(state.loops) do
+            if existing.context == "fresh" then
+                had_fresh = true
+                break
+            end
+        end
+        if state.active_run and state.active_run.context == "fresh" then
+            had_fresh = true
+            cancel_fresh_active_run(state, "session discarded")
+        end
+    end
+    if had_fresh or type(package.loaded["pi.subsessions"]) == "table" then
+        clear_loop_rounds(session)
+    end
+    if state then
         state._invalid = true
         state.epoch = (state.epoch or 0) + 1
         stop_and_close_timer(state)
@@ -3978,6 +4430,9 @@ function M._reset()
         state._invalid = true
         state.epoch = (state.epoch or 0) + 1
         stop_and_close_timer(state)
+        if state.active_run and state.active_run.context == "fresh" then
+            cancel_fresh_active_run(state, "loop reset")
+        end
         state.active_run = nil
         state.running_loop_id = nil
         state.loops = {}

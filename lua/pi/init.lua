@@ -658,8 +658,10 @@ end
 --- clock instead of an interval and cannot be combined with `interval` /
 --- `interval_ms`; `tz` selects an IANA zone (or nil/"local") and requires
 --- `cron`/`at`. `duration` is an alias for `expires_in_ms` (loop TTL), not an
---- interval.
----@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, cron?: string, at?: string, tz?: string, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string, pace?: "auto"|"fixed" }
+--- interval. `context` is `"reuse"` (session conversation) or `"fresh"` (a clean
+--- per-round `loop_round` child session with no parent history) and overrides
+--- `loop.context` when given.
+---@param opts { prompt?: string, interval?: string|number, interval_ms?: integer, cron?: string, at?: string, tz?: string, max_iterations?: integer, duration?: string|number, expires_in_ms?: integer, until_marker?: string, pace?: "auto"|"fixed", context?: "reuse"|"fresh" }
 ---@return string|nil id loop id when started
 ---@return string|nil err error when there is no session or the opts are invalid
 function M.loop_start(opts)

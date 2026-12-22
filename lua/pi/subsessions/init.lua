@@ -21,6 +21,35 @@ local FIRST_RUN_GENERATION = 1
 --- bail out when it changes mid-flight (see M.spawn).
 local abort_epochs = {}
 
+---@class pi.LoopRoundRequest
+---@field loop_id string
+---@field iteration integer
+---@field prompt string
+---@field name? string
+
+---@class pi.LoopRoundSettleInfo
+---@field session_id string
+---@field session_file? string
+---@field aborted boolean
+---@field error boolean
+---@field error_message? string
+---@field final_text? string
+---@field status "completed"|"failed"|"interrupted"
+
+---@class pi.LoopRoundHandlers
+---@field on_started? fun(child: pi.Session)
+---@field on_settled? fun(info: pi.LoopRoundSettleInfo)
+---@field on_error? fun(err: string, child?: pi.Session)
+
+---@class pi.LoopRoundHandle
+---@field cancel fun(reason?: string)
+
+--- Loop-round child id -> handlers + request + in-flight state. Kept apart from
+--- the sub-agent batch/reaper maps: rounds settle and close through their own
+--- dedicated lifecycle.
+---@type table<string, { handlers: pi.LoopRoundHandlers, request: pi.LoopRoundRequest, state?: table }>
+local round_handlers = {}
+
 --- Bump the abort epoch for a lineage so in-flight interactive spawns for it stop.
 ---@param lineage_id string
 function M.mark_lineage_aborted(lineage_id)
@@ -160,6 +189,28 @@ local function resolve_child_tools(opts)
         return nil, err
     end
     return tools, nil
+end
+
+--- Borrow the parent's checkout metadata for a loop round without taking
+--- ownership. A round always runs in the parent's own cwd; if the parent is
+--- itself in a linked checkout, that checkout is passed as read-only
+--- `assigned_worktree` metadata so the child runs next to the parent without
+--- ever creating, releasing, pushing or merging a worktree.
+---@param parent pi.Session
+---@return pi.SubsessionWorktree?
+local function borrow_parent_worktree(parent)
+    ---@type any
+    local wt = parent.assigned_worktree
+    if type(wt) ~= "table" or type(wt.path) ~= "string" or wt.path == "" then
+        wt = parent.worktree
+    end
+    if type(wt) ~= "table" or type(wt.path) ~= "string" or wt.path == "" then
+        return nil
+    end
+    local borrowed = vim.deepcopy(wt)
+    borrowed.owned = nil
+    borrowed.reused = nil
+    return borrowed
 end
 
 ---@param parent pi.Session
@@ -1207,6 +1258,310 @@ function M.spawn(parent, opts, callback)
     end)
 end
 
+--- Spawn a timed-loop round as a dedicated non-subagent session.
+---
+--- Round sessions are deliberately outside the Agent quota/batch/reaper
+--- machinery: they ignore `subagent.enabled` and `max_children`, never reserve
+--- a spawn slot, never create or own a worktree, and are closed by their own
+--- settle/cancel lifecycle. They inherit the parent's cwd, full tool set and
+--- pinned model/thinking configuration.
+---@param parent pi.Session
+---@param opts pi.LoopRoundRequest
+---@param handlers? pi.LoopRoundHandlers
+---@return pi.LoopRoundHandle
+function M.spawn_round(parent, opts, handlers)
+    opts = opts or {}
+    handlers = type(handlers) == "table" and handlers or {}
+    local request = {
+        loop_id = opts.loop_id,
+        iteration = opts.iteration,
+        prompt = opts.prompt,
+        name = opts.name,
+    }
+    local workspace = Manifest.workspace(parent)
+    local parent_cwd = (type(parent.cwd) == "string" and parent.cwd ~= "" and parent.cwd) or workspace
+    local borrowed = borrow_parent_worktree(parent)
+    local entry_lineage = Manifest.lineage_for_session(parent, workspace)
+    local entry_epoch = M.abort_epoch(entry_lineage)
+    local lineage_id = entry_lineage
+    local epoch = entry_epoch
+
+    local state = {
+        cancelled = false,
+        cancel_reason = nil,
+        child = nil,
+        session_id = nil,
+        registered = false,
+        cleaned = false,
+        started = false,
+        settled = false,
+    }
+
+    local function notify_error(err, child)
+        if state.cancelled then
+            return
+        end
+        if type(handlers.on_error) == "function" then
+            handlers.on_error(err, child)
+        end
+    end
+
+    local function remove_handler()
+        if state.session_id then
+            round_handlers[state.session_id] = nil
+        end
+    end
+
+    local function close_child_process()
+        if state.cleaned then
+            return
+        end
+        local child = state.child
+        if child == nil then
+            return
+        end
+        state.cleaned = true
+        state.started = false
+        remove_handler()
+        if child.attached_tab ~= nil then
+            pcall(M.restore_parent_view, child, { focus = false })
+        end
+        Sessions.close_session(child)
+        require("pi.ui.sessions").request_refresh()
+    end
+
+    local function cleanup_silent()
+        state.cancelled = true
+        remove_handler()
+        close_child_process()
+    end
+
+    local function patch_stopped_child(status, err)
+        if state.registered and state.session_id then
+            local patch = { status = status, last_active_at = Manifest.iso_now() }
+            if type(err) == "string" and err ~= "" then
+                patch.last_error = err
+            end
+            Manifest.patch(state.session_id, patch, workspace)
+        end
+    end
+
+    local function cleanup_aborted()
+        remove_handler()
+        patch_stopped_child("interrupted", nil)
+        close_child_process()
+    end
+
+    local function fail_start(err)
+        if state.cancelled then
+            cleanup_silent()
+            return
+        end
+        local child = state.child
+        remove_handler()
+        patch_stopped_child("failed", err)
+        close_child_process()
+        if not state.cancelled then
+            notify_error(err, child)
+        end
+    end
+
+    local function is_aborted()
+        if M.abort_epoch(entry_lineage) ~= entry_epoch then
+            return true
+        end
+        if M.abort_epoch(lineage_id) ~= epoch then
+            return true
+        end
+        return false
+    end
+
+    --- Bail out at a spawn checkpoint. Returns true when the chain must stop.
+    ---@return boolean stopped
+    local function checkpoint()
+        if state.cancelled then
+            cleanup_silent()
+            return true
+        end
+        if is_aborted() then
+            cleanup_aborted()
+            notify_error("sub-session aborted while spawning", state.child)
+            return true
+        end
+        return false
+    end
+
+    ---@type pi.LoopRoundHandle
+    local handle = {
+        cancel = function(_reason) end,
+    }
+    ---@param reason? string
+    handle.cancel = function(reason)
+        if state.settled then
+            return
+        end
+        state.cancelled = true
+        state.cancel_reason = reason
+        remove_handler()
+        if state.child then
+            patch_stopped_child("interrupted", nil)
+            close_child_process()
+        end
+        state.started = false
+    end
+
+    with_parent_id(parent, function(parent_id)
+        if state.cancelled then
+            cleanup_silent()
+            return
+        end
+        if M.abort_epoch(entry_lineage) ~= entry_epoch then
+            notify_error("sub-session aborted while spawning")
+            return
+        end
+        if type(parent_id) ~= "string" or parent_id == "" then
+            notify_error("parent session id not available")
+            return
+        end
+        Manifest.bind_session_lineage(parent, parent_id, workspace)
+        lineage_id = Manifest.lineage_for_session(parent, workspace)
+        if lineage_id == "" then
+            lineage_id = parent_id
+        end
+        epoch = lineage_id == entry_lineage and entry_epoch or M.abort_epoch(lineage_id)
+        if checkpoint() then
+            return
+        end
+
+        local tab = parent.attached_tab or vim.api.nvim_get_current_tabpage()
+        local cwd = parent_cwd or workspace
+        local pin = parent.pinned_config
+        local config = nil
+        if
+            type(pin) == "table"
+            and type(pin.model) == "table"
+            and type(pin.model.provider) == "string"
+            and type(pin.model.id) == "string"
+        then
+            config = {
+                model = { provider = pin.model.provider, id = pin.model.id },
+                thinking_level = pin.thinking_level,
+            }
+        end
+
+        Sessions.reserve_cwd(cwd)
+        local ok_create, child = pcall(Sessions.create_detached, tab, {
+            cwd = cwd,
+            assigned_worktree = borrowed,
+        })
+        Sessions.release_cwd(cwd)
+        if not ok_create or not child then
+            if not state.cancelled then
+                notify_error(ok_create and "failed to start loop round process" or tostring(child))
+            end
+            return
+        end
+        state.child = child
+        child.assigned_worktree = borrowed
+        child.manifest_cwd = workspace
+        child.parent_id = lineage_id
+        child.run_generation = FIRST_RUN_GENERATION
+
+        child.rpc:send({ type = "get_state" }, function(res)
+            vim.schedule(function()
+                if checkpoint() then
+                    return
+                end
+                if not res.success or not res.data then
+                    fail_start("failed to capture loop round state")
+                    return
+                end
+                local sid = res.data.sessionId
+                if type(sid) ~= "string" or sid == "" then
+                    fail_start("backend did not report session id")
+                    return
+                end
+                Sessions.ensure_id(child, sid)
+                if type(res.data.sessionFile) == "string" and res.data.sessionFile ~= "" then
+                    child.session_file = res.data.sessionFile
+                end
+                state.session_id = sid
+                child.id = sid
+
+                local explicit_name = type(opts.name) == "string" and opts.name ~= "" and opts.name or nil
+                local name = explicit_name or Manifest.fallback_name(opts.prompt) or "loop round"
+                local manifest_config = {}
+                if config then
+                    manifest_config.model = config.model
+                    manifest_config.thinking_level = config.thinking_level
+                end
+                Manifest.upsert(sid, {
+                    kind = "loop_round",
+                    loop_id = opts.loop_id,
+                    iteration = opts.iteration,
+                    parent_id = lineage_id,
+                    parent_epoch = parent.conversation_epoch or 0,
+                    name = name,
+                    name_source = "explicit",
+                    task_prompt = opts.prompt,
+                    config = manifest_config,
+                    status = "active",
+                    reported = true,
+                    agent_spawned = true,
+                    created_at = Manifest.iso_now(),
+                    last_active_at = Manifest.iso_now(),
+                    run_generation = FIRST_RUN_GENERATION,
+                    session_file = child.session_file,
+                    workspace = workspace,
+                    assigned_worktree = borrowed,
+                }, workspace)
+                state.registered = true
+                state.started = false
+                round_handlers[sid] = { handlers = handlers, request = request, state = state }
+                if checkpoint() then
+                    return
+                end
+
+                local function after_config(ok, config_err)
+                    if checkpoint() then
+                        return
+                    end
+                    if not ok then
+                        fail_start(config_err or "failed to apply loop round config")
+                        return
+                    end
+                    if checkpoint() then
+                        return
+                    end
+                    send_task(child, opts.prompt, function(sent_ok, send_err)
+                        if checkpoint() then
+                            return
+                        end
+                        if sent_ok then
+                            state.started = true
+                            require("pi.ui.sessions").request_refresh()
+                            if type(handlers.on_started) == "function" then
+                                handlers.on_started(child)
+                            end
+                        else
+                            local reason = send_err or "failed to send prompt to loop round"
+                            fail_start(send_err and ("failed to send prompt to loop round: " .. send_err) or reason)
+                        end
+                    end)
+                end
+
+                if config then
+                    apply_config(child, config, after_config)
+                else
+                    after_config(true)
+                end
+            end)
+        end)
+    end)
+
+    return handle
+end
+
 ---@param child_id string
 ---@param callback fun(ok: boolean, err: string?)
 ---@param opts? { tab?: pi.TabId }
@@ -1455,6 +1810,83 @@ function M.close(child_id, callback)
         callback(true)
     end
     return stopped
+end
+
+--- Interrupt one loop-round session (loop suspend backstop). Patches the row
+--- interrupted, restores a tab viewing the round to its parent, closes the
+--- process directly (never patching `dormant`) and forgets its handler.
+---@param child_id string
+---@param reason? string
+---@return boolean interrupted True when the id named a loop-round row.
+function M.interrupt_round(child_id, reason)
+    if type(child_id) ~= "string" or child_id == "" then
+        return false
+    end
+    local entry, workspace = Manifest.locate(child_id)
+    if type(entry) ~= "table" or not Manifest.is_loop_round(entry) then
+        return false
+    end
+    local rec = round_handlers[child_id]
+    if rec and rec.state then
+        rec.state.settled = true
+        rec.state.started = false
+    end
+    round_handlers[child_id] = nil
+    local child = resolve_child(child_id)
+    if child and child.attached_tab ~= nil then
+        M.restore_parent_view(child, { focus = false })
+    end
+    local patch = { status = "interrupted", last_active_at = Manifest.iso_now() }
+    if type(reason) == "string" and reason ~= "" then
+        patch.last_error = reason
+    end
+    Manifest.patch(child_id, patch, workspace)
+    if child then
+        Sessions.close_session(child)
+        if rec and rec.state then
+            rec.state.cleaned = true
+        end
+    end
+    require("pi.ui.sessions").request_refresh()
+    return true
+end
+
+--- Trim a parent's loop-round manifest rows for one loop, keeping the newest
+--- `keep` rounds. Returns the number of rows removed; transcripts are retained.
+---@param parent pi.Session
+---@param loop_id string
+---@param keep integer
+---@return integer removed
+function M.trim_rounds(parent, loop_id, keep)
+    if type(parent) ~= "table" then
+        return 0
+    end
+    local cwd = Manifest.workspace(parent)
+    local lineage = Manifest.lineage_for_session(parent, cwd)
+    if lineage == "" then
+        lineage = parent.id
+    end
+    local removed = Manifest.trim_loop_rounds(lineage, loop_id, keep, cwd)
+    require("pi.ui.sessions").request_refresh()
+    return removed
+end
+
+--- Clear all loop-round manifest rows owned by a parent (all loops). Returns the
+--- number of rows removed; transcripts are retained.
+---@param parent pi.Session
+---@return integer removed
+function M.clear_rounds(parent)
+    if type(parent) ~= "table" then
+        return 0
+    end
+    local cwd = Manifest.workspace(parent)
+    local lineage = Manifest.lineage_for_session(parent, cwd)
+    if lineage == "" then
+        lineage = parent.id
+    end
+    local removed = Manifest.clear_loop_rounds(lineage, cwd)
+    require("pi.ui.sessions").request_refresh()
+    return removed
 end
 
 --- Revive a dormant sub-session (spawn process + switch_session).
@@ -1798,6 +2230,53 @@ function M.on_child_settled(child, aborted)
             failure_reason = "sub-agent process exited"
         end
     end
+
+    -- Dedicated loop-round lifecycle: record the outcome, hand it to the round
+    -- handler, and close the round process immediately (without the sub-agent
+    -- batch, parent prompt injection, dormant patch or reaper).
+    if Manifest.is_loop_round(entry) then
+        local final_status = was_aborted and "interrupted" or (run_failed and "failed" or "completed")
+        local rec = round_handlers[child.id]
+        local handler = rec and rec.handlers or nil
+        if rec and rec.state then
+            rec.state.settled = true
+            rec.state.started = false
+        end
+        round_handlers[child.id] = nil
+        Manifest.patch(child.id, {
+            status = final_status,
+            last_report = report,
+            last_error = run_failed and failure_reason or Manifest.REMOVE,
+            last_active_at = Manifest.iso_now(),
+        }, manifest_cwd)
+        SessionList.request_refresh()
+        if handler and type(handler.on_settled) == "function" then
+            handler.on_settled({
+                session_id = child.id,
+                session_file = path or child.session_file,
+                aborted = was_aborted,
+                error = run_failed,
+                error_message = failure_reason,
+                final_text = report,
+                status = final_status,
+            })
+        end
+        local attached = child.attached_tab ~= nil
+        local viewed = false
+        local ok_viewer, viewer = pcall(require, "pi.ui.subsession_viewer")
+        if ok_viewer and type(viewer) == "table" and type(viewer.viewed_child_id) == "function" then
+            local ok_id, viewed_id = pcall(viewer.viewed_child_id)
+            viewed = ok_id and viewed_id == child.id
+        end
+        if not attached and not viewed then
+            Sessions.close_session(child)
+            if rec and rec.state then
+                rec.state.cleaned = true
+            end
+        end
+        return
+    end
+
     local parent = Sessions.find_by_lineage(entry.parent_id)
 
     --- Finish the settle: batch accounting, manifest status, parent report.
@@ -2771,7 +3250,11 @@ function M.handle_host(parent, payload, on_done)
         local stopped = 0
         for _, target in ipairs(targets) do
             if type(target) == "string" and target ~= "" then
-                if M.close(target) then
+                local entry = Manifest.locate(target, cwd)
+                if type(entry) == "table" and Manifest.is_loop_round(entry) then
+                    -- Loop rounds are not sub-agents: stop_subagents must never
+                    -- close or patch them (loop suspend has its own path).
+                elseif M.close(target) then
                     stopped = stopped + 1
                 end
             end

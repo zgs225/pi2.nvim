@@ -2016,4 +2016,179 @@ describe("pi.loop persistence", function()
             assert.are.equal(now + 110000, snap.next_due_at)
         end)
     end)
+    describe("fresh context and round persistence (#147)", function()
+        local saved_subsessions
+        local spawn_calls
+        local trim_calls
+        local cancel_calls
+
+        before_each(function()
+            saved_subsessions = package.loaded["pi.subsessions"]
+            spawn_calls = {}
+            trim_calls = {}
+            cancel_calls = {}
+            package.loaded["pi.subsessions"] = {
+                spawn_round = function(session, opts, handlers)
+                    local call = { session = session, opts = opts, handlers = handlers }
+                    spawn_calls[#spawn_calls + 1] = call
+                    call.handle = {
+                        cancel = function(reason)
+                            cancel_calls[#cancel_calls + 1] = { call = call, reason = reason }
+                        end,
+                    }
+                    return call.handle
+                end,
+                trim_rounds = function(session, loop_id, keep)
+                    trim_calls[#trim_calls + 1] = { session = session, loop_id = loop_id, keep = keep }
+                end,
+                clear_rounds = function() end,
+                interrupt_round = function() end,
+            }
+        end)
+
+        after_each(function()
+            Loop._reset()
+            package.loaded["pi.subsessions"] = saved_subsessions
+        end)
+
+        it("saves context/round fields and roundtrips completed, running and reuse rounds", function()
+            local session = make_session({ file_name = "fresh-roundtrip.jsonl" })
+            local key = key_of(session)
+            local loop = assert(Loop.start(session, { prompt = "fresh work", interval = "5m", context = "fresh" }))
+            assert.are.equal(1, #spawn_calls)
+            assert.are.equal("fresh", record_at(path_of(key)).loops[loop.id].context)
+
+            spawn_calls[1].handlers.on_started({
+                id = "round-child-1",
+                session_file = "/tmp/round-child-1.jsonl",
+            })
+            local item = record_at(path_of(key)).loops[loop.id]
+            assert.are.equal("fresh", item.context)
+            assert.are.equal("round-child-1", item.round_session_id)
+            assert.are.equal("/tmp/round-child-1.jsonl", item.round_session_file)
+            assert.are.equal("running", item.round_status)
+            assert.are.equal("waiting", item.state)
+
+            spawn_calls[1].handlers.on_settled({
+                session_id = "round-child-1",
+                session_file = "/tmp/round-child-1.jsonl",
+                aborted = false,
+                error = false,
+                final_text = "round done",
+                status = "completed",
+            })
+            item = record_at(path_of(key)).loops[loop.id]
+            assert.are.equal("completed", item.round_status)
+            assert.are.equal("fresh", item.context)
+            assert.are.equal(1, #trim_calls)
+            assert.are.equal(5, trim_calls[1].keep)
+
+            Loop.suspend(session)
+            local persisted = Store.read(key)
+            assert.are.equal("completed", persisted.loops[loop.id].round_status)
+            local restored_session = make_session({ file_name = "fresh-roundtrip.jsonl" })
+            local restored, dropped, err = Loop.restore(restored_session, persisted, key)
+            assert.is_nil(err)
+            assert.are.equal(1, restored)
+            assert.are.equal(0, dropped)
+            local snap = assert(Loop.status(restored_session, loop.id))
+            assert.are.equal("fresh", snap.context)
+            assert.are.equal("round-child-1", snap.round_session_id)
+            assert.are.equal("/tmp/round-child-1.jsonl", snap.round_session_file)
+            assert.are.equal("completed", snap.round_status)
+
+            local running_session = make_session({ file_name = "fresh-running.jsonl" })
+            local running_key = key_of(running_session)
+            local running_loop =
+                assert(Loop.start(running_session, { prompt = "running fresh", interval = "5m", context = "fresh" }))
+            local running_call = spawn_calls[2]
+            running_call.handlers.on_started({
+                id = "round-running-2",
+                session_file = "/tmp/round-running-2.jsonl",
+            })
+            Loop.suspend(running_session)
+            assert.are.equal(1, #cancel_calls)
+            local running_item = record_at(path_of(running_key)).loops[running_loop.id]
+            assert.are.equal("interrupted", running_item.round_status)
+            assert.are.equal("waiting", running_item.state)
+            assert.are.equal("round-running-2", running_item.round_session_id)
+
+            local restored_running_session = make_session({ file_name = "fresh-running.jsonl" })
+            local r2, d2, e2 = Loop.restore(restored_running_session, Store.read(running_key), running_key)
+            assert.is_nil(e2)
+            assert.are.equal(1, r2)
+            assert.are.equal(0, d2)
+            local running_snap = assert(Loop.status(restored_running_session, running_loop.id))
+            assert.are.equal("fresh", running_snap.context)
+            assert.are.equal("interrupted", running_snap.round_status)
+            assert.are.equal("round-running-2", running_snap.round_session_id)
+
+            local reuse_session = make_session({ file_name = "reuse-round.jsonl" })
+            local reuse_key = key_of(reuse_session)
+            local reuse_loop = start_loop(reuse_session)
+            local reuse_item = record_at(path_of(reuse_key)).loops[reuse_loop.id]
+            assert.are.equal("reuse", reuse_item.context)
+            assert.are.equal("running", reuse_item.round_status)
+            assert.are.equal(reuse_session.id, reuse_item.round_session_id)
+            assert.are.equal(reuse_session.session_file, reuse_item.round_session_file)
+            respond(reuse_session.submissions[1])
+            settle(reuse_session)
+            assert.are.equal("completed", record_at(path_of(reuse_key)).loops[reuse_loop.id].round_status)
+        end)
+
+        it("decodes legacy context as reuse and drops invalid context/round fields", function()
+            local legacy_session = make_session({ file_name = "legacy-context.jsonl" })
+            local legacy_restored, legacy_dropped, legacy_err = Loop.restore(
+                legacy_session,
+                make_record({ ["abcd0001"] = make_item("abcd0001", { next_due_at = wall + 60000 }) }),
+                nil
+            )
+            assert.is_nil(legacy_err)
+            assert.are.equal(1, legacy_restored)
+            assert.are.equal(0, legacy_dropped)
+            local legacy_snap = assert(Loop.status(legacy_session, "abcd0001"))
+            assert.are.equal("reuse", legacy_snap.context)
+            assert.is_nil(legacy_snap.round_session_id)
+            assert.is_nil(legacy_snap.round_session_file)
+            assert.is_nil(legacy_snap.round_status)
+
+            local fresh_session = make_session({ file_name = "fresh-legacy-round.jsonl" })
+            local fresh_item = make_item("abcd0002", {
+                context = "fresh",
+                round_session_id = "legacy-round",
+                round_session_file = "/tmp/legacy-round.jsonl",
+                round_status = "running",
+            })
+            local fresh_restored, fresh_dropped, fresh_err =
+                Loop.restore(fresh_session, make_record({ ["abcd0002"] = fresh_item }), nil)
+            assert.is_nil(fresh_err)
+            assert.are.equal(1, fresh_restored)
+            assert.are.equal(0, fresh_dropped)
+            local fresh_snap = assert(Loop.status(fresh_session, "abcd0002"))
+            assert.are.equal("fresh", fresh_snap.context)
+            assert.are.equal("legacy-round", fresh_snap.round_session_id)
+            assert.are.equal("/tmp/legacy-round.jsonl", fresh_snap.round_session_file)
+            assert.are.equal("interrupted", fresh_snap.round_status)
+
+            local invalid_session = make_session()
+            local cases = {
+                { label = "context invalid", item = make_item("deadbeef", { context = "bogus" }) },
+                { label = "context number", item = make_item("deadbeef", { context = 42 }) },
+                { label = "round id number", item = make_item("deadbeef", { round_session_id = 42 }) },
+                { label = "round id empty", item = make_item("deadbeef", { round_session_id = "" }) },
+                { label = "round file number", item = make_item("deadbeef", { round_session_file = 42 }) },
+                { label = "round file empty", item = make_item("deadbeef", { round_session_file = "" }) },
+                { label = "round status invalid", item = make_item("deadbeef", { round_status = "bogus" }) },
+                { label = "round status number", item = make_item("deadbeef", { round_status = 42 }) },
+            }
+            for _, case in ipairs(cases) do
+                local restored, dropped, err =
+                    Loop.restore(invalid_session, make_record({ ["deadbeef"] = case.item }), nil)
+                assert.is_nil(err, case.label)
+                assert.are.equal(0, restored, case.label)
+                assert.are.equal(1, dropped, case.label)
+                assert.is_false(Loop.has_state(invalid_session), case.label)
+            end
+        end)
+    end)
 end)

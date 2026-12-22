@@ -1988,7 +1988,7 @@ describe("pi.loop", function()
             assert.is_not_nil(list_msg)
             assert.is_true(is_valid_utf8(list_msg))
             assert.is_truthy(list_msg:find("…", 1, true))
-            local list_prompt = list_msg:match(" every 5m (.*)$")
+            local list_prompt = list_msg:match(" every 5m context=reuse (.*)$")
             assert.is_not_nil(list_prompt)
             assert.is_true(vim.fn.strdisplaywidth(list_prompt) <= 80)
 
@@ -3045,6 +3045,451 @@ describe("pi.loop", function()
             settle(session2, { final_text = "missing" })
             assert.are.equal(1, count_notifications("fallback", "warn"))
             assert.is_not_nil(Loop.status(session2, loop2.id))
+        end)
+    end)
+    describe("fresh context loops (#147)", function()
+        local saved_subsessions
+        local saved_context
+        local saved_keep_rounds
+        local saved_persist
+        local spawn_calls
+        local trim_calls
+        local clear_calls
+        local interrupt_calls
+        local cancel_calls
+
+        local function install_sub_stub(no_cancel_handle)
+            spawn_calls = {}
+            trim_calls = {}
+            clear_calls = {}
+            interrupt_calls = {}
+            cancel_calls = {}
+            local sub = {
+                spawn_round = function(session, opts, handlers)
+                    local call = { session = session, opts = opts, handlers = handlers }
+                    spawn_calls[#spawn_calls + 1] = call
+                    local handle = {}
+                    if not no_cancel_handle then
+                        handle.cancel = function(reason)
+                            call.cancel_reasons = call.cancel_reasons or {}
+                            call.cancel_reasons[#call.cancel_reasons + 1] = reason
+                            cancel_calls[#cancel_calls + 1] = { call = call, reason = reason }
+                        end
+                    end
+                    call.handle = handle
+                    return handle
+                end,
+                trim_rounds = function(session, loop_id, keep)
+                    trim_calls[#trim_calls + 1] = { session = session, loop_id = loop_id, keep = keep }
+                end,
+                clear_rounds = function(session)
+                    clear_calls[#clear_calls + 1] = { session = session }
+                end,
+                interrupt_round = function(session_id, reason)
+                    interrupt_calls[#interrupt_calls + 1] = { session_id = session_id, reason = reason }
+                end,
+            }
+            package.loaded["pi.subsessions"] = sub
+            return sub
+        end
+
+        local function make_fresh_session(notices)
+            local session = make_session()
+            session.id = "parent-session-1"
+            session.session_file = test_root .. "/sessions/parent.jsonl"
+            session.chat.add_notice = function(_, text)
+                notices[#notices + 1] = text
+            end
+            return session
+        end
+
+        local function start_fresh(session, overrides)
+            local opts =
+                vim.tbl_extend("force", { prompt = "fresh work", interval = "5m", context = "fresh" }, overrides or {})
+            local loop, err = Loop.start(session, opts)
+            assert.is_nil(err)
+            assert.is_not_nil(loop)
+            return loop
+        end
+
+        before_each(function()
+            saved_subsessions = package.loaded["pi.subsessions"]
+            saved_context = Config.options.loop.context
+            saved_keep_rounds = Config.options.loop.keep_rounds
+            saved_persist = Config.options.loop.persist
+            Config.options.loop.context = "reuse"
+            Config.options.loop.keep_rounds = 5
+            Config.options.loop.persist = false
+            install_sub_stub(false)
+        end)
+
+        after_each(function()
+            Loop._reset()
+            Config.options.loop.context = saved_context
+            Config.options.loop.keep_rounds = saved_keep_rounds
+            Config.options.loop.persist = saved_persist
+            package.loaded["pi.subsessions"] = saved_subsessions
+        end)
+
+        it("parses context=, rejects duplicate/invalid values and resolves config vs opts", function()
+            local parsed = assert(Loop.parse_start_args("5m context=fresh max=2 check"))
+            assert.are.equal("fresh", parsed.context)
+            assert.are.equal("check", parsed.prompt)
+            parsed = assert(Loop.parse_start_args("context=reuse check"))
+            assert.are.equal("reuse", parsed.context)
+            assert.is_nil(assert(Loop.parse_start_args("5m check")).context)
+
+            local opts, err = Loop.parse_start_args("context=fresh context=reuse check")
+            assert.is_nil(opts)
+            assert.is_truthy(err:find("duplicate context=", 1, true))
+
+            opts, err = Loop.parse_start_args("5m context=other check")
+            assert.is_nil(opts)
+            assert.are.equal("context must be fresh or reuse", err)
+
+            Config.options.loop.context = "fresh"
+            local reuse_session = make_session()
+            local reuse = assert(Loop.start(reuse_session, { prompt = "explicit", interval = "5m", context = "reuse" }))
+            assert.are.equal("reuse", reuse.context)
+            assert.are.equal(0, #spawn_calls)
+            assert.are.equal(1, #reuse_session.submissions)
+
+            Config.options.loop.context = "bogus"
+            local fallback_session = make_session()
+            local fallback = assert(Loop.start(fallback_session, { prompt = "fallback", interval = "5m" }))
+            assert.are.equal("reuse", fallback.context)
+            assert.are.equal(0, #spawn_calls)
+
+            local fresh_session = make_session()
+            local fresh =
+                assert(Loop.start(fresh_session, { prompt = "api fresh", interval = "5m", context = "fresh" }))
+            assert.are.equal("fresh", fresh.context)
+            assert.are.equal(1, #spawn_calls)
+            assert.are.equal(0, #fresh_session.submissions)
+
+            local bad_loop, bad_err = Loop.start(make_session(), { prompt = "x", context = "bogus" })
+            assert.is_nil(bad_loop)
+            assert.are.equal("context must be fresh or reuse", bad_err)
+        end)
+
+        it("spawns a fresh round only when triggered with clean-context prompt metadata", function()
+            local notices = {}
+            local session = make_fresh_session(notices)
+            session.secret_history = "UNIQUE_PARENT_HISTORY"
+            session._detached_busy = true
+            local loop = start_fresh(session, {
+                max_iterations = 3,
+                until_marker = "DONE",
+                prompt = "do work",
+            })
+            assert.are.equal(0, #spawn_calls)
+            assert.are.equal("waiting", loop.state)
+            assert.are.equal("fresh", loop.context)
+
+            session._detached_busy = false
+            Loop.on_session_idle(session)
+            assert.are.equal(1, #spawn_calls)
+            local call = spawn_calls[1]
+            assert.are.equal(loop.id, call.opts.loop_id)
+            assert.are.equal(1, call.opts.iteration)
+            assert.are.equal("loop " .. loop.id .. " #1", call.opts.name)
+            local prompt = call.opts.prompt
+            assert.is_truthy(prompt:find(loop.id, 1, true))
+            assert.is_truthy(prompt:find("1/3", 1, true))
+            assert.is_truthy(prompt:find("context=fresh", 1, true))
+            assert.is_truthy(prompt:find(test_cwd, 1, true))
+            assert.is_truthy(prompt:find("until: DONE", 1, true))
+            assert.is_truthy(prompt:find("workspace files", 1, true))
+            assert.is_truthy(prompt:find("git", 1, true))
+            assert.is_truthy(prompt:find("no parent conversation history", 1, true))
+            assert.is_nil(prompt:find("UNIQUE_PARENT_HISTORY", 1, true))
+            assert.are.equal("do work", prompt:sub(-#"do work"))
+            assert.is_truthy(prompt:find("\n\ndo work", 1, true))
+
+            call.handlers.on_started({ id = "round-child-1", session_file = "/tmp/round-1.jsonl" })
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("running", snap.round_status)
+            assert.are.equal("round-child-1", snap.round_session_id)
+            assert.are.equal("/tmp/round-1.jsonl", snap.round_session_file)
+            assert.are.equal(0, #session.submissions)
+            assert.is_truthy(notices[1]:find(loop.id, 1, true))
+            assert.is_truthy(notices[1]:find("#1", 1, true))
+            assert.is_truthy(notices[1]:find("round-child-1", 1, true))
+
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
+            assert.is_truthy(has_notification("context=fresh", "info"))
+            assert.is_truthy(has_notification("round_session_id=round-child-1", "info"))
+            assert.is_truthy(has_notification("round_session_file=/tmp/round-1.jsonl", "info"))
+            assert.is_truthy(has_notification("round_status=running", "info"))
+            notify_log = {}
+            assert.is_true(Loop.handle_slash(session, "/loop list"))
+            assert.is_truthy(has_notification("context=fresh", "info"))
+            assert.is_truthy(has_notification("round_status=running", "info"))
+        end)
+
+        it("records reuse rounds against the parent session and settles them", function()
+            local session = make_session()
+            session.id = "parent-reuse"
+            session.session_file = "/tmp/parent-reuse.jsonl"
+            local loop = assert(Loop.start(session, { prompt = "reuse", interval = "5m" }))
+            assert.are.equal("reuse", loop.context)
+            assert.are.equal("parent-reuse", loop.round_session_id)
+            assert.are.equal("/tmp/parent-reuse.jsonl", loop.round_session_file)
+            assert.are.equal("running", loop.round_status)
+            assert.are.equal(0, #spawn_calls)
+            respond(session.submissions[1])
+            settle(session)
+            local snap = assert(Loop.status(session, loop.id))
+            assert.are.equal("completed", snap.round_status)
+            assert.are.equal("waiting", snap.state)
+        end)
+
+        it("drives on_settled until/error/aborted outcomes with trim_rounds and notices", function()
+            Config.options.loop.keep_rounds = 2
+
+            local until_notices = {}
+            local until_session = make_fresh_session(until_notices)
+            local until_loop = start_fresh(until_session, { until_marker = "DONE", prompt = "run until" })
+            local until_call = spawn_calls[1]
+            until_call.handlers.on_started({ id = "round-until", session_file = "/tmp/until.jsonl" })
+            until_call.handlers.on_settled({
+                session_id = "round-until",
+                session_file = "/tmp/until.jsonl",
+                aborted = false,
+                error = false,
+                final_text = "all DONE",
+                status = "completed",
+            })
+            assert.is_nil(Loop.status(until_session, until_loop.id))
+            assert.are.equal(1, #trim_calls)
+            assert.are.equal(until_loop.id, trim_calls[1].loop_id)
+            assert.are.equal(2, trim_calls[1].keep)
+            assert.is_truthy(until_notices[#until_notices]:find("completed", 1, true))
+            assert.is_truthy(until_notices[#until_notices]:find("all DONE", 1, true))
+
+            local ok_notices = {}
+            local ok_session = make_fresh_session(ok_notices)
+            local ok_loop = start_fresh(ok_session, { prompt = "keep going" })
+            local ok_call = spawn_calls[2]
+            ok_call.handlers.on_started({ id = "round-ok", session_file = "/tmp/ok.jsonl" })
+            ok_call.handlers.on_settled({
+                session_id = "round-ok",
+                session_file = "/tmp/ok-2.jsonl",
+                aborted = false,
+                error = false,
+                final_text = "still going",
+                status = "completed",
+            })
+            local ok_snap = assert(Loop.status(ok_session, ok_loop.id))
+            assert.are.equal("waiting", ok_snap.state)
+            assert.are.equal("completed", ok_snap.round_status)
+            assert.are.equal("round-ok", ok_snap.round_session_id)
+            assert.are.equal("/tmp/ok-2.jsonl", ok_snap.round_session_file)
+            assert.are.equal(2, #trim_calls)
+            assert.is_truthy(ok_notices[#ok_notices]:find("completed", 1, true))
+            assert.is_truthy(ok_notices[#ok_notices]:find("still going", 1, true))
+
+            local abort_notices = {}
+            local abort_session = make_fresh_session(abort_notices)
+            local abort_loop = start_fresh(abort_session, { until_marker = "DONE", prompt = "abort me" })
+            local abort_call = spawn_calls[3]
+            abort_call.handlers.on_started({ id = "round-abort", session_file = "/tmp/abort.jsonl" })
+            abort_call.handlers.on_settled({
+                session_id = "round-abort",
+                aborted = true,
+                error = false,
+                final_text = "DONE",
+                status = "interrupted",
+            })
+            local abort_snap = assert(Loop.status(abort_session, abort_loop.id))
+            assert.are.equal("paused", abort_snap.state)
+            assert.are.equal("aborted by user", abort_snap.paused_reason)
+            assert.are.equal("aborted", abort_snap.round_status)
+            assert.are.equal(0, abort_snap.consecutive_failures)
+            assert.are.equal(3, #trim_calls)
+            assert.is_truthy(abort_notices[#abort_notices]:find("aborted", 1, true))
+
+            local err_notices = {}
+            local err_session = make_fresh_session(err_notices)
+            local err_loop = start_fresh(err_session, { prompt = "fail me" })
+            local err_call = spawn_calls[4]
+            err_call.handlers.on_started({ id = "round-err", session_file = "/tmp/err.jsonl" })
+            err_call.handlers.on_settled({
+                session_id = "round-err",
+                aborted = false,
+                error = true,
+                error_message = "provider exploded",
+                status = "failed",
+            })
+            local err_snap = assert(Loop.status(err_session, err_loop.id))
+            assert.are.equal("waiting", err_snap.state)
+            assert.are.equal("failed", err_snap.round_status)
+            assert.are.equal(1, err_snap.consecutive_failures)
+            assert.are.equal(4, #trim_calls)
+            assert.is_truthy(err_notices[#err_notices]:find("failed", 1, true))
+            assert.is_truthy(err_notices[#err_notices]:find("provider exploded", 1, true))
+        end)
+
+        it("handles fresh on_error for aborted/cancelled and hard failures", function()
+            local notices = {}
+            local abort_session = make_fresh_session(notices)
+            local abort_loop = start_fresh(abort_session, { prompt = "abort error" })
+            local abort_call = spawn_calls[1]
+            abort_call.handlers.on_started({ id = "round-abort-err", session_file = "/tmp/a.jsonl" })
+            abort_call.handlers.on_error("cancelled: aborted by user", {
+                id = "round-abort-err",
+                session_file = "/tmp/a.jsonl",
+            })
+            local abort_snap = assert(Loop.status(abort_session, abort_loop.id))
+            assert.are.equal("paused", abort_snap.state)
+            assert.are.equal("aborted by user", abort_snap.paused_reason)
+            assert.are.equal("aborted", abort_snap.round_status)
+            assert.are.equal("round-abort-err", abort_snap.round_session_id)
+            assert.are.equal(1, #trim_calls)
+
+            local fail_session = make_fresh_session(notices)
+            local fail_loop = start_fresh(fail_session, { prompt = "fail error" })
+            local fail_call = spawn_calls[2]
+            fail_call.handlers.on_error("spawn broke", {
+                id = "round-fail-err",
+                session_file = "/tmp/f.jsonl",
+            })
+            local fail_snap = assert(Loop.status(fail_session, fail_loop.id))
+            assert.are.equal("paused", fail_snap.state)
+            assert.are.equal("spawn broke", fail_snap.paused_reason)
+            assert.are.equal("failed", fail_snap.round_status)
+            assert.are.equal("round-fail-err", fail_snap.round_session_id)
+            assert.are.equal("/tmp/f.jsonl", fail_snap.round_session_file)
+            assert.are.equal(1, fail_snap.consecutive_failures)
+        end)
+
+        it("ignores the parent settle for an active fresh round but keeps reuse settling", function()
+            local notices = {}
+            local fresh_session = make_fresh_session(notices)
+            local fresh_loop = start_fresh(fresh_session, { until_marker = "DONE", prompt = "parent settle" })
+            local call = spawn_calls[1]
+            call.handlers.on_started({ id = "round-parent", session_file = "/tmp/p.jsonl" })
+            Loop.on_session_settled(fresh_session, { final_text = "DONE", aborted = false, error = false })
+            local snap = assert(Loop.status(fresh_session, fresh_loop.id))
+            assert.are.equal("running", snap.state)
+            assert.are.equal("running", snap.round_status)
+            call.handlers.on_settled({
+                session_id = "round-parent",
+                aborted = false,
+                error = false,
+                final_text = "DONE",
+                status = "completed",
+            })
+            assert.is_nil(Loop.status(fresh_session, fresh_loop.id))
+
+            local reuse_session = make_session()
+            local reuse_loop = assert(Loop.start(reuse_session, {
+                prompt = "reuse settle",
+                interval = "5m",
+                until_marker = "DONE",
+            }))
+            respond(reuse_session.submissions[1])
+            Loop.on_session_settled(reuse_session, { final_text = "DONE", aborted = false, error = false })
+            assert.is_nil(Loop.status(reuse_session, reuse_loop.id))
+        end)
+
+        it("keeps pause/stop/run_now semantics for fresh rounds and trims on stop", function()
+            local notices = {}
+            local pause_session = make_fresh_session(notices)
+            local pause_loop = start_fresh(pause_session, { prompt = "pause round" })
+            local pause_call = spawn_calls[1]
+            pause_call.handlers.on_started({ id = "round-pause", session_file = "/tmp/pa.jsonl" })
+            assert.is_not_nil(Loop.pause(pause_session, pause_loop.id))
+            assert.are.equal(nil, pause_call.cancel_reasons)
+            pause_call.handlers.on_settled({ aborted = false, error = false, status = "completed" })
+            local paused_snap = assert(Loop.status(pause_session, pause_loop.id))
+            assert.are.equal("paused", paused_snap.state)
+            assert.are.equal("completed", paused_snap.round_status)
+
+            local stop_session = make_fresh_session(notices)
+            local stop_loop = start_fresh(stop_session, { prompt = "stop round" })
+            local stop_call = spawn_calls[2]
+            stop_call.handlers.on_started({ id = "round-stop", session_file = "/tmp/s.jsonl" })
+            assert.is_not_nil(Loop.stop(stop_session, stop_loop.id))
+            assert.is_nil(Loop.status(stop_session, stop_loop.id))
+            assert.are.equal(nil, stop_call.cancel_reasons)
+            assert.are.equal(2, #trim_calls)
+            assert.are.equal(stop_loop.id, trim_calls[2].loop_id)
+            stop_call.handlers.on_settled({ aborted = false, error = false, status = "completed" })
+            assert.are.equal(2, #spawn_calls)
+
+            local run_session = make_fresh_session(notices)
+            local run_loop = start_fresh(run_session, { prompt = "run now" })
+            local run_call = spawn_calls[3]
+            run_call.handlers.on_started({ id = "round-run", session_file = "/tmp/r.jsonl" })
+            assert.is_not_nil(Loop.run_now(run_session, run_loop.id))
+            assert.are.equal(3, #spawn_calls)
+            run_call.handlers.on_settled({ aborted = false, error = false, status = "completed" })
+            assert.are.equal(4, #spawn_calls)
+            assert.are.equal(2, spawn_calls[4].opts.iteration)
+        end)
+
+        it("suspends/discards/resets active fresh rounds via cancel, interrupt fallback and clear_rounds", function()
+            local notices = {}
+            local suspend_session = make_fresh_session(notices)
+            local suspend_loop = start_fresh(suspend_session, { prompt = "suspend round" })
+            local suspend_call = spawn_calls[1]
+            suspend_call.handlers.on_started({ id = "round-suspend", session_file = "/tmp/su.jsonl" })
+            Loop.suspend(suspend_session)
+            assert.is_false(Loop.has_state(suspend_session))
+            assert.are.equal(1, #cancel_calls)
+            assert.are.equal(suspend_call, cancel_calls[1].call)
+            assert.is_true(cancel_calls[1].reason ~= nil)
+            assert.is_not_nil(suspend_loop.id)
+
+            install_sub_stub(true)
+            local fallback_session = make_fresh_session(notices)
+            local fallback_loop = start_fresh(fallback_session, { prompt = "fallback interrupt" })
+            local fallback_call = spawn_calls[1]
+            fallback_call.handlers.on_started({ id = "round-fallback", session_file = "/tmp/fb.jsonl" })
+            Loop.suspend(fallback_session)
+            assert.are.equal(1, #interrupt_calls)
+            assert.are.equal("round-fallback", interrupt_calls[1].session_id)
+            assert.is_true(interrupt_calls[1].reason ~= nil)
+            assert.is_not_nil(fallback_loop.id)
+
+            install_sub_stub(false)
+            local discard_session = make_fresh_session(notices)
+            local discard_loop = start_fresh(discard_session, { prompt = "discard round" })
+            local discard_call = spawn_calls[1]
+            discard_call.handlers.on_started({ id = "round-discard", session_file = "/tmp/d.jsonl" })
+            Loop.discard(discard_session)
+            assert.is_false(Loop.has_state(discard_session))
+            assert.are.equal(1, #cancel_calls)
+            assert.are.equal(1, #clear_calls)
+            assert.are.equal(discard_session, clear_calls[1].session)
+            assert.is_not_nil(discard_loop.id)
+
+            local reset_session = make_fresh_session(notices)
+            start_fresh(reset_session, { prompt = "reset round" })
+            local reset_call = spawn_calls[1]
+            reset_call.handlers.on_started({ id = "round-reset", session_file = "/tmp/re.jsonl" })
+            Loop._reset()
+            assert.are.equal(2, #cancel_calls)
+            Loop._set_clock(function()
+                return now
+            end)
+        end)
+
+        it("validates keep_rounds config when trimming fresh rounds", function()
+            local cases = { { value = 0, expected = 0 }, { value = -1, expected = 5 }, { value = 2.5, expected = 5 } }
+            for index, case in ipairs(cases) do
+                Config.options.loop.keep_rounds = case.value
+                local session = make_session()
+                local loop = start_fresh(session, { prompt = "trim " .. index })
+                spawn_calls[#spawn_calls].handlers.on_started({
+                    id = "round-trim-" .. index,
+                    session_file = "/tmp/trim-" .. index .. ".jsonl",
+                })
+                assert.is_not_nil(Loop.stop(session, loop.id))
+                assert.are.equal(case.expected, trim_calls[#trim_calls].keep)
+            end
         end)
     end)
 end)

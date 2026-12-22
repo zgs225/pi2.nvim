@@ -671,6 +671,52 @@ describe("loops panel", function()
             assert.are.equal("○ next in 5m", compact_line)
             assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
         end)
+
+        it("shows context=fresh and round metadata on rows only when present", function()
+            local reuse = make_loop({ id = "reuse001", prompt = "reuse", context = "reuse" })
+            local reuse_line = Panel.format_line({ loop = reuse }, 0, 160, now)
+            assert.is_nil(reuse_line:find("context=", 1, true))
+            assert.is_nil(reuse_line:find("round=", 1, true))
+            assert.is_nil(reuse_line:find("round_id=", 1, true))
+
+            local fresh = make_loop({
+                id = "fresh001",
+                prompt = "fresh",
+                context = "fresh",
+                round_status = "running",
+                round_session_id = "abcdef1234567890",
+            })
+            local fresh_line = Panel.format_line({ loop = fresh }, 0, 160, now)
+            assert.is_truthy(fresh_line:find("context=fresh", 1, true))
+            assert.is_truthy(fresh_line:find("round=running", 1, true))
+            assert.is_truthy(fresh_line:find("round_id=abcdef12", 1, true))
+            assert.is_nil(fresh_line:find("abcdef1234567890", 1, true))
+
+            local dirty = make_loop({
+                id = "fresh002",
+                prompt = "fresh dirty",
+                context = "fresh",
+                round_status = "\27[31mcompleted\27[0m",
+                round_session_id = "\27[32mshortid999999\27[0m",
+            })
+            local dirty_line = Panel.format_line({ loop = dirty }, 0, 160, now)
+            assert.is_truthy(dirty_line:find("round=completed", 1, true))
+            assert.is_truthy(dirty_line:find("round_id=shortid9", 1, true))
+            assert.is_nil(dirty_line:find("\27", 1, true))
+
+            for _, width in ipairs({ 100, 60, 40, 20 }) do
+                local line, chunks = Panel.format_line({ loop = fresh }, 0, width, now)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                for _, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                end
+            end
+        end)
     end)
 
     describe("buffer safety", function()
@@ -887,6 +933,7 @@ describe("loops panel", function()
             assert.is_truthy(text:find("second prompt line", 1, true), "full prompt keeps all lines")
             assert.is_truthy(text:find("id: prev0001", 1, true))
             assert.is_truthy(text:find("state: paused", 1, true))
+            assert.is_truthy(text:find("context: reuse", 1, true))
             assert.is_truthy(text:find("source: literal", 1, true))
             assert.is_nil(text:find("prompt path:", 1, true))
             assert.is_nil(text:find("prompt truncated:", 1, true))
@@ -908,7 +955,7 @@ describe("loops panel", function()
                     meta_count = meta_count + 1
                 end
             end
-            assert.are.equal(12, meta_count)
+            assert.are.equal(13, meta_count)
 
             -- p inside the preview closes the float and restores focus to the list.
             press("p")
@@ -1072,6 +1119,59 @@ describe("loops panel", function()
             assert.is_truthy(fallback:find("last paced: 2m ago", 1, true))
             assert.is_truthy(fallback:find("delay reason: missing marker move on", 1, true))
             assert.is_nil(fallback:find("\27", 1, true))
+        end)
+
+        it("shows context and round metadata in preview", function()
+            local function preview_text(fields)
+                loops_by_session[session] = {
+                    make_loop(vim.tbl_extend("force", { id = "prevctx1", prompt = "context prompt" }, fields or {})),
+                }
+                if panel_win() == nil then
+                    Panel.open()
+                else
+                    Panel._render()
+                end
+                cursor_on_row(1)
+                press("p")
+                local _, preview_buf = find_win_by_ft("pi-loops-preview")
+                assert.is_not_nil(preview_buf)
+                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
+                press("p")
+                assert.is_nil(find_win_by_ft("pi-loops-preview"))
+                return text
+            end
+
+            local legacy = preview_text({})
+            assert.is_truthy(legacy:find("context: reuse", 1, true))
+            assert.is_nil(legacy:find("round status:", 1, true))
+            assert.is_nil(legacy:find("round session:", 1, true))
+            assert.is_nil(legacy:find("round file:", 1, true))
+
+            local reuse = preview_text({ context = "reuse", round_status = "completed" })
+            assert.is_truthy(reuse:find("context: reuse", 1, true))
+            assert.is_truthy(reuse:find("round status: completed", 1, true))
+
+            local fresh = preview_text({
+                context = "fresh",
+                round_status = "running",
+                round_session_id = "roundid1234567890",
+                round_session_file = "/tmp/sessions/round.jsonl",
+            })
+            assert.is_truthy(fresh:find("context: fresh", 1, true))
+            assert.is_truthy(fresh:find("round status: running", 1, true))
+            assert.is_truthy(fresh:find("round session: roundid1234567890", 1, true))
+            assert.is_truthy(fresh:find("round file: /tmp/sessions/round.jsonl", 1, true))
+
+            local dirty = preview_text({
+                context = "fresh",
+                round_status = "\27[31mfailed\27[0m",
+                round_session_id = "\27[32mroundid2\27[0m",
+                round_session_file = "\27[33m/tmp/a\nb.jsonl\27[0m",
+            })
+            assert.is_truthy(dirty:find("round status: failed", 1, true))
+            assert.is_truthy(dirty:find("round session: roundid2", 1, true))
+            assert.is_truthy(dirty:find("round file: /tmp/a b.jsonl", 1, true))
+            assert.is_nil(dirty:find("\27", 1, true))
         end)
 
         it("previews cron/tz and an absolute UTC next wall without interval metadata", function()

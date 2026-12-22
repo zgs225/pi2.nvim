@@ -808,6 +808,15 @@ function M.dispatch(parent, opts, callback)
                     callback({ error = ("item %d: unknown sub-agent target %q"):format(i, item.target) })
                     return
                 end
+                if Manifest.is_loop_round(entry) then
+                    callback({
+                        error = ("item %d: target %q is a loop round session, not a sub-agent target"):format(
+                            i,
+                            item.target
+                        ),
+                    })
+                    return
+                end
                 if entry.parent_id ~= lineage_id then
                     callback({
                         error = ("item %d: target %q is not a sub-agent of this session"):format(i, item.target),
