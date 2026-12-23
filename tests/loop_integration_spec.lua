@@ -198,11 +198,11 @@ describe("loop integration", function()
 
             sl:set_loop_summary({ total = 2, waiting = 1, running = 1, paused = 0 })
             local text = status_row()
-            assert.is_truthy(text:find("↻ 2 active · running", 1, true))
+            assert.is_truthy(text:find("↻ 2 active · 1 running · 1 waiting", 1, true))
 
             sl:set_loop_summary({ total = 2, waiting = 1, running = 0, paused = 1 })
             text = status_row()
-            assert.is_truthy(text:find("↻ 2 active · 1 paused", 1, true))
+            assert.is_truthy(text:find("↻ 2 active · 1 waiting · 1 paused", 1, true))
 
             sl:set_loop_summary({ total = 2, waiting = 0, running = 0, paused = 2 })
             text = status_row()

@@ -8,6 +8,7 @@
 
 local Config = require("pi.config")
 local Sidebar = require("pi.ui.sidebar")
+local LoopView = require("pi.loop_view")
 
 -- Stub session manager + core before the panel is required (the panel itself
 -- lazy-requires both, but specs should never reach the real implementations).
@@ -59,6 +60,14 @@ local function install_core_defaults()
     end
     core_stub.list = function(session)
         return loops_by_session[session] or {}
+    end
+    core_stub.views = function(session, opts)
+        local out = {}
+        local t = type(opts) == "table" and opts.now or now
+        for _, loop in ipairs(loops_by_session[session] or {}) do
+            out[#out + 1] = LoopView.build({ live = true, loop = loop, rounds = {} }, { now = t })
+        end
+        return out
     end
     core_stub.pause = function(session, id)
         api_calls[#api_calls + 1] = { name = "pause", session = session, id = id }

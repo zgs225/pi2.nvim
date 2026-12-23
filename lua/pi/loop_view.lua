@@ -468,6 +468,14 @@ function M.build(input, opts)
     end
     counts.events = #events
 
+    if iteration == 0 then
+        for _, candidate in ipairs(rounds) do
+            local it = posint(candidate.iteration) or 0
+            if it > iteration then
+                iteration = it
+            end
+        end
+    end
     local created_at = posint(meta and meta.created_at) or posint(snapshot and snapshot.created_at)
     local started_at = created_at
     for _, candidate in ipairs(rounds) do

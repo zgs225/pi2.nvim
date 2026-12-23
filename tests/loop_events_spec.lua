@@ -416,10 +416,10 @@ describe("loop active-round statusline", function()
                 active_round = { iteration = 23, status = "running", started_at = now - 38 * 60 * 1000 },
             },
         })
-        assert.are.equal("PiLoopStatus", hl)
+        assert.are.equal("PiLoopRoundRunning", hl)
         assert.is_not_nil(text:find("R23", 1, true), text)
         assert.is_not_nil(text:find("running", 1, true), text)
-        assert.is_not_nil(text:find("38m", 1, true), text)
+        assert.is_not_nil(text:find("38:00", 1, true), text)
 
         local missing_start, _ = loop({
             loop_summary = {
@@ -435,9 +435,9 @@ describe("loop active-round statusline", function()
 
         local glyph = Config.options.labels.loop_message
         local old = loop({ loop_summary = { total = 2, waiting = 1, running = 1, paused = 0 } })
-        assert.are.equal(glyph .. " 2 active · running", old)
+        assert.are.equal(glyph .. " 2 active · 1 running · 1 waiting", old)
         local waiting = loop({ loop_summary = { total = 2, waiting = 1, running = 0, paused = 1 } })
-        assert.are.equal(glyph .. " 2 active · 1 paused", waiting)
+        assert.are.equal(glyph .. " 2 active · 1 waiting · 1 paused", waiting)
         local paused = loop({ loop_summary = { total = 2, waiting = 0, running = 0, paused = 2 } })
         assert.are.equal("⏸ 2 paused", paused)
     end)

@@ -1,4 +1,4 @@
--- Loop cards in the chat history: the pure `pi.ui.chat.loop_card` projection
+-- Loop cards in the chat history: the pure `pi.ui.loop_card` projection
 -- and the History/Chat wiring (first event creates the card, later events
 -- update it in place, no view falls back to the plain event line).
 -- Hermetic: headless buffers and pure view tables only; no real pi process,
@@ -11,7 +11,7 @@ local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
 local Chat = require("pi.ui.chat")
 local View = require("pi.loop_view")
-local LoopCard = require("pi.ui.chat.loop_card")
+local LoopCard = require("pi.ui.loop_card")
 
 local TAB = 2823
 
@@ -109,14 +109,16 @@ describe("loop card projection", function()
         )
         assert.is_true(#rows >= 1)
         local header = rows[1]
-        assert.are.equal("● Deploy checks · fresh · R1/2 · running 1m", header.text)
+        assert.are.equal("● Deploy checks · running 1m · R1/2", header.text)
         assert.is_truthy(header.spans[1])
         assert.are.equal(0, header.spans[1][1])
         assert.are.equal("●", header.text:sub(header.spans[1][1] + 1, header.spans[1][2]))
-        assert.are.equal("PiLoopsListRunning", header.spans[1][3])
-        local meta = header.spans[#header.spans]
-        assert.are.equal("PiLoopEventMeta", meta[3])
-        assert.are.equal(" · fresh · R1/2 · running 1m", header.text:sub(meta[1] + 1, meta[2]))
+        assert.are.equal("PiLoopCardTitle", header.spans[1][3])
+        local groups = {}
+        for _, span in ipairs(header.spans) do
+            groups[span[3]] = true
+        end
+        assert.is_true(groups.PiLoopCardMeta)
     end)
 
     it("renders one row per round with outcome, duration and detail", function()
@@ -142,18 +144,21 @@ describe("loop card projection", function()
                     },
                 },
             }, { now = now }),
-            { now = now }
+            { now = now, expanded = true, max_rounds = 10 }
         )
-        assert.are.equal("○ Deploy checks · fresh · R3/2 · next round in 5m", rows[1].text)
-        assert.are.equal("  ✗ R3 failed after 4s: boom", rows[2].text)
-        assert.are.equal("  ⚠ R2 aborted after 5s", rows[3].text)
-        assert.are.equal("  ✓ R1 finished in 3s — did the thing", rows[4].text)
-        -- glyph and error-detail highlights
-        assert.are.equal("PiLoopEventFailed", rows[2].spans[1][3])
-        assert.are.equal("✗", rows[2].text:sub(rows[2].spans[1][1] + 1, rows[2].spans[1][2]))
-        local last = rows[2].spans[#rows[2].spans]
-        assert.are.equal("PiError", last[3])
-        assert.are.equal(": boom", rows[2].text:sub(last[1] + 1, last[2]))
+        assert.are.equal("○ Deploy checks · waiting · next in 5m · R3/2", rows[1].text)
+        assert.are.equal("  ✗ failed after 4s boom", rows[2].text)
+        assert.are.equal("  ✗ R3 failed after 4s boom", rows[3].text)
+        assert.are.equal("  ⚠ R2 aborted after 5s", rows[4].text)
+        assert.are.equal("  ✓ R1 finished in 3s — did the thing", rows[5].text)
+        assert.are.equal("  ▾ <CR> collapse", rows[6].text)
+        -- fixed card highlight groups; errors stay distinct from completed rounds
+        assert.are.equal("PiLoopCardError", rows[2].spans[1][3])
+        local failed_row = rows[3]
+        assert.are.equal("PiLoopCardError", failed_row.spans[1][3])
+        local last = failed_row.spans[#failed_row.spans]
+        assert.are.equal("PiLoopCardError", last[3])
+        assert.is_truthy(failed_row.text:sub(last[1] + 1, last[2]):find("boom", 1, true))
     end)
 
     it("renders closed loops with their close reason and hidden-round note", function()
@@ -168,11 +173,11 @@ describe("loop card projection", function()
             }),
             { now = 100, max_rounds = 1 }
         )
-        assert.are.equal("✓ Deploy checks · reuse · R0 · finished · max iterations", rows[1].text)
-        assert.are.equal("PiLoopEventFinished", rows[1].spans[1][3])
-        assert.are.equal("  ✓ R1 finished in 1s", rows[2].text)
-        assert.are.equal("  … +4 earlier rounds · ledger truncated", rows[3].text)
-        assert.are.equal("PiLoopEventMeta", rows[3].spans[1][3])
+        assert.are.equal("■ Deploy checks · closed · max iterations · R1", rows[1].text)
+        assert.are.equal("PiLoopCardMuted", rows[1].spans[1][3])
+        assert.are.equal("  ✓ finished in 1s", rows[2].text)
+        assert.are.equal("  ▸ 1 round · <CR> expand · ledger truncated", rows[3].text)
+        assert.are.equal("PiLoopCardMuted", rows[3].spans[1][3])
     end)
 
     it("hard-wraps long round detail within the width with aligned continuation rows", function()
@@ -247,9 +252,9 @@ describe("loop card history wiring", function()
             message = "Deploy checks · Round #1 started",
         }, { view = v1 })
         pump()
-        local card_row = row_with(h, "Deploy checks · fresh · R1/2 · running")
+        local card_row = row_with(h, "Deploy checks · running 1m · R1/2")
         assert.is_not_nil(card_row)
-        assert.is_true(row_has_hl(h, card_row, "PiLoopsListRunning"))
+        assert.is_true(row_has_hl(h, card_row, "PiLoopCardTitle"))
         assert.is_nil(text_of(h):find("Round #1 started", 1, true), "event text is not rendered on the card path")
 
         -- round settles: the same card is rebuilt from the new view, in place
@@ -270,10 +275,10 @@ describe("loop card history wiring", function()
         }, { view = v2 })
         pump()
         assert.are.equal(1, count_of(h, "Deploy checks"), "card must update in place, not append")
-        assert.is_not_nil(row_with(h, "next round in 5m"))
-        local round_row = row_with(h, "R1 finished in 3s — all good")
+        assert.is_not_nil(row_with(h, "waiting · next in 5m · R1/2"))
+        local round_row = row_with(h, "finished in 3s — all good")
         assert.is_not_nil(round_row)
-        assert.is_true(row_has_hl(h, round_row, "PiLoopEventFinished"))
+        assert.is_true(row_has_hl(h, round_row, "PiLoopCardResult"))
         assert.is_nil(text_of(h):find("running 1m", 1, true), "stale running state must be replaced")
         assert.are.equal(before, #lines_of(h), "same-shaped view replaces the same rows")
 
@@ -327,7 +332,7 @@ describe("loop card history wiring", function()
         }, { view = v2 })
         pump()
         assert.are_not_nil(row_with(h, "user question"), "later content survives the card update")
-        assert.is_not_nil(row_with(h, "R1 aborted after 2s — cancelled"))
+        assert.is_not_nil(row_with(h, "aborted after 2s — cancelled"))
         assert.are.equal(1, count_of(h, "Deploy checks"))
     end)
 
@@ -358,7 +363,7 @@ describe("loop card history wiring", function()
         pump()
         assert.are.equal(1, count_of(h, "Alpha"))
         assert.are.equal(1, count_of(h, "Beta"))
-        assert.are_not_nil(row_with(h, "Beta · fresh · R1/2 · next round in 2m"))
+        assert.are_not_nil(row_with(h, "Beta · waiting · next in 2m · R1/2"))
 
         h:clear()
         assert.is_nil(next(h._loop_cards or {}), "clear drops card anchors")

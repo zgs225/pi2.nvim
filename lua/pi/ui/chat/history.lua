@@ -4902,9 +4902,6 @@ function History:add_loop_event(event, opts)
         return
     end
     local loop_id = type(event.loop_id) == "string" and event.loop_id or ""
-    if loop_id == "" then
-        return
-    end
     -- Dedupe per loop: two loops sharing a prompt (same message text) must
     -- each keep their own card.
     self._loop_event_seen = self._loop_event_seen or {}
@@ -4937,7 +4934,27 @@ function History:add_loop_event(event, opts)
             self._startup_block_line_count = 0
         end
 
-        self:_render_loop_card(event, view)
+        if loop_id == "" or type(view) ~= "table" then
+            local icon = event.severity == "error" and "✗" or event.severity == "warn" and "⚠" or "↻"
+            local prefix = icon .. " "
+            local prefix_w = vim.fn.strdisplaywidth(prefix)
+            local body_w = math.max(1, self:_history_width() - 2 - prefix_w - 1)
+            local chunks = Text.wrap(message, body_w)
+            local lines = {} ---@type string[]
+            local indent = string.rep(" ", prefix_w)
+            for i, chunk in ipairs(chunks) do
+                lines[#lines + 1] = (i == 1) and (prefix .. chunk) or (indent .. chunk)
+            end
+            local start = self:_append_lines(lines)
+            for i, line in ipairs(lines) do
+                vim.api.nvim_buf_set_extmark(self._buf, ns, start + i - 1, 0, {
+                    end_col = #line,
+                    hl_group = "PiLoopCardMuted",
+                })
+            end
+        else
+            self:_render_loop_card(event, view)
+        end
         self:_maybe_scroll()
     end)
 end
