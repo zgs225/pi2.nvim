@@ -2,6 +2,8 @@
 
 ## 2026-12-23
 
+- **FIXED:** `gy` / `:PiCopy` copy the reply of an assistant message that follows a tool-only message in the same turn. Grouped rendering labels the assistant once per turn, so every later message of the turn opens a label-less segment instead of a label row; that segment's copy anchor was registered on the row its prose grows into with right gravity, and the streamed text dragged the mark to the end of the message. The reply's rows therefore fell inside the preceding entry — which, for a tool-only message, has no text — so `gy` anywhere in a fully rendered reply reported `Nothing to copy: this message has no text yet` (and on a resumed session the whole block, not just the last message, could resolve to the textless entry). Segment anchors are now left-gravity, `_resolved_entries` sorts by row then insertion order and keeps one entry per row preferring the one that carries text, and a user-block realign preserves each anchor's own gravity instead of forcing right gravity. Covered by `tests/chat_copy_spec.lua`; no documentation change (the documented source-text contract is what now holds).
+
 - **FIXED:** the Loop Builder form float (`lua/pi/ui/loop_form.lua`) no longer changes its width or horizontal position when the selection moves with `j`/`k`: its width is measured once when the form opens from every field hint and the summary (selection-independent), grows only when a longer value or error needs more room up to `dialog.max_width`, and re-measures from scratch on `VimResized`. Covered by `tests/loop_form_spec.lua`; docs updated (`doc/ui.md`).
 
 ## 2026-12-22
