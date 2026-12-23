@@ -59,7 +59,7 @@ M.PI_COMMAND_ORDER = { "start", "form", "list", "status", "pause", "resume", "ru
 
 ---@type table<string, string>
 M.PI_COMMAND_DESCRIPTIONS = {
-    console = "Open the Loop Console",
+    console = "Open the Loop task center",
 }
 
 ---@type table<string, boolean>

@@ -1,7 +1,19 @@
---- Loop Console — a centered, read-oriented overview of the current session's
---- timed loops: active loops, history-only closed loops, recent rounds
---- (openable read-only via `pi.ui.subsession_viewer.open_round`) and recent
---- history events. Loaded lazily by `:PiLoop console` / the Loops panel.
+--- Loop Console — the loop task center.
+---
+--- A grouped task list (running / waiting-or-paused / closed) and the selected
+--- task's detail: phase, iteration, close reason, elapsed/next-due, context,
+--- schedule, full prompt and the round log with the selected round's summary,
+--- error and usage. Wide layouts (>= 120 columns) show both columns side by
+--- side in one floating buffer; narrow layouts drill down (`<CR>` opens the
+--- detail, `q`/`<Esc>`/`<BS>` returns to the list).
+---
+--- Every line is derived from the shared `pi.loop.views(session)` projection
+--- (`pi.LoopView`): one call per render, no per-loop `Loop.rounds` calls, and
+--- no raw event text replay (the activity audit prints a human-readable event
+--- kind plus round/clock only). Read-only except the explicit loop controls
+--- (pause/resume, run now, stop with confirmation, new-loop form); a round
+--- opens the read-only subsession viewer and nothing here ever spawns or
+--- revives a session. Loaded lazily by `:PiLoop console` and the Loops panel.
 
 local M = {}
 
@@ -9,9 +21,29 @@ local uv = vim.uv or vim.loop
 local ns = vim.api.nvim_create_namespace("pi-loop-console")
 local augroup = vim.api.nvim_create_augroup("PiLoopConsole", { clear = true })
 
+--- Narrow layouts drill down; at or above this window width the list and the
+--- detail share the buffer side by side.
+local WIDE_MIN = 120
+
+local MAX_ROUNDS = 12
+local MAX_PROMPT_LINES = 6
+local MAX_ROUNDS_LIST = 10
+local MAX_EVENTS = 3
+
 ---@class pi.LoopConsoleTarget
----@field loop_id string
----@field round? table
+---@field view? pi.LoopView
+---@field round? pi.LoopViewRound
+
+---@class pi.ConsoleLine
+---@field text string
+---@field chunks [integer, integer, string][]
+---@field target? pi.LoopConsoleTarget
+
+---@class pi.LoopConsoleRender
+---@field lines string[]
+---@field chunks table<integer, [integer, integer, string][]>
+---@field targets table<integer, pi.LoopConsoleTarget>
+---@field rows { first: integer, last: integer, view: pi.LoopView }[]
 
 ---@type integer?
 local win = nil
@@ -27,24 +59,29 @@ local refresh_scheduled = false
 local generation = 0
 ---@type table<integer, pi.LoopConsoleTarget>
 local line_targets = {}
----@type table<string, table[]>
-local rendered_rounds = {}
----@type table<string, table>
-local rendered_loops = {}
+---@type string?
+local selected_loop_id = nil
+---@type integer?
+local selected_round_iteration = nil
+---@type "list"|"detail"
+local mode = "list"
 ---@type integer?
 local help_win = nil
 ---@type integer?
 local help_buf = nil
+---@type boolean
+local syncing = false
 
-local FOOTER = "q close · o open round · R refresh · p pause/resume · e run now · x stop · n new loop · ? help"
+local FOOTER = "q close/back · <CR> detail/round · o open round · R refresh · p pause/resume · e run now · x stop · n new loop · ? help"
 
 local HELP_LINES = {
-    "q, <Esc>   close",
+    "q, <Esc>   close (or return from the detail on narrow layouts)",
+    "<CR>       narrow list: open the task detail · detail: open the selected round (read-only)",
+    "o          open the selected round (read-only)",
     "R          refresh",
-    "o, <CR>    open the round under the cursor (read-only)",
-    "p          pause / resume the loop under the cursor",
-    "e          run the loop under the cursor once now",
-    "x          stop the loop (confirms; current round continues)",
+    "p          pause / resume the selected loop",
+    "e          run the selected loop once now",
+    "x          stop the selected loop (confirms; the current round continues)",
     "n          new loop (Loop Builder form)",
     "?          toggle this help",
 }
@@ -80,14 +117,14 @@ local function presenter()
     return {}
 end
 
----@param text any
+---@param value any
 ---@return string
-local function sanitize_text(text)
-    if type(text) ~= "string" then
-        text = text == nil and "" or tostring(text)
+local function sanitize_text(value)
+    if type(value) ~= "string" then
+        value = value == nil and "" or tostring(value)
     end
-    text = text:gsub("[\r\n]+", " "):gsub("\t", " ")
-    return (text:gsub("[%z\1-\8\11\12\14-\31]", ""))
+    value = value:gsub("[\r\n]+", " "):gsub("\t", " ")
+    return (value:gsub("[%z\1-\8\11\12\14-\31]", ""))
 end
 
 ---@param ms any
@@ -107,33 +144,133 @@ local function format_duration(ms)
     return string.format("%dm", math.floor(n / 60000))
 end
 
----@param text any
+---@param at any
 ---@return string
-local function title_from_prompt(text)
-    local P = presenter()
-    if type(P.title_from_prompt) == "function" then
-        local ok, out = pcall(P.title_from_prompt, text, 48)
-        if ok and type(out) == "string" and out ~= "" then
-            return out
-        end
+local function clock_of(at)
+    local n = tonumber(at)
+    if not n then
+        return ""
     end
-    return sanitize_text(text)
+    local ok, out = pcall(os.date, "%H:%M:%S", math.floor(n / 1000))
+    if ok and type(out) == "string" then
+        return out
+    end
+    return ""
 end
 
----@param status any
+--- Truncate `text` to at most `max_width` display cells, appending an
+--- ellipsis when anything is dropped.
+---@param text string
+---@param max_width integer
 ---@return string
-local function status_label(status)
-    local P = presenter()
-    if type(P.status_label) == "function" then
-        local ok, out = pcall(P.status_label, status)
-        if ok and type(out) == "string" and out ~= "" then
-            return out
+local function fit_width(text, max_width)
+    if max_width <= 0 then
+        return ""
+    end
+    if vim.fn.strdisplaywidth(text) <= max_width then
+        return text
+    end
+    local budget = max_width - 1
+    if budget <= 0 then
+        return "…"
+    end
+    local out = {}
+    local used = 0
+    local len = vim.fn.strchars(text)
+    for i = 0, len - 1 do
+        local ch = vim.fn.strcharpart(text, i, 1)
+        local w = vim.fn.strdisplaywidth(ch)
+        if used + w > budget then
+            break
+        end
+        out[#out + 1] = ch
+        used = used + w
+    end
+    return table.concat(out) .. "…"
+end
+
+--- Begin a line from `{ text, hl }` pieces (byte-offset chunks).
+---@param pieces { text: string, hl?: string }[]
+---@return pi.ConsoleLine
+local function line_of(pieces)
+    local parts = {}
+    local chunks = {}
+    local pos = 0
+    for _, piece in ipairs(pieces) do
+        local value = sanitize_text(type(piece) == "table" and piece.text or piece)
+        if value ~= "" then
+            parts[#parts + 1] = value
+            local start = pos
+            pos = pos + #value
+            if type(piece) == "table" and piece.hl and pos > start then
+                chunks[#chunks + 1] = { start, pos, piece.hl }
+            end
         end
     end
-    if status == "completed" or status == "finished" then
-        return "finished"
+    return { text = table.concat(parts), chunks = chunks }
+end
+
+--- Clamp a line to `width` display cells (chunks clamped to byte offsets).
+---@param line pi.ConsoleLine
+---@param width integer
+---@return pi.ConsoleLine
+local function fit_line(line, width)
+    local fitted = fit_width(line.text, width)
+    if fitted == line.text then
+        return { text = line.text, chunks = line.chunks, target = line.target }
     end
-    return sanitize_text(status or "unknown")
+    local chunks = {}
+    for _, chunk in ipairs(line.chunks) do
+        local start_col = math.min(chunk[1], #fitted)
+        local end_col = math.min(chunk[2], #fitted)
+        if end_col > start_col then
+            chunks[#chunks + 1] = { start_col, end_col, chunk[3] }
+        end
+    end
+    return { text = fitted, chunks = chunks, target = line.target }
+end
+
+---@param line pi.ConsoleLine
+---@param width integer
+---@return string
+local function pad_text(line, width)
+    local cells = vim.fn.strdisplaywidth(line.text)
+    if cells >= width then
+        return line.text
+    end
+    return line.text .. string.rep(" ", width - cells)
+end
+
+---@param value any
+---@param width integer
+---@return string[]
+local function wrap_text(value, width)
+    local out = {}
+    local budget = math.max(4, width)
+    for _, paragraph in ipairs(vim.split(sanitize_text(value), "\n", { plain = true })) do
+        if paragraph == "" then
+            out[#out + 1] = ""
+        else
+            local current = {}
+            local used = 0
+            local len = vim.fn.strchars(paragraph)
+            for i = 0, len - 1 do
+                local ch = vim.fn.strcharpart(paragraph, i, 1)
+                local w = vim.fn.strdisplaywidth(ch)
+                if used + w > budget and #current > 0 then
+                    out[#out + 1] = table.concat(current)
+                    current = {}
+                    used = 0
+                end
+                current[#current + 1] = ch
+                used = used + w
+            end
+            if #current > 0 then
+                out[#out + 1] = table.concat(current)
+            end
+        end
+    end
+    return out
 end
 
 ---@return pi.Session?
@@ -169,415 +306,639 @@ local function now_ms()
     return math.floor(uv.hrtime() / 1e6)
 end
 
+--- Every loop this session knows about, projected once (live first, then
+--- closed/history-only). Never raises.
 ---@param target_session pi.Session
----@return table[]
-local function fetch_loops(target_session)
+---@return pi.LoopView[]
+local function fetch_views(target_session)
     local Loop = loop_api()
-    if not Loop or type(Loop.list) ~= "function" then
+    if not Loop or type(Loop.views) ~= "function" then
         return {}
     end
-    local ok, list = pcall(Loop.list, target_session)
-    if ok and type(list) == "table" then
-        return list
+    local ok, views = pcall(Loop.views, target_session, { now = now_ms() })
+    if ok and type(views) == "table" then
+        return views
     end
     return {}
 end
 
----@param target_session pi.Session
----@return table
-local function fetch_history(target_session)
-    local Loop = loop_api()
-    if Loop and type(Loop.history) == "function" then
-        local ok, history = pcall(Loop.history, target_session)
-        if ok and type(history) == "table" then
-            return {
-                loops = type(history.loops) == "table" and history.loops or {},
-                rounds = type(history.rounds) == "table" and history.rounds or {},
-                events = type(history.events) == "table" and history.events or {},
-            }
-        end
-    end
-    return { loops = {}, rounds = {}, events = {} }
-end
+-- Display vocabulary ----------------------------------------------------------
 
----@param target_session pi.Session
----@param loop_id string
----@param history table
----@return table[]
-local function fetch_rounds(target_session, loop_id, history)
-    local Loop = loop_api()
-    if Loop and type(Loop.rounds) == "function" then
-        local ok, rounds = pcall(Loop.rounds, target_session, loop_id)
-        if ok and type(rounds) == "table" and #rounds > 0 then
-            return rounds
-        end
-    end
-    local from_history = history and type(history.rounds) == "table" and history.rounds[loop_id] or nil
-    if type(from_history) == "table" then
-        return from_history
-    end
-    return {}
-end
-
----@param loop table
----@return table?
-local function round_from_snapshot(loop)
-    local id = type(loop) == "table" and loop.round_session_id or nil
-    local file = type(loop) == "table" and loop.round_session_file or nil
-    local status = type(loop) == "table" and loop.round_status or nil
-    if
-        (type(id) ~= "string" or id == "")
-        and (type(file) ~= "string" or file == "")
-        and (type(status) ~= "string" or status == "")
-    then
-        return nil
-    end
-    if type(status) ~= "string" or status == "" then
-        status = loop.state == "running" and "running" or "completed"
-    end
-    return {
-        loop_id = loop.id,
-        iteration = tonumber(loop.iterations) or 0,
-        status = status,
-        round_session_id = id,
-        round_session_file = file,
-        title = loop.title,
-        started_at = loop.last_started_at,
-        settled_at = loop.last_settled_at,
-    }
-end
-
----@param loop table
----@param meta? table
+---@param view pi.LoopView
 ---@return string
-local function loop_title(loop, meta)
-    if type(loop) == "table" and type(loop.title) == "string" and loop.title ~= "" then
-        return sanitize_text(loop.title)
+local function phase_hl(view)
+    if (tonumber(view.consecutive_failures) or 0) > 0 and view.phase ~= "running" then
+        return "PiLoopRoundFailed"
     end
-    if type(meta) == "table" and type(meta.title) == "string" and meta.title ~= "" then
-        return sanitize_text(meta.title)
+    if view.phase == "running" then
+        return "PiLoopRoundRunning"
     end
-    if type(loop) == "table" and type(loop.prompt) == "string" and loop.prompt ~= "" then
-        return sanitize_text(title_from_prompt(loop.prompt))
-    end
-    return type(loop) == "table" and sanitize_text(loop.id or "loop") or "loop"
+    return "PiLoopConsoleMuted"
 end
 
----@param loop table
----@return string, string
-local function loop_dot(loop)
-    local failures = tonumber(type(loop) == "table" and loop.consecutive_failures or 0) or 0
-    local state = type(loop) == "table" and loop.state or "waiting"
-    if failures > 0 and state ~= "running" then
-        return "✗", "PiLoopsListFailure"
+---@param view pi.LoopView
+---@return string
+local function phase_dot(view)
+    if (tonumber(view.consecutive_failures) or 0) > 0 and view.phase ~= "running" then
+        return "✗"
     end
-    if state == "running" then
-        return "●", "PiLoopsListRunning"
+    if view.phase == "running" then
+        return "●"
     end
-    if state == "waiting" then
-        return "○", "PiLoopsListWaiting"
+    if view.phase == "waiting" then
+        return "○"
     end
-    return "◌", "PiLoopsListPaused"
+    if view.phase == "paused" then
+        return "◌"
+    end
+    return "◇"
 end
 
----@class pi.LoopConsoleRender
----@field lines string[]
----@field chunks table<integer, [integer, integer, string][]>
----@field targets table<integer, pi.LoopConsoleTarget>
+---@param view pi.LoopView
+---@return string
+local function iter_text(view)
+    local iteration = tonumber(view.iteration) or 0
+    local max = tonumber(view.max_iterations)
+    if max then
+        return string.format("R%d/%d", iteration, max)
+    end
+    return "R" .. tostring(iteration)
+end
 
----@param text any
----@param opts? { hl?: string, chunks?: [integer, integer, string][], target?: pi.LoopConsoleTarget }
----@return integer line_index
-local function add_line(render, text, opts)
-    local line = sanitize_text(text)
-    render.lines[#render.lines + 1] = line
+--- Elapsed (running) or next-due / close-reason (otherwise).
+---@param view pi.LoopView
+---@param now integer
+---@return string
+local function when_text(view, now)
+    if view.phase == "running" then
+        local started = (view.current_round and view.current_round.started_at) or view.started_at
+        if started then
+            return format_duration(math.max(0, now - started))
+        end
+        return ""
+    end
+    if view.phase == "waiting" then
+        local due = tonumber(view.next_due_at)
+        if due then
+            return due <= now and "due now" or ("next in " .. format_duration(due - now))
+        end
+        return ""
+    end
+    if view.phase == "paused" then
+        if type(view.paused_reason) == "string" and view.paused_reason ~= "" then
+            return sanitize_text(view.paused_reason)
+        end
+        return ""
+    end
+    if type(view.close_reason_label) == "string" and view.close_reason_label ~= "" then
+        return sanitize_text(view.close_reason_label)
+    end
+    return ""
+end
+
+--- Latest round result snippet (error, then headline, then excerpt).
+---@param view pi.LoopView
+---@return string, string? hl
+local function snippet_of(view)
+    local round = view.latest_round or view.current_round
+    if type(round) ~= "table" then
+        return "", nil
+    end
+    if type(round.error) == "string" and round.error ~= "" then
+        return sanitize_text(round.error), "PiLoopCardError"
+    end
+    local snippet = round.headline or round.excerpt
+    if type(snippet) == "string" and snippet ~= "" then
+        return sanitize_text(snippet), "PiLoopCardResult"
+    end
+    return "", nil
+end
+
+---@param round pi.LoopViewRound
+---@param now integer
+---@return string glyph, string hl, string label
+local function round_glyph(round, now)
+    local status = round.status or "running"
+    local duration = round.duration
+    if not duration and tonumber(round.duration_ms) then
+        duration = format_duration(round.duration_ms)
+    end
+    if status == "running" then
+        local started = tonumber(round.started_at)
+        local elapsed = started and format_duration(math.max(0, now - started)) or nil
+        return "↻", "PiLoopRoundRunning", elapsed and ("running " .. elapsed) or "running"
+    end
+    if status == "completed" then
+        return "✓", "PiLoopRoundSuccess", duration and ("finished in " .. duration) or "finished"
+    end
+    if status == "failed" then
+        return "✗", "PiLoopRoundFailed", duration and ("failed after " .. duration) or "failed"
+    end
+    if status == "aborted" then
+        return "⚠", "PiLoopRoundAborted", duration and ("aborted after " .. duration) or "aborted"
+    end
+    if status == "interrupted" then
+        return "⊘", "PiLoopRoundInterrupted", duration and ("interrupted after " .. duration) or "interrupted"
+    end
+    return "·", "PiLoopConsoleMuted", sanitize_text(round.status_label or status)
+end
+
+--- Rounds shown for one view: the live round first (when it is not already in
+--- the ledger projection), newest first, capped.
+---@param view pi.LoopView
+---@return pi.LoopViewRound[]
+local function rounds_of(view)
+    local list = {}
+    local seen_running = false
+    local current = view.current_round
+    if type(current) == "table" then
+        list[#list + 1] = current
+        seen_running = current.status == "running"
+    end
+    for _, round in ipairs(type(view.rounds) == "table" and view.rounds or {}) do
+        if type(round) == "table" then
+            local duplicate = seen_running
+                and round.status == "running"
+                and tonumber(round.iteration) == tonumber(current and current.iteration)
+            if not duplicate then
+                list[#list + 1] = round
+            end
+        end
+    end
+    return list
+end
+
+---@param event any
+---@return string text, string hl
+local function event_line(event)
+    if type(event) ~= "table" then
+        return "", ""
+    end
+    local kind_labels = {
+        started = "loop started",
+        paused = "paused",
+        resumed = "resumed",
+        run_now = "run now requested",
+        round_started = "round started",
+        round_completed = "round finished",
+        round_failed = "round failed",
+        round_aborted = "round aborted",
+        aborted_after_stop = "round aborted (stopped)",
+        round_interrupted = "round interrupted",
+        error = "error",
+        stopped = "stopped",
+        expired = "expired",
+        finished = "finished",
+        max_iterations = "finished (max iterations)",
+        until_met = "finished (condition met)",
+        self_paced = "finished (self-paced)",
+    }
+    local kind = type(event.kind) == "string" and event.kind or ""
+    local label = kind_labels[kind]
+    if not label then
+        label = kind ~= "" and kind:gsub("_", " ") or "event"
+    end
+    local pieces = { label }
+    if tonumber(event.iteration) then
+        pieces[#pieces + 1] = "R" .. tostring(event.iteration)
+    end
+    local clock = clock_of(event.at)
+    if clock ~= "" then
+        pieces[#pieces + 1] = clock
+    end
+    local hl = "PiLoopConsoleMuted"
+    if event.severity == "error" then
+        hl = "PiLoopConsoleError"
+    elseif event.severity == "warn" then
+        hl = "PiLoopCardWarn"
+    elseif event.severity == "ok" then
+        hl = "PiLoopRoundSuccess"
+    end
+    return table.concat(pieces, " · "), hl
+end
+
+-- List model ------------------------------------------------------------------
+
+---@param views pi.LoopView[]
+---@return { kind: "section", label: string }[] list items
+local function list_items(views)
+    local running, waiting, closed = {}, {}, {}
+    for _, view in ipairs(views) do
+        if type(view) == "table" then
+            if view.phase == "running" then
+                running[#running + 1] = view
+            elseif view.phase == "waiting" or view.phase == "paused" then
+                waiting[#waiting + 1] = view
+            else
+                closed[#closed + 1] = view
+            end
+        end
+    end
+    local items = {}
+    local function section(label, group)
+        if #group == 0 then
+            return
+        end
+        items[#items + 1] = { kind = "section", label = label }
+        for _, view in ipairs(group) do
+            items[#items + 1] = { kind = "task", view = view }
+        end
+    end
+    section("Running", running)
+    section("Waiting · Paused", waiting)
+    section("Closed", closed)
+    return items
+end
+
+--- Two lines per task: status + title, then iteration + latest result.
+---@param view pi.LoopView
+---@param now integer
+---@param selected boolean
+---@return pi.ConsoleLine line1, pi.ConsoleLine line2
+local function task_lines(view, now, selected)
+    local hl = phase_hl(view)
+    local slot = selected and "▸ " or "  "
+    local when = when_text(view, now)
+    local title = sanitize_text(view.title)
+    if title == "" then
+        title = "(untitled loop)"
+    end
+    local first = line_of({
+        { text = slot, hl = selected and "PiLoopConsoleSelected" or nil },
+        { text = phase_dot(view), hl = hl },
+        { text = " " .. sanitize_text(view.phase_label or view.phase or "unknown"), hl = hl },
+        { text = when ~= "" and (" " .. when) or "", hl = "PiLoopCardMeta" },
+        { text = " · " .. fit_width(title, 60), hl = "PiLoopCardTitle" },
+    })
+    local snippet, snippet_hl = snippet_of(view)
+    local second = line_of({
+        { text = "  ", hl = nil },
+        { text = iter_text(view), hl = "PiLoopCardMeta" },
+        { text = " · ", hl = "PiLoopConsoleMuted" },
+        { text = snippet ~= "" and snippet or "—", hl = snippet_hl or "PiLoopConsoleMuted" },
+    })
+    return first, second
+end
+
+--- Detail pane: header facts, schedule, prompt, rounds, selected-round detail.
+---@param view pi.LoopView
+---@param now integer
+---@param width integer
+---@param round_iteration integer? selected round's iteration
+---@return pi.ConsoleLine[]
+local function detail_lines(view, now, width, round_iteration)
+    local lines = {}
+    local function add(pieces, target)
+        local line = line_of(pieces)
+        line.target = target
+        lines[#lines + 1] = line
+    end
+
+    add({ { text = sanitize_text(view.title or "(untitled loop)"), hl = "PiLoopConsoleTitle" } })
+    add({
+        { text = "phase ", hl = "PiLoopConsoleMuted" },
+        { text = sanitize_text(view.phase_label or view.phase or "unknown"), hl = phase_hl(view) },
+        { text = " · " .. iter_text(view), hl = "PiLoopCardMeta" },
+        { text = " · context=" .. sanitize_text(view.context or "reuse"), hl = "PiLoopCardMeta" },
+    })
+    if view.closed and view.close_reason_label then
+        add({
+            { text = "close: ", hl = "PiLoopConsoleMuted" },
+            { text = sanitize_text(view.close_reason_label), hl = "PiLoopConsoleMuted" },
+        })
+    end
+    local when = when_text(view, now)
+    local timing
+    if view.phase == "closed" then
+        timing = "ran " .. format_duration(view.elapsed_ms or 0)
+    elseif when ~= "" then
+        timing = when
+    else
+        timing = "elapsed " .. format_duration(view.elapsed_ms or 0)
+    end
+    add({ { text = timing, hl = "PiLoopCardMeta" } })
+
+    local schedule = {}
+    if type(view.cron) == "string" and view.cron ~= "" then
+        schedule[#schedule + 1] = "cron " .. sanitize_text(view.cron)
+        if type(view.tz) == "string" and view.tz ~= "" then
+            schedule[#schedule + 1] = "tz " .. sanitize_text(view.tz)
+        end
+    elseif tonumber(view.interval_ms) then
+        schedule[#schedule + 1] = "every " .. format_duration(view.interval_ms)
+    end
+    if tonumber(view.max_iterations) then
+        schedule[#schedule + 1] = "max " .. tostring(view.max_iterations)
+    end
+    if type(view.until_marker) == "string" and view.until_marker ~= "" then
+        schedule[#schedule + 1] = "until " .. sanitize_text(view.until_marker)
+    end
+    if view.pace == "auto" then
+        schedule[#schedule + 1] = "pace auto"
+    end
+    if #schedule > 0 then
+        add({
+            { text = "schedule: ", hl = "PiLoopConsoleMuted" },
+            { text = table.concat(schedule, " · "), hl = "PiLoopConsoleMuted" },
+        })
+    end
+    add({ { text = "", hl = nil } })
+    add({ { text = "task", hl = "PiLoopConsoleSection" } })
+    local prompt = type(view.prompt) == "string" and view.prompt or ""
+    local wrapped = wrap_text(prompt, math.max(4, width - 2))
+    local shown = math.min(#wrapped, MAX_PROMPT_LINES)
+    for i = 1, shown do
+        add({ { text = "  " .. wrapped[i], hl = "PiLoopCardTitle" } })
+    end
+    if #wrapped > shown then
+        add({
+            {
+                text = string.format("  … +%d line(s)", #wrapped - shown),
+                hl = "PiLoopConsoleMuted",
+            },
+        })
+    end
+    add({ { text = "", hl = nil } })
+
+    local rounds = rounds_of(view)
+    add({
+        { text = "rounds", hl = "PiLoopConsoleSection" },
+        { text = string.format(" (%d)", #rounds), hl = "PiLoopConsoleMuted" },
+    })
+    local selected_round = nil
+    local capped = math.min(#rounds, MAX_ROUNDS)
+    for i = 1, capped do
+        local round = rounds[i]
+        local glyph, hl, label = round_glyph(round, now)
+        local is_selected = not round_iteration
+            and (round.status == "running" or i == 1)
+            or (round_iteration ~= nil and tonumber(round.iteration) == round_iteration)
+        if is_selected and not selected_round then
+            selected_round = round
+        end
+        local slot = is_selected and "▸ " or "  "
+        local detail = ""
+        if round.status == "failed" then
+            detail = sanitize_text(round.error or round.headline or "")
+        elseif round.status == "completed" then
+            detail = sanitize_text(round.headline or round.excerpt or "")
+        elseif round.status == "aborted" or round.status == "interrupted" then
+            detail = sanitize_text(round.error or round.headline or "")
+        end
+        local joiner = round.status == "failed" and ": " or " — "
+        add({
+            { text = slot, hl = is_selected and "PiLoopConsoleSelected" or nil },
+            { text = glyph .. " ", hl = hl },
+            { text = "R" .. tostring(round.iteration or "?") .. " ", hl = "PiLoopConsoleMuted" },
+            { text = label, hl = hl },
+            {
+                text = detail ~= "" and (joiner .. detail) or "",
+                hl = round.status == "failed" and "PiLoopConsoleError" or "PiLoopConsoleMuted",
+            },
+        }, { view = view, round = round })
+    end
+    if #rounds > capped then
+        add({
+            {
+                text = string.format("  … +%d older round(s)", #rounds - capped),
+                hl = "PiLoopConsoleMuted",
+            },
+        })
+    end
+    local dropped = tonumber(view.counts and view.counts.rounds_dropped) or 0
+    if dropped > 0 then
+        add({
+            {
+                text = string.format("  · %d round(s) dropped by the ledger cap", dropped),
+                hl = "PiLoopConsoleMuted",
+            },
+        })
+    end
+    if selected_round then
+        if type(selected_round.headline) == "string" and selected_round.headline ~= "" then
+            add({
+                { text = "  headline: ", hl = "PiLoopConsoleMuted" },
+                { text = sanitize_text(selected_round.headline), hl = "PiLoopCardResult" },
+            })
+        end
+        if type(selected_round.error) == "string" and selected_round.error ~= "" then
+            add({
+                { text = "  error: ", hl = "PiLoopConsoleMuted" },
+                { text = sanitize_text(selected_round.error), hl = "PiLoopConsoleError" },
+            })
+        end
+        local usage = selected_round.usage
+        if type(usage) == "table" then
+            local keys = {}
+            for key in pairs(usage) do
+                keys[#keys + 1] = tostring(key)
+            end
+            table.sort(keys)
+            local parts = {}
+            for _, key in ipairs(keys) do
+                local value = usage[key]
+                if type(value) == "number" or type(value) == "string" then
+                    parts[#parts + 1] = key .. "=" .. tostring(value)
+                end
+            end
+            if #parts > 0 then
+                add({
+                    { text = "  usage: ", hl = "PiLoopConsoleMuted" },
+                    { text = table.concat(parts, " · "), hl = "PiLoopConsoleMuted" },
+                })
+            end
+        end
+    end
+    add({ { text = "", hl = nil } })
+    local events = type(view.events) == "table" and view.events or {}
+    if #events > 0 then
+        add({ { text = "activity", hl = "PiLoopConsoleSection" } })
+        local first = math.max(1, #events - MAX_EVENTS + 1)
+        for i = first, #events do
+            local text, hl = event_line(events[i])
+            if text ~= "" then
+                add({ { text = "  · " .. text, hl = hl } })
+            end
+        end
+    end
+    return lines
+end
+
+-- Render assembly -------------------------------------------------------------
+
+--- Append a `{ text, chunks }` line to `render` at 1-based line index.
+---@param render pi.LoopConsoleRender
+---@param line pi.ConsoleLine
+---@return integer index
+local function push(render, line)
+    render.lines[#render.lines + 1] = line.text
     local index = #render.lines
-    opts = opts or {}
-    if opts.target then
-        render.targets[index] = opts.target
+    if #line.chunks > 0 then
+        render.chunks[index] = line.chunks
     end
-    local chunks = opts.chunks
-    if not chunks and opts.hl and #line > 0 then
-        chunks = { { 0, #line, opts.hl } }
-    end
-    if chunks then
-        render.chunks[index] = chunks
+    if line.target then
+        render.targets[index] = line.target
     end
     return index
 end
 
 ---@param render pi.LoopConsoleRender
----@param round table
----@param loop_id string
----@param now integer
-local function add_round_line(render, round, loop_id, now)
-    if type(round) ~= "table" then
-        return
+---@param text string
+---@param hl? string
+---@param width integer?
+---@return integer index
+local function push_text(render, text, hl, width)
+    local line = line_of({ { text = text, hl = hl } })
+    if width then
+        line = fit_line(line, width)
     end
-    local iteration = tonumber(round.iteration) or 0
-    local status = type(round.status) == "string" and round.status or "unknown"
-    local duration = tonumber(round.duration_ms)
-    if not duration then
-        local started = tonumber(round.started_at)
-        local settled = tonumber(round.settled_at)
-        if started and settled and settled >= started then
-            duration = settled - started
-        elseif started and status == "running" then
-            duration = math.max(0, now - started)
-        end
-    end
-    local duration_text = duration and format_duration(duration) or nil
-    local headline = sanitize_text(type(round.headline) == "string" and round.headline or round.excerpt or "")
-    local error_text = sanitize_text(round.error or "")
-    local prefix = "  "
-    local glyph, glyph_hl, label, detail, detail_kind
-    if status == "running" then
-        glyph, glyph_hl, label = "↻", "PiLoopsListRunning", "running"
-    elseif status == "completed" or status == "finished" then
-        glyph, glyph_hl, label = "✓", "PiLoopsListRunning", "finished"
-        if duration_text then
-            label = label .. " in " .. duration_text
-        end
-        detail, detail_kind = headline, "em"
-    elseif status == "failed" then
-        glyph, glyph_hl, label = "✗", "PiError", "failed"
-        if duration_text then
-            label = label .. " after " .. duration_text
-        end
-        detail = error_text ~= "" and error_text or headline
-        detail_kind = error_text ~= "" and "colon" or "em"
-    elseif status == "aborted" or status == "interrupted" then
-        glyph, glyph_hl, label = "⚠", "PiWarning", status
-        if duration_text then
-            label = label .. " after " .. duration_text
-        end
-        detail = error_text ~= "" and error_text or headline
-        detail_kind = error_text ~= "" and "colon" or "em"
-    else
-        glyph, glyph_hl, label = "·", "PiLoopsListDotDim", status_label(status)
-        detail, detail_kind = headline, "em"
-    end
-    local line = prefix .. glyph .. " R" .. tostring(iteration) .. " " .. label
-    local chunks = { { #prefix, #prefix + #glyph, glyph_hl } }
-    if detail and detail ~= "" then
-        local suffix
-        if detail_kind == "colon" then
-            suffix = ": " .. detail
-        elseif status == "failed" or status == "aborted" or status == "interrupted" then
-            suffix = " — " .. detail
-        else
-            suffix = " — " .. detail
-        end
-        local detail_start = #line
-        line = line .. suffix
-        if detail_kind == "colon" then
-            chunks[#chunks + 1] = { detail_start, #line, status == "failed" and "PiError" or "PiWarning" }
-        end
-    end
-    add_line(render, line, { chunks = chunks, target = { loop_id = loop_id, round = round } })
+    return push(render, line)
 end
 
----@param render pi.LoopConsoleRender
----@param loop table
----@param rounds table[]
----@param history table
----@param now integer
----@param active boolean
-local function add_loop_block(render, loop, rounds, history, now, active)
-    local id = sanitize_text(loop.id or "?")
-    local meta = type(history.loops) == "table" and history.loops[id] or nil
-    local title = loop_title(loop, meta)
-    local context = type(loop.context) == "string" and loop.context ~= "" and loop.context
-        or (type(meta) == "table" and type(meta.context) == "string" and meta.context)
-        or "reuse"
-    local iterations = tonumber(loop.iterations) or 0
-    local max = tonumber(loop.max_iterations)
-    local iter_text = max and string.format("R%d/%d", iterations, max) or ("R" .. tostring(iterations))
-    local dot, dot_hl
-    local state_text
-    if active then
-        dot, dot_hl = loop_dot(loop)
-        local state = type(loop.state) == "string" and loop.state or "waiting"
-        if state == "running" then
-            local started = tonumber(loop.last_started_at) or tonumber(loop.created_at)
-            state_text = started and ("running " .. format_duration(math.max(0, now - started))) or "running"
-        elseif state == "paused" then
-            state_text = "paused"
-            if type(loop.paused_reason) == "string" and loop.paused_reason ~= "" then
-                state_text = state_text .. " (" .. sanitize_text(loop.paused_reason) .. ")"
-            end
-        else
-            local due = tonumber(loop.next_due_at)
-            if due then
-                state_text = due <= now and "waiting due now" or ("waiting next in " .. format_duration(due - now))
-            else
-                state_text = "waiting"
-            end
-        end
-    else
-        dot, dot_hl = "◌", "PiLoopsListDotDim"
-        local reason = type(meta) == "table"
-                and type(meta.close_reason) == "string"
-                and meta.close_reason ~= ""
-                and meta.close_reason
-            or (type(meta) == "table" and type(meta.state) == "string" and meta.state ~= "" and meta.state)
-            or "closed"
-        state_text = "closed: " .. sanitize_text(reason)
-    end
-    local prefix = dot .. " "
-    local sep = " · "
-    local line = prefix .. title .. sep .. context .. sep .. iter_text .. sep .. state_text .. sep .. "id=" .. id
-    local chunks = { { 0, #dot, dot_hl } }
-    local meta_start = #prefix + #title + #sep
-    if #line > meta_start then
-        chunks[#chunks + 1] = { meta_start, #line, "PiLoopsListDotDim" }
-    end
-    add_line(render, line, { chunks = chunks, target = { loop_id = id } })
-
-    local shown_running = nil
-    if active and (loop.state == "running" or loop.round_status == "running") then
-        local running = nil
-        for _, round in ipairs(rounds) do
-            if type(round) == "table" and round.status == "running" then
-                running = round
-                break
-            end
-        end
-        running = running
-            or round_from_snapshot(loop)
-            or {
-                loop_id = id,
-                iteration = iterations,
-                status = "running",
-                title = title,
-                round_session_id = loop.round_session_id,
-                round_session_file = loop.round_session_file,
-                started_at = loop.last_started_at,
-            }
-        if type(running.iteration) ~= "number" then
-            running.iteration = iterations
-        end
-        add_round_line(render, running, id, now)
-        shown_running = running
-    end
-    local listed = 0
-    for _, round in ipairs(rounds) do
-        local skip = shown_running ~= nil
-            and type(round) == "table"
-            and round.status == "running"
-            and tonumber(round.iteration) == tonumber(shown_running.iteration)
-        if not skip and listed < 10 then
-            add_round_line(render, round, id, now)
-            listed = listed + 1
-        end
-    end
-    if not shown_running and #rounds == 0 then
-        local snap = round_from_snapshot(loop)
-        if snap then
-            add_round_line(render, snap, id, now)
-        end
-    end
-
-    local events = type(history.events) == "table" and history.events[id] or nil
-    if type(events) == "table" then
-        local first = math.max(1, #events - 2)
-        for i = first, #events do
-            local ev = events[i]
-            local message = type(ev) == "table" and sanitize_text(ev.message or "") or sanitize_text(ev)
-            if message ~= "" then
-                add_line(render, "  · " .. message, {
-                    chunks = { { 0, 4, "PiLoopsListDotDim" } },
-                    target = { loop_id = id },
-                })
+---@param views pi.LoopView[]
+---@param selected_id string?
+---@return pi.LoopView?
+local function find_view(views, selected_id)
+    if selected_id ~= nil then
+        for _, view in ipairs(views) do
+            if type(view) == "table" and view.loop_id == selected_id then
+                return view
             end
         end
     end
+    for _, view in ipairs(views) do
+        if type(view) == "table" then
+            return view
+        end
+    end
+    return nil
 end
 
 ---@param target_session pi.Session
+---@param width integer
 ---@return pi.LoopConsoleRender
-local function build_render(target_session)
-    local render = { lines = {}, chunks = {}, targets = {} }
+local function build_render(target_session, width)
+    local render = { lines = {}, chunks = {}, targets = {}, rows = {} }
     local now = now_ms()
-    local loops = fetch_loops(target_session)
-    local history = fetch_history(target_session)
+    local views = fetch_views(target_session)
     local session_title = target_session.title or target_session.name or target_session.id or "session"
     local cwd = type(target_session.cwd) == "string" and target_session.cwd or ""
-    add_line(render, "Loop Console · " .. sanitize_text(session_title), { hl = "PiPanelTitle" })
-    add_line(render, "cwd: " .. sanitize_text(cwd), { hl = "PiLoopsListDotDim" })
-    add_line(render, "")
 
-    rendered_rounds = {}
-    rendered_loops = {}
-    local active_ids = {}
-    local active_list = {}
-    for _, loop in ipairs(loops) do
-        if type(loop) == "table" and type(loop.id) == "string" and loop.id ~= "" and not active_ids[loop.id] then
-            active_ids[loop.id] = true
-            active_list[#active_list + 1] = loop
+    push_text(render, "Loop Console · " .. sanitize_text(session_title), "PiLoopConsoleTitle")
+    push_text(render, "cwd: " .. sanitize_text(cwd), "PiLoopConsoleMuted")
+
+    local truncated = false
+    local dropped_rounds, dropped_events = 0, 0
+    for _, view in ipairs(views) do
+        local counts = type(view) == "table" and view.counts or nil
+        if type(counts) == "table" and counts.truncated then
+            truncated = true
+            dropped_rounds = dropped_rounds + (tonumber(counts.rounds_dropped) or 0)
+            dropped_events = dropped_events + (tonumber(counts.events_dropped) or 0)
+        elseif type(view) == "table" and view.truncated then
+            truncated = true
+        end
+    end
+    if truncated then
+        push_text(
+            render,
+            string.format(
+                "history truncated · %d round(s), %d event(s) dropped",
+                dropped_rounds,
+                dropped_events
+            ),
+            "PiLoopConsoleMuted",
+            width
+        )
+    end
+    push_text(render, "")
+
+    if #views == 0 then
+        push_text(render, "No loops in this session", "PiLoopConsoleTitle")
+        push_text(render, "Press n to create a loop, or run :PiLoop form.", "PiLoopConsoleMuted", width)
+        push_text(render, "")
+        push_text(render, FOOTER, "PiLoopConsoleMuted", width)
+        return render
+    end
+
+    local selected_view = find_view(views, selected_loop_id)
+    if selected_view then
+        selected_loop_id = selected_view.loop_id
+    end
+    local wide = width >= WIDE_MIN
+    local items = list_items(views)
+    local left_width = wide and math.max(34, math.min(46, math.floor(width * 0.4))) or width
+
+    -- Left column (task list) for both layouts.
+    local left = {}
+    -- Right column (detail) only on wide layouts; the narrow detail mode
+    -- renders the same lines at full width.
+    for _, item in ipairs(items) do
+        if item.kind == "section" then
+            left[#left + 1] = line_of({ { text = item.label, hl = "PiLoopConsoleSection" } })
+        else
+            local selected = selected_view ~= nil and item.view.loop_id == selected_view.loop_id
+            local first, second = task_lines(item.view, now, selected)
+            first.target = { view = item.view }
+            second.target = { view = item.view }
+            left[#left + 1] = first
+            left[#left + 1] = second
         end
     end
 
-    local closed_ids = {}
-    local seen_closed = {}
-    local function consider(id)
-        if type(id) == "string" and id ~= "" and not active_ids[id] and not seen_closed[id] then
-            seen_closed[id] = true
-            closed_ids[#closed_ids + 1] = id
-        end
+    local detail = {}
+    if selected_view and (wide or mode == "detail") then
+        detail = detail_lines(selected_view, now, wide and (width - left_width - 3) or width, selected_round_iteration)
     end
-    for id in pairs(history.loops) do
-        consider(id)
-    end
-    for id in pairs(history.rounds) do
-        consider(id)
-    end
-    for id in pairs(history.events) do
-        consider(id)
-    end
-    table.sort(closed_ids, function(a, b)
-        local ma = history.loops[a] or {}
-        local mb = history.loops[b] or {}
-        local ca = tonumber(ma.closed_at) or tonumber(ma.created_at) or 0
-        local cb = tonumber(mb.closed_at) or tonumber(mb.created_at) or 0
-        if ca ~= cb then
-            return ca > cb
-        end
-        return a < b
-    end)
 
-    if #active_list == 0 and #closed_ids == 0 then
-        add_line(render, "No loops in this session", { hl = "Normal" })
-        add_line(render, "Press n to create a loop, or run /loop <interval> <prompt>.", { hl = "PiLoopsListDotDim" })
+    if wide then
+        local rows_left = math.max(#left, #detail)
+        local bar = line_of({ { text = " │ ", hl = "PiLoopConsoleMuted" } })
+        for i = 1, rows_left do
+            local l = left[i] and fit_line(left[i], left_width) or nil
+            local r = detail[i] and fit_line(detail[i], width - left_width - 3) or nil
+            local lline = l or { text = "", chunks = {} }
+            local rline = r or { text = "", chunks = {} }
+            local text = pad_text(lline, left_width) .. bar.text .. rline.text
+            local chunks = {}
+            for _, chunk in ipairs(lline.chunks) do
+                chunks[#chunks + 1] = chunk
+            end
+            chunks[#chunks + 1] = { left_width, left_width + #bar.text, "PiLoopConsoleMuted" }
+            local shift = left_width + #bar.text
+            for _, chunk in ipairs(rline.chunks) do
+                chunks[#chunks + 1] = { chunk[1] + shift, chunk[2] + shift, chunk[3] }
+            end
+            local target = nil
+            if l and l.target then
+                target = { view = l.target.view }
+            end
+            if r and r.target and r.target.round and target then
+                target.round = r.target.round
+            end
+            if not target and r and r.target then
+                target = r.target
+            end
+            push(render, { text = fit_width(text, width), chunks = chunks, target = target })
+        end
+    elseif mode == "detail" and selected_view then
+        for _, line in ipairs(detail) do
+            push(render, fit_line(line, width))
+        end
+        push(render, line_of({ { text = "", hl = nil } }))
+        push_text(render, "<Esc>/q back to the list · o opens the round read-only", "PiLoopConsoleMuted", width)
     else
-        for _, loop in ipairs(active_list) do
-            local id = loop.id
-            local rounds = fetch_rounds(target_session, id, history)
-            rendered_rounds[id] = rounds
-            rendered_loops[id] = loop
-            add_loop_block(render, loop, rounds, history, now, true)
-            add_line(render, "")
-        end
-        for _, id in ipairs(closed_ids) do
-            local meta = type(history.loops) == "table" and history.loops[id] or {}
-            local rounds = fetch_rounds(target_session, id, history)
-            rendered_rounds[id] = rounds
-            local closed_loop = {
-                id = id,
-                title = (type(meta.title) == "string" and meta.title ~= "") and meta.title
-                    or (rounds[1] and rounds[1].title)
-                    or id,
-                context = type(meta.context) == "string" and meta.context or "reuse",
-                iterations = (rounds[1] and tonumber(rounds[1].iteration)) or tonumber(meta.iterations) or 0,
-                max_iterations = tonumber(meta.max_iterations),
-            }
-            add_loop_block(render, closed_loop, rounds, history, now, false)
-            add_line(render, "")
+        for _, line in ipairs(left) do
+            push(render, fit_line(line, width))
         end
     end
-    add_line(render, FOOTER, { hl = "PiLoopsListDotDim" })
+
+    push_text(render, "", width)
+    push_text(render, FOOTER, "PiLoopConsoleMuted", width)
     return render
 end
+
+-- Window / rendering ----------------------------------------------------------
 
 ---@return boolean
 local function valid_console()
@@ -595,19 +956,77 @@ local function close_help()
     help_buf = nil
 end
 
+---@param lnum integer 1-based line
+---@return pi.LoopConsoleTarget?
+local function target_at(lnum)
+    return line_targets[lnum]
+end
+
+---@return pi.LoopConsoleTarget?
+local function target_under_cursor()
+    if not valid_console() then
+        return nil
+    end
+    local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    if not ok or type(cursor) ~= "table" then
+        return nil
+    end
+    return target_at(cursor[1])
+end
+
+---@return pi.LoopView?
+local function selected_view_now()
+    if not session then
+        return nil
+    end
+    local views = fetch_views(session)
+    return find_view(views, selected_loop_id)
+end
+
+--- First line carrying the selected task (preferring the selected round).
+---@param total integer number of rendered lines
+---@return integer?
+local function restore_line(total)
+    if selected_loop_id == nil then
+        return nil
+    end
+    local fallback = nil
+    for lnum = 1, total do
+        local target = line_targets[lnum]
+        local view = target and target.view
+        if view and view.loop_id == selected_loop_id then
+            if
+                target.round
+                and selected_round_iteration ~= nil
+                and tonumber(target.round.iteration) == selected_round_iteration
+            then
+                return lnum
+            end
+            fallback = fallback or lnum
+        end
+    end
+    return fallback
+end
+
 ---@return boolean
-local function render_now()
+local function render_now(preserve_cursor)
     if not valid_console() or not session then
         return false
     end
-    local ok_build, render = pcall(build_render, session)
+    local width = 1
+    if win and vim.api.nvim_win_is_valid(win) then
+        local ok_w, w = pcall(vim.api.nvim_win_get_width, win)
+        width = ok_w and math.max(1, w) or math.max(1, vim.o.columns)
+    end
+    local ok_build, render = pcall(build_render, session, width)
     if not ok_build or type(render) ~= "table" then
         notify("warn", "Loop Console render failed: " .. tostring(render))
         return false
     end
+    local previous_selection = selected_loop_id
     local lines = render.lines
-    local targets = render.targets
     local chunks = render.chunks
+    local targets = render.targets
     local prev = vim.bo[buf].modifiable
     vim.bo[buf].modifiable = true
     local ok, err = pcall(function()
@@ -621,6 +1040,16 @@ local function render_now()
                     priority = 10,
                 })
             end
+            if lines[lnum] and targets[lnum] and targets[lnum].view and targets[lnum].view.loop_id == selected_loop_id
+                and not targets[lnum].round
+            then
+                -- Selection bar on the whole row for the selected loop.
+                pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum - 1, 0, {
+                    end_col = #lines[lnum],
+                    hl_group = "PiLoopConsoleSelected",
+                    priority = 5,
+                })
+            end
         end
     end)
     pcall(function()
@@ -632,69 +1061,85 @@ local function render_now()
     end
     line_targets = targets
     if win and vim.api.nvim_win_is_valid(win) then
-        local cursor_ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
-        if cursor_ok and cursor[1] > math.max(1, #lines) then
-            pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #lines), 0 })
+        syncing = true
+        local target_line = nil
+        if preserve_cursor then
+            target_line = restore_line(#lines)
         end
+        if target_line == nil then
+            for i = 1, #lines do
+                local target = line_targets[i]
+                if target and target.view then
+                    target_line = i
+                    break
+                end
+            end
+        end
+        if target_line == nil then
+            local cursor_ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+            target_line = (cursor_ok and type(cursor) == "table" and cursor[1]) or 1
+        end
+        target_line = math.max(1, math.min(target_line, math.max(1, #lines)))
+        pcall(vim.api.nvim_win_set_cursor, win, { target_line, 0 })
+        syncing = false
     end
     return true
 end
 
----@return pi.LoopConsoleTarget?
-local function target_under_cursor()
-    if not valid_console() then
+---@return pi.LoopView?
+local function selected_view_for_action()
+    if not session then
         return nil
     end
-    local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
-    if not ok or type(cursor) ~= "table" then
-        return nil
+    local target = target_under_cursor()
+    if target and target.view then
+        return target.view
     end
-    return line_targets[cursor[1]]
+    return selected_view_now()
 end
 
 ---@param loop_id string
----@return table?
-local function active_loop(loop_id)
-    if rendered_loops[loop_id] then
-        return rendered_loops[loop_id]
-    end
-    for _, loop in ipairs(fetch_loops(session)) do
-        if type(loop) == "table" and loop.id == loop_id then
-            rendered_loops[loop_id] = loop
-            return loop
-        end
-    end
-    return nil
-end
-
----@param loop_id string
----@return table?
-local function latest_round(loop_id)
-    local rounds = rendered_rounds[loop_id]
-    if type(rounds) == "table" and type(rounds[1]) == "table" then
-        return rounds[1]
-    end
-    local fresh = session and fetch_rounds(session, loop_id, fetch_history(session)) or {}
-    if type(fresh) == "table" and type(fresh[1]) == "table" then
-        return fresh[1]
-    end
-    local loop = active_loop(loop_id)
-    if loop then
-        return round_from_snapshot(loop)
-    end
-    return nil
-end
-
----@param round table
 ---@return boolean
-local function open_round_viewer(round)
+local function open_round_viewer(round, view)
+    if type(round) ~= "table" then
+        notify("info", "No round to open")
+        return false
+    end
     local ok, Viewer = pcall(require, "pi.ui.subsession_viewer")
     if not ok or type(Viewer) ~= "table" or type(Viewer.open_round) ~= "function" then
         notify("warn", "Subsession viewer unavailable")
         return false
     end
+    local descriptor = {
+        loop_id = round.loop_id or (view and view.loop_id),
+        iteration = round.iteration,
+        title = round.title ~= nil and round.title or (view and view.title),
+        status = round.status,
+        started_at = round.started_at,
+        settled_at = round.ended_at,
+        duration_ms = round.duration_ms,
+        headline = round.headline,
+        excerpt = round.excerpt,
+        error = round.error,
+        usage = round.usage,
+        workspace = round.workspace or (view and view.workspace),
+        model = round.model,
+        thinking_level = round.thinking_level,
+        session_id = round.session_id,
+        session_file = round.session_file,
+        -- compatibility shape read by subsession_viewer.open_round
+        round_session_id = round.session_id,
+        round_session_file = round.session_file,
+    }
+    if
+        (type(descriptor.round_session_id) ~= "string" or descriptor.round_session_id == "")
+        and (type(descriptor.round_session_file) ~= "string" or descriptor.round_session_file == "")
+    then
+        notify("info", "No round to open")
+        return false
+    end
     local opts = { cwd = session and session.cwd or nil }
-    local call_ok, result = pcall(Viewer.open_round, round, opts)
+    local call_ok, result = pcall(Viewer.open_round, descriptor, opts)
     if not call_ok then
         notify("warn", "Failed to open loop round: " .. tostring(result))
         return false
@@ -702,22 +1147,81 @@ local function open_round_viewer(round)
     return result ~= false
 end
 
-local function open_round_at_cursor()
-    local target = target_under_cursor()
-    if not target then
-        notify("info", "No loop on this line")
-        return
+---@param view pi.LoopView
+---@param round_iteration integer?
+---@return pi.LoopViewRound?
+local function pick_round(view, round_iteration)
+    local rounds = rounds_of(view)
+    if round_iteration ~= nil then
+        for _, round in ipairs(rounds) do
+            if tonumber(round.iteration) == round_iteration then
+                return round
+            end
+        end
     end
-    local round = target.round or latest_round(target.loop_id)
-    if not round then
-        notify("info", "No round to open for loop " .. tostring(target.loop_id))
-        return
-    end
-    open_round_viewer(round)
+    return rounds[1] or view.current_round or view.latest_round
 end
 
----@param name string
----@param loop_id string
+local function open_round_action()
+    local target = target_under_cursor()
+    if target and target.round and target.view then
+        open_round_viewer(target.round, target.view)
+        return
+    end
+    local view = selected_view_for_action()
+    if not view then
+        notify("info", "No loop selected")
+        return
+    end
+    open_round_viewer(pick_round(view, selected_round_iteration), view)
+end
+
+--- True when the detail pane is visible (wide layout, or narrow detail mode).
+---@return boolean
+local function detail_visible()
+    if not valid_console() then
+        return false
+    end
+    for _, target in pairs(line_targets) do
+        if target.round then
+            return true
+        end
+    end
+    return false
+end
+
+local function cr_action()
+    if not valid_console() then
+        return
+    end
+    local target = target_under_cursor()
+    if target and target.round then
+        open_round_viewer(target.round, target.view)
+        return
+    end
+    if detail_visible() then
+        open_round_action()
+        return
+    end
+    if not target or not target.view then
+        notify("info", "No loop selected")
+        return
+    end
+    selected_loop_id = target.view.loop_id
+    selected_round_iteration = nil
+    mode = "detail"
+    render_now(true)
+end
+
+local function back_action()
+    if mode == "detail" then
+        mode = "list"
+        render_now(true)
+        return
+    end
+    M.close()
+end
+
 ---@return boolean
 local function invoke_action(name, loop_id)
     local Loop = loop_api()
@@ -738,49 +1242,48 @@ local function invoke_action(name, loop_id)
 end
 
 local function toggle_pause()
-    local target = target_under_cursor()
-    if not target then
-        notify("info", "No loop on this line")
+    local view = selected_view_for_action()
+    if not view then
+        notify("info", "No loop selected")
         return
     end
-    local loop = active_loop(target.loop_id)
-    if not loop then
+    if view.phase ~= "running" and view.phase ~= "waiting" and view.phase ~= "paused" then
         notify("info", "Loop is not active")
         return
     end
-    local action = loop.state == "paused" and "resume" or "pause"
-    if invoke_action(action, target.loop_id) then
-        render_now()
+    local action = view.phase == "paused" and "resume" or "pause"
+    if invoke_action(action, view.loop_id) then
+        render_now(true)
     end
 end
 
 local function run_now()
-    local target = target_under_cursor()
-    if not target then
-        notify("info", "No loop on this line")
+    local view = selected_view_for_action()
+    if not view then
+        notify("info", "No loop selected")
         return
     end
-    if invoke_action("run_now", target.loop_id) then
-        render_now()
+    if invoke_action("run_now", view.loop_id) then
+        render_now(true)
     end
 end
 
 local function stop_loop()
-    local target = target_under_cursor()
-    if not target then
-        notify("info", "No loop on this line")
+    local view = selected_view_for_action()
+    if not view then
+        notify("info", "No loop selected")
         return
     end
     local choice = vim.fn.confirm(
-        "Stop loop " .. tostring(target.loop_id) .. "?\nThe current running round continues.",
+        "Stop loop " .. tostring(view.loop_id) .. "?\nThe current running round continues.",
         "&Yes\n&No",
         2
     )
     if choice ~= 1 then
         return
     end
-    if invoke_action("stop", target.loop_id) then
-        render_now()
+    if invoke_action("stop", view.loop_id) then
+        render_now(true)
     end
 end
 
@@ -838,6 +1341,35 @@ local function toggle_help()
     help_buf = b
 end
 
+--- Follow the cursor: the line under it selects its task (and its round on a
+--- detail pane). Re-renders only when the selection actually changed.
+local function sync_selection()
+    if syncing or not valid_console() then
+        return
+    end
+    local target = target_under_cursor()
+    if not target then
+        return
+    end
+    local changed = false
+    local view = target.view
+    if view and view.loop_id ~= selected_loop_id then
+        selected_loop_id = view.loop_id
+        selected_round_iteration = nil
+        changed = true
+    end
+    if target.round then
+        local iteration = tonumber(target.round.iteration)
+        if iteration ~= selected_round_iteration then
+            selected_round_iteration = iteration
+            changed = true
+        end
+    end
+    if changed then
+        render_now(true)
+    end
+end
+
 local function cleanup(close_window)
     generation = generation + 1
     refresh_scheduled = false
@@ -852,8 +1384,10 @@ local function cleanup(close_window)
     buf = nil
     session = nil
     line_targets = {}
-    rendered_rounds = {}
-    rendered_loops = {}
+    selected_loop_id = nil
+    selected_round_iteration = nil
+    mode = "list"
+    syncing = false
     if close_window and w and vim.api.nvim_win_is_valid(w) then
         pcall(vim.api.nvim_win_close, w, true)
     end
@@ -874,7 +1408,7 @@ local function request_refresh()
         end
         refresh_scheduled = false
         if valid_console() then
-            render_now()
+            render_now(true)
         end
     end)
 end
@@ -926,26 +1460,31 @@ local function setup_keymaps(b)
         vim.keymap.set("n", lhs, fn, vim.tbl_extend("force", map_opts, { desc = desc }))
     end
     map("q", function()
-        M.close()
-    end, "Close the Loop Console")
+        back_action()
+    end, "Close the Loop Console (or return to the list)")
     map("<Esc>", function()
-        M.close()
-    end, "Close the Loop Console")
+        back_action()
+    end, "Close the Loop Console (or return to the list)")
+    map("<BS>", function()
+        if mode == "detail" then
+            back_action()
+        end
+    end, "Return to the task list")
     map("R", function()
-        render_now()
+        render_now(true)
     end, "Refresh the Loop Console")
-    map("o", open_round_at_cursor, "Open the round under the cursor (read-only)")
-    map("<CR>", open_round_at_cursor, "Open the round under the cursor (read-only)")
-    map("p", toggle_pause, "Pause / resume the loop under the cursor")
-    map("e", run_now, "Run the loop under the cursor once now")
-    map("x", stop_loop, "Stop the loop under the cursor (current round continues)")
+    map("o", open_round_action, "Open the selected round (read-only)")
+    map("<CR>", cr_action, "Open the task detail or the selected round (read-only)")
+    map("p", toggle_pause, "Pause / resume the selected loop")
+    map("e", run_now, "Run the selected loop once now")
+    map("x", stop_loop, "Stop the selected loop (the current round continues)")
     map("n", new_loop, "New loop (interactive form)")
     map("?", toggle_help, "Toggle this help")
     map("g?", toggle_help, "Toggle this help")
 end
 
 ---@param target_session? pi.Session
----@param opts? table
+---@param opts? { loop_id?: string, focus?: boolean }
 ---@return integer?
 function M.open(target_session, opts)
     opts = type(opts) == "table" and opts or {}
@@ -961,6 +1500,9 @@ function M.open(target_session, opts)
         cleanup(true)
     end
     session = resolved
+    mode = "list"
+    selected_round_iteration = nil
+    selected_loop_id = type(opts.loop_id) == "string" and opts.loop_id ~= "" and opts.loop_id or nil
     generation = generation + 1
     local geo = geometry()
     local b = vim.api.nvim_create_buf(false, true)
@@ -993,7 +1535,7 @@ function M.open(target_session, opts)
     end
     win = w
     local wo_ok = pcall(function()
-        vim.wo[w].wrap = true
+        vim.wo[w].wrap = false
         vim.wo[w].number = false
         vim.wo[w].relativenumber = false
         vim.wo[w].signcolumn = "no"
@@ -1008,6 +1550,14 @@ function M.open(target_session, opts)
         -- window options are best-effort; rendering still works
     end
     setup_keymaps(b)
+    vim.api.nvim_create_autocmd("CursorMoved", {
+        group = augroup,
+        buffer = b,
+        desc = "pi: follow the selection in the Loop Console",
+        callback = function()
+            sync_selection()
+        end,
+    })
     vim.api.nvim_create_autocmd("WinClosed", {
         group = augroup,
         pattern = tostring(w),
@@ -1020,7 +1570,7 @@ function M.open(target_session, opts)
         end,
     })
     subscribe(resolved)
-    render_now()
+    render_now(false)
     if opts.focus ~= false then
         pcall(vim.api.nvim_set_current_win, w)
     end
@@ -1046,6 +1596,24 @@ end
 
 function M._reset()
     cleanup(true)
+end
+
+--- Test hook: the current selection (`loop_id` and round iteration).
+---@return { loop_id: string?, round_iteration: integer? }
+function M._selection()
+    return { loop_id = selected_loop_id, round_iteration = selected_round_iteration }
+end
+
+--- Test hook: the current layout mode ("list" or "detail").
+---@return "list"|"detail"
+function M._mode()
+    return mode
+end
+
+--- Test hook: the help lines shown by `?`.
+---@return string[]
+function M._help_lines()
+    return HELP_LINES
 end
 
 return M

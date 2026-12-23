@@ -448,7 +448,7 @@ function M.setup()
     end, {
         nargs = "*",
         complete = complete_loop_command,
-        desc = "Manage timed loops (no args toggles the Loops panel, form opens the Loop Builder, console opens the Loop Console)",
+        desc = "Manage timed loops (no args toggles the Loops panel, form opens the Loop Builder, console opens the Loop task center)",
     })
 
     vim.api.nvim_create_user_command("PiSessionStats", function()
