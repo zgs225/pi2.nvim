@@ -334,7 +334,7 @@ Management subcommands are matched only when the first token is exactly `list`, 
 
 Candidates follow what you have already typed: an already-used option is not offered again, and incompatible combinations are filtered out. For example, giving an interval duration suppresses `cron=`, `at=` and `tz=`; choosing `cron=` or `at=` suppresses the other schedule form and interval durations; and once `cron=`/`at=` or `tz=` is present, `pace=` offers only `fixed`. A leading `tz=` still lets `cron=`/`at=` complete afterwards, while interval durations stay hidden. `context=` is independent of these schedule conflicts. Options only exist before the prompt text: once the first non-option/non-duration token starts the prompt, `/loop` argument completion stops, while `@mention` completion inside the prompt is unaffected. Completing the `/loop` command name itself is unchanged.
 
-`:PiLoop` with no arguments toggles the [Loops panel](#the-loops-panel), and `:PiLoop form` opens the interactive [Loop Builder](#loop-builder-form); `:PiLoop start <args>` uses the same start grammar as above and starts a loop with a literal prompt or, when the prompt is omitted (`:PiLoop start`, `:PiLoop start 5m`), the resolved default prompt; because the subcommand is explicit, `:PiLoop start` is also the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`. The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
+`:PiLoop` with no arguments toggles the compact [Loops panel](#the-loops-panel), `:PiLoop console` opens the [Loop Console](#the-loop-console) task center, and `:PiLoop form` opens the interactive [Loop Builder](#loop-builder-form); `:PiLoop start <args>` uses the same start grammar as above and starts a loop with a literal prompt or, when the prompt is omitted (`:PiLoop start`, `:PiLoop start 5m`), the resolved default prompt; because the subcommand is explicit, `:PiLoop start` is also the way to start a loop whose prompt begins with a reserved word such as `list`, `pause` or `stop`. The other forms mirror the slash commands: `:PiLoop list`, `:PiLoop status [id]`, `:PiLoop pause [id]`, `:PiLoop resume [id]`, `:PiLoop run [id]` and `:PiLoop stop [id]`. Unknown arguments notify an error.
 
 A bare `/loop` opens the Loop Builder form without submitting or starting anything; an options-only `/loop <args>` (for example `/loop 5m max=3`) or `:PiLoop start` starts a loop using the resolved default prompt below.
 
@@ -412,8 +412,8 @@ Every loop has a `context` mode: `reuse` (the default, from `loop.context`) or `
 
 - **`reuse`** keeps the original behaviour: each round submits the loop prompt as an ordinary user message in the loop's parent session conversation, so the model sees the whole session history.
 - **`fresh`** gives every round a clean context. When a round actually fires, the plugin creates a dedicated `loop_round` child session on demand — nothing is pre-created and `setup()` pays zero cost for loops that never run. The round's initial input contains only that round's prompt plus loop metadata (`loop id`, iteration, max, until, workspace); the rest of the state carries over through files and git, not through parent conversation history. The round runs in the same cwd as the parent (a worktree session uses its worktree checkout; a borrowed worktree is not created, pushed or merged). It inherits the parent's pinned model and thinking level, and the parent-style extensions, tools, permissions and diff review. Rounds are serial and single-flight: at most one round of a loop runs at a time.
-- **Parent chat stays clean.** In `fresh` mode the parent chat only gains UI-only trigger/settlement notices for each round — they never trigger a model turn in the parent session. The parent session is still named: when the loop starts (or is restored and the session is unnamed), π² hands the resolved loop prompt to the bundled [auto session titles](sessions.md#auto-session-titles) service through a private RPC trigger that the extension consumes without creating a message or a run; `title.*` settings and user-set names are respected, and if `title.enabled = false` or generation fails the session keeps its existing `(unnamed)` placeholder. The round session itself is visible in `:PiSessions` / `:PiSubView`: it is named `loop_round` and can be viewed read-only (see [Sessions → Fresh loop rounds](sessions.md#fresh-loop-rounds)). Agent tools (`list_subagents`, `read_subagent`, `dispatch_subagents`, `message_subagent`) do not treat loop rounds as sub-agents, and rounds do not occupy `subagent.max_children`.
-- **Completion.** A fresh round's final assistant text drives `until=TEXT` exactly like a reuse round. After the round settles its RPC is closed (deferred while the round session is being viewed); the loop keeps the most recent `loop.keep_rounds` fresh round manifest rows (default `5`) per loop while round session JSONL files stay on disk.
+- **Parent chat stays clean.** In `fresh` mode the parent chat only gains UI-only trigger/settlement notices for each round — they never trigger a model turn in the parent session (the chat shows in-place task cards instead, see [Task cards in the chat](#task-cards-in-the-chat)). The parent session is still named: when the loop starts (or is restored and the session is unnamed), π² hands the resolved loop prompt to the bundled [auto session titles](sessions.md#auto-session-titles) service through a private RPC trigger the extension consumes without creating a message or a run. The extension first writes a deterministic fallback title (`Loop: <cleaned prompt>`, clamped to `title.max_width`), so the parent is never left `(unnamed)` even with `title.enabled = false` or a failing model; AI generation (when enabled) refines it, and your own rename always wins. In `:PiSessions` each loop is one grouped row under its parent (live progress, `R<n>[/<m>]` and the latest round's headline), not per-round child rows; a round transcript opens in the read-only viewer (see [Sessions → Fresh loop rounds](sessions.md#fresh-loop-rounds)). Agent tools (`list_subagents`, `read_subagent`, `dispatch_subagents`, `message_subagent`) do not treat loop rounds as sub-agents, and rounds do not occupy `subagent.max_children`.
+- **Completion.** A fresh round's final assistant text drives `until=TEXT` exactly like a reuse round. After the round settles its RPC is closed (deferred while the round session is being viewed); `loop.keep_rounds` (default `5`) bounds only the fresh-round **manifest rows** under the session tree per loop, while every round's session JSONL file stays on disk. It never trims the ledger, the chat task cards, the Loop Console history or the read-only round access: a round whose manifest row was trimmed still opens read-only from its recorded ledger descriptor.
 - **Control and lifecycle.** `pause` and `stop` do not abort a round already running; a parent `/abort` cascades and aborts the active round. Replacing the parent conversation (`/new`, fork, clone, or resuming another conversation into the tab) clears the loop and interrupts/cleans up active rounds. The loop lifecycle is anchored to the parent session: closing a round child session does not affect the parent loop. Persistence saves `context` and the recent round references; on restore a round left `running` is marked `interrupted`.
 
 ### Rules and limits
@@ -430,53 +430,155 @@ Every loop has a `context` mode: `reuse` (the default, from `loop.context`) or `
 - **Corrupt records are isolated.** A damaged or unknown-version loop file warns once and is quarantined next to the original as `<key>.json.corrupt`, never crashing or blocking other sessions; invalid entries are dropped and the rest restored.
 - **No new permission model.** Each loop turn is a normal prompt submission through the session's chat path; it inherits the session's model/thinking/tools and any installed diff-review/permission extension. No LLM tool is registered; the model cannot create, list or manage loops.
 
-Loop-submitted user messages render in the history with a loop tag (`  ↻ loop <id> · #<iteration>`, using `labels.loop_message`) highlighted as `PiLoopMessageLabel`.
+A `reuse` loop's submissions still render as ordinary user messages carrying a loop tag (`  ↻ loop <id> · #<iteration>`, using `labels.loop_message`) highlighted as `PiLoopMessageLabel`; `fresh` loop rounds render as [task cards](#task-cards-in-the-chat) plus the round rows in the Loop Console.
 
 ### Statusline
 
-When the current session has loops, the prompt statusline's `loop` component shows a summary (hidden when there are zero loops):
+The prompt statusline's `loop` component summarises the current session's **active** loops (closed
+loops never contribute) and is hidden when there are none. With a running fresh-context round it
+shows that task instead of a count:
 
-- any running loop: `↻ <total> active · running` (e.g. `↻ 2 active · running`);
-- otherwise any waiting loop: `↻ <total> active` plus ` · <N> paused` when paused loops exist;
-- all loops paused: `⏸ <total> paused`.
+- running round: `⏵ <task title> · R<n>[/<m>] · <round status> [mm:ss]` (the title and elapsed
+  time are omitted when unknown), `⏸` when the round is paused;
+- one waiting loop: `↻ 1 active · waiting · next mm:ss` (the countdown only when a due time is
+  known);
+- otherwise a count breakdown: `↻ <N> active` followed by ` · <n> running`, ` · <n> waiting` and
+  ` · <n> paused` for the states that exist;
+- all loops paused: `⏸ <N> paused`.
 
-It uses `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused, and its glyph comes from `labels.loop_message` (default `↻`). The default layout is `context`, `attention`, `queue`, `loop`, `compaction` on the left; configure it under `statusline.layout` (see [Configuration](configuration.md#statusline)).
+Colours follow the round outcome (`PiLoopRoundRunning` / `PiLoopRoundSuccess` /
+`PiLoopRoundFailed` / `PiLoopRoundAborted` / `PiLoopRoundInterrupted`), a paused state
+`PiLoopCardWarn` and a waiting/compact summary `PiLoopCardMeta`; the count glyph comes from
+`labels.loop_message` (default `↻`). The default layout is `context`, `attention`, `queue`,
+`loop`, `compaction` on the left; configure it under `statusline.layout` (see
+[Configuration](configuration.md#statusline)).
+
+### Read-only rounds and history
+
+Fresh loop rounds are also recorded in a per-session **ledger** (an append-only journal under
+`stdpath("data")/pi/loops_history`, one file per session, written only while `loop.persist` is on),
+which is what the chat task cards, the Loop Console, `:PiSessions` loop rows and
+`pi.loop_rounds` / `pi.loop_history` read. The ledger is honest about its bounds rather than
+inventing data:
+
+- Reads fold the last 4 MiB of the file and cap the result at 200 rounds per loop and 500 events
+  per session; anything dropped is reported (`rounds_dropped`, `events_dropped`, `truncated`), and
+  the Loop Console prints `history truncated · N round(s), M event(s) dropped`. Older rounds are
+  **not** backfilled from manifests or transcripts and there is no cross-restart recovery of a
+  round that the ledger never recorded.
+- A ledger round still marked `running` **without a live owner** — the editor closed mid-round, the
+  loop was stopped, or the snapshot is history-only — is projected as `interrupted` (`stale`), never
+  as `running`. Only a live snapshot's active round can render as running.
+- Opening a round (Loop Console `o` / `<CR>`, the Loops panel's `o`, `pi.loop_history` descriptors)
+  uses the read-only sub-session viewer: it never revives, spawns or rebinds a session, and `<CR>`
+  inside that viewer only notifies. A round whose manifest row was trimmed by `loop.keep_rounds`
+  still opens because the ledger keeps its transcript descriptor.
+- Reuse-context rounds run inside the session conversation, so they have no ledger record — the
+  read-only round surfaces are for fresh-context loops, and `:PiSessions` shows one grouped loop row
+  per loop (with live progress while running) instead of flattening each `loop_round` child.
 
 ### The Loops panel
 
-`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the shared side-panel header (`Loops · N active` or `N paused`); when the tab has no session it shows `no session in this tab` with `open one from :PiSessions`, and with no loops it shows `no active loops` with `start one with /loop or n` and the `? help · q close` hint. Rows show a status dot (animated for running loops), loop id, truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time, plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and a loop with an active/recorded round adds `round=<status>` and the short `round_id=<first 8 chars>` when present. A resolved prompt source adds `source=<prompt_source>` metadata, and a cron loop adds `cron=<expr>` (plus `tz=<zone>` when set). A self-paced loop adds `pace=auto`; its last settled round adds `last_delay=<duration>`, `delay_source=<source>` and, when present, sanitized `reason=<reason>` metadata. Preview metadata uses `PiLoopsPreviewMeta` and always includes `context: reuse|fresh`, then `round status`, `round session` (full id) and `round file` (path) when present; it also includes `source`, `prompt path` when read from a file, `prompt truncated` when truncated, `cron`/`tz` for cron loops (omitting `interval`), and an absolute `next wall` UTC time when the next wall occurrence is known; self-paced loops add `pace: auto`, `last delay`, `delay source`, `last paced` (elapsed) and `delay reason` when those fields are present.
+`:PiLoop` (no arguments) or `pi.loops()` toggles the compact **Loops** panel: a live list of the
+current tab session's **live** loops (running, waiting, paused — closed loops stay in the Loop
+Console) in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The
+panel uses the shared side-panel header (`Loops · N active` or `N paused`; `active` counts running
+and waiting loops). When the tab has no session it shows `no session in this tab` with
+`open one from :PiSessions`; with no live loops it shows `no active loops` with
+`start one with /loop or n` and the `? help · q close` hint. Each row is a status dot (with a
+braille spinner while running), the phase word plus elapsed/countdown/paused/closed reason and a
+failure count, the task title, `R<n>` or `R<n>/<m>`, and the latest round's error or headline
+summary — never a loop id, prompt or metadata dump. The row degrades with width: the result snippet
+goes first, then the title shortens, and only when no meaningful title fits (e.g. 16 columns) does
+it collapse to the status-dot + phase/countdown line; no row ever overflows the window.
 
 | Key | Action |
 | --- | --- |
-| `<CR>`, `o` | Return to this loop's session chat |
-| `a`, `i` | Return to chat and type at the prompt's end |
-| `<Space>` | Pause / resume the loop under the cursor |
+| `<CR>` | Open the Loop Console on the loop under the cursor |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer |
+| `a`, `i` | Close the panel, return to chat and type at the prompt's end |
+| `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
 | `n` | New loop (interactive form) |
-| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
 | `q` | Close the panel |
 | `?` | Toggle the help overlay |
 
-The `?` help overlay lists exactly:
+The `?` overlay lists exactly:
 
 ```
-<CR>, o  Return to this loop's session chat
+<CR>     Open the Loop Console on the selected loop
+o        Open the selected loop's current/latest round (read-only)
 a, i     Return to chat and type at the prompt's end
-<Space>  Pause / resume the loop under the cursor
+p, <Space>  Pause / resume the loop under the cursor
 e        Run the loop under the cursor once now
 n        New loop (interactive form)
-p        Preview loop details (read-only float)
 x        Stop the loop under the cursor (current round continues)
 R        Refresh the list
 q        Close the list
 ?        Toggle this help
 ```
 
-`p` opens a read-only preview float for the loop under the cursor: full prompt, source (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a file, `prompt truncated` when truncated, id, state, `context` (`reuse` or `fresh`), `round status`/`round session`/`round file` when present, interval (or `cron` and optional `tz` for cron loops), iterations (and `max` when set), `until` (when set), self-paced `pace`/`last delay`/`delay source`/`last paced`/`delay reason` when present, created/expires times, next due (plus `next wall` in UTC for cron loops), and last started/settled times, consecutive failures and paused reason; `p` or `q` closes it. When a row does not fit its window, metadata is dropped first so the loop id and a truncated task prompt stay visible; the compact status-dot + state/countdown line is used only when no meaningful prompt fragment fits. `x` asks for confirmation; stopping removes the loop without aborting the round already in flight. Keys are buffer-local to the `pi-loops` buffer.
+Keys are buffer-local to the `pi-loops` buffer. The panel lives in the **right column** by default
+(`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`,
+`loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's
+current session gets a loop and the panel is not open; an auto-opened panel closes itself when the
+last loop is removed unless you are focused on it (deferred until focus leaves).
+`loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default
+`auto_open` still opens it when a loop appears. Loops restored for a reopened session appear in the
+panel when opened but do not auto-open it.
 
-The panel lives in the **right column** by default (`loop.panel.position = "right"`, `loop.panel.width = 0.2`, `loop.panel.height = 0.35`, `loop.panel.order = 1`). `loop.panel.auto_open` (default `true`) opens it when the current tab's current session gets loops and the panel is not open; an auto-opened panel closes itself when the last loop is removed unless you are focused on it (deferred until focus leaves). `loop.panel.open_with_chat` (default `false`) opens it together with the chat; the default `auto_open` still opens it when a loop appears.
+### The Loop Console
+
+`:PiLoop console` toggles the **Loop Console** task center — the detail surface for loops, opened
+lazily so nothing on the setup path pays for it. It is a centered float (filetype
+`pi-loop-console`) rendering the session's full projection: live loops first, then closed loops
+recorded in the ledger, grouped under `Running`, `Waiting · Paused` and `Closed`. Each task takes
+two lines: a status glyph, phase word, elapsed/countdown/close reason and the task title, then
+`R<n>[/<m>]` and the latest result (error, headline or excerpt). At 120 columns or wider the task
+list and the selected task's detail share the buffer side by side; narrower layouts drill down
+(`<CR>` opens the detail, `q`/`<Esc>`/`<BS>` returns to the list). The header names the session and
+its cwd and reports ledger truncation when present; a session with no loops reads
+`No loops in this session` with a hint to press `n` or run `:PiLoop form`.
+
+The detail pane shows the full task title, `phase`, `R<n>[/<m>]`, `context`, the close reason when
+closed, elapsed or next-due timing, the schedule (`cron <expr>` + `tz`, or `every <duration>`,
+`max`, `until`, `pace auto`), the prompt wrapped to at most 6 lines (`… +N line(s)`), the ledger
+rounds newest-first (capped at 12, `… +N older round(s)`, plus `N round(s) dropped by the ledger
+cap`), the selected round's `headline`/`error`/`usage`, and the last three lifecycle events under
+`activity`. Moving the cursor selects a task and — inside the detail — a round; the selection bar
+(`PiLoopConsoleSelected`) marks it, and `o`/`<CR>` open the selected round read-only.
+
+| Key | Action |
+| --- | --- |
+| `q`, `<Esc>` | Close the console; in narrow detail view return to the task list |
+| `<BS>` | In narrow detail view, return to the task list |
+| `<CR>` | Narrow list: open the selected task detail; detail pane / round row: open the selected round read-only |
+| `o` | Open the selected round (current/latest when none is selected) read-only |
+| `p` | Pause / resume the selected loop |
+| `e` | Run the selected loop once now |
+| `x` | Stop the selected loop (confirms; the current round continues) |
+| `n` | New loop (interactive Loop Builder form) |
+| `R` | Refresh from the current projection |
+| `?`, `g?` | Toggle the help overlay |
+
+All keys are buffer-local on the `pi-loop-console` buffer and normal mode only. Everything is
+read-only apart from those explicit controls: opening a round only replays its recorded transcript,
+and the console never spawns, revives or rebinds a session.
+
+### Task cards in the chat
+
+A fresh loop renders as an **in-place task card** in the chat history instead of one line per
+lifecycle event: the first event appends the card, later events replace its anchored rows in place,
+and closed loops update their existing card with the close reason. The card header reads
+`● <title> · <phase> · R<n>[/<m>]` (the glyph changes for waiting `○`, paused `⏸`, failed `✗`,
+closed `■` and unknown `◌`), the result row names the latest round's outcome, duration and a
+bounded summary (`✓`, `✗`, `⚠` or `↻`), and a footer hints `<CR> expand` / `collapse` plus
+`ledger truncated` when the ledger cap dropped data. `<CR>` on any row toggles the card in place;
+expanded it lists one row per ledger round (newest first, capped at 20). Long summaries wrap within
+the history width with a two-space continuation indent. `gL` on a card opens the Loop Console at
+that loop. See [Highlight groups → Loop task views](highlight-groups.md#loop-task-views).
 
 ## Prompt history
 

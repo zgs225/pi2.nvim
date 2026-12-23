@@ -183,51 +183,83 @@ in the right column at `compaction.panel.order = 4`.
 
 ### Loops (`:PiLoop`)
 
-`:PiLoop` (no arguments) or `pi.loops()` toggles the **Loops** panel: a live list of the current
-tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per
-tab. The panel uses the shared side-panel header (`Loops · N active`, `N paused`, or both when
-mixed); when the tab has no session it shows `no session in this tab` with `open one from
-:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop or n`
-and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
-truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
-plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and when round fields exist
-the row adds `round=<status>` and the short `round_id=<first 8 chars>` part. A resolved prompt source adds a
-`source=<prompt_source>` metadata part, and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts. A self-paced
-loop adds `pace=auto`; when present, the last settled delay adds `last_delay=<duration>`, its source adds
-`delay_source=<source>`, and a non-empty reason adds sanitized `reason=<text>`.
-When a row does not fit, metadata is dropped first and the row keeps the loop id and a truncated prompt;
-only when even that prompt fragment cannot fit (e.g. a 16-column panel) does it adapt to a compact
-status-dot + state/countdown line. No row ever overflows the window. Preview metadata
-uses `PiLoopsPreviewMeta`: `context` (always, `reuse` or `fresh`), `round status`, `round session` (full id) and
-`round file` (path) when present, `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
-file, `prompt truncated` when truncated, id, state, `interval` for interval loops or `cron` plus optional `tz`
-for cron/at loops (cron previews omit `interval`), iterations, `until` when set, created/expires times,
-next due, `next wall` as an absolute UTC timestamp when the next wall occurrence is known, and last
-started/settled times, consecutive failures and paused reason. Self-paced loops also show `pace: auto`
-when enabled, plus `last delay`, `delay source`, `last paced` (elapsed), and `delay reason` when those
-fields are present.
+`:PiLoop` (no arguments) or `pi.loops()` toggles the compact **Loops** panel: a live list of the
+current tab session's **live** loops only (closed/history-only loops stay in the Loop Console) in
+the shared `pi://loops` buffer (filetype `pi-loops`), with one window per tab. The panel uses the
+shared side-panel header (`Loops · N active`, `N paused`, or both when mixed; `active` counts
+running and waiting loops). When the tab has no session it shows `no session in this tab` with
+`open one from :PiSessions`; with no live loops it shows `no active loops` with
+`start one with /loop or n` and the `? help · q close` hint. Each row shows a status dot (with a
+braille spinner while running), phase text with elapsed/countdown/paused/closed reason and failure
+count, the task title, `R<n>` or `R<n>/<m>`, and the latest round's error or headline summary.
+There is no loop id, prompt or metadata dump in the row. When the panel narrows, the result summary
+is dropped first, then the title shrinks, and only when no meaningful title fits (for example at
+16 columns) does the row collapse to the status-dot + phase/countdown line — no row ever overflows
+the window. Highlights use `PiLoopsList*` for the dot/spinner/iteration/summary and `Normal` for
+the title.
 
 | Key | Action |
 | --- | --- |
-| `<CR>`, `o` | Return to this loop's session chat |
-| `a`, `i` | Return to chat and type at the prompt's end |
-| `<Space>` | Pause / resume the loop under the cursor |
+| `<CR>` | Open the Loop Console on the loop under the cursor |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer |
+| `a`, `i` | Close the panel, return to chat and type at the prompt's end |
+| `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
 | `n` | New loop (interactive form) |
-| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
 | `q` | Close the panel |
 | `?` | Toggle the help overlay |
 
 All keys are buffer-local on the `pi-loops` list buffer. Options: `loop.panel.position` (`"right"`),
-`width` (`0.2`), `height` (`0.35`), `order` (`1`), `auto_open` (`true` — opens when the current
-tab's current session gets loops; an auto-opened panel closes when the last loop is removed unless
-focused), and `open_with_chat` (`false` — also open it together with the chat). See
-[Usage → The Loops panel](usage.md#the-loops-panel) and
+`loop.panel.width` (`0.2`), `loop.panel.height` (`0.35`), `loop.panel.order` (`1`), `loop.panel.auto_open`
+(`true` — opens when the current tab's session gets a loop; an auto-opened panel closes when the last
+loop is removed unless focused), and `loop.panel.open_with_chat` (`false` — also open it together with
+the chat). See [Usage → The Loops panel](usage.md#the-loops-panel) and
 [Configuration → Layout and panels](configuration.md#layout-and-panels). Loops restored for a
 reopened session appear in the panel when opened but do not auto-open it; `auto_open` still applies
 when a loop starts.
+
+### Loop Console (`:PiLoop console`)
+
+`:PiLoop console` toggles the **Loop Console** task center, a centered float (filetype
+`pi-loop-console`) rendering the current session's loop projection: live loops first, then closed
+loops recorded in the persistent ledger, grouped under `Running`, `Waiting · Paused` and `Closed`.
+Each task takes two lines — a status glyph/phase/elapsed line plus its title, then `R<n>[/<m>]`
+and the latest result snippet (or an em dash) — while the wide layout (window width >= 120 columns)
+shows the task list and the selected task's detail side by side. Narrow layouts drill down:
+`<CR>` opens the task detail and `q`/`<Esc>`/`<BS>` returns to the list. The header names the
+session and its cwd; when ledger counts report truncation it adds `history truncated · N round(s),
+M event(s) dropped`. An empty session shows `No loops in this session` with a hint to press `n`
+or run `:PiLoop form`.
+
+The detail pane shows the full task title, phase, `R<n>[/<m>]`, context, close reason when closed,
+elapsed or next-due timing, the schedule (`cron`/`tz` or interval, `max`, `until`, `pace auto`),
+the full prompt wrapped up to 6 lines (with `… +N line(s)`), the rounds ledger (newest first,
+capped at 12 with `… +N older round(s)`, plus `N round(s) dropped by the ledger cap` when
+applicable, selection marker, outcome glyph/status/duration and summary/error), the selected
+round's `headline`/`error`/`usage`, and the most recent 3 lifecycle events in `activity`. Rounds
+come from the shared `pi.loop.views` projection, so history-only closed loops never show `running`:
+a ledger round still marked `running` without a live owner is projected as `interrupted`.
+
+| Key | Action |
+| --- | --- |
+| `q`, `<Esc>` | Close the console; in narrow detail view return to the task list |
+| `<BS>` | In narrow detail view, return to the task list |
+| `<CR>` | Narrow list: open the selected task detail; detail pane / round row: open the selected round read-only |
+| `o` | Open the selected round (current/latest when none is selected) read-only |
+| `p` | Pause / resume the selected loop |
+| `e` | Run the selected loop once now |
+| `x` | Stop the selected loop (confirms; the current round continues) |
+| `n` | New loop (Loop Builder form) |
+| `R` | Refresh from the current projection |
+| `?`, `g?` | Toggle the help overlay |
+
+All keys are buffer-local on the `pi-loop-console` buffer and normal mode only. Moving the cursor
+updates the selection; the selected task row and selected round carry the cursorline selection
+bar (`PiLoopConsoleSelected`). Everything is read-only except those explicit controls: opening a
+round calls the sub-session viewer's read-only `open_round`, and the console never spawns, revives
+or rebinds a session. The console loads lazily and refreshes when the loop projection changes.
 
 ### Loop builder (`/loop`, `:PiLoop form`)
 
@@ -284,7 +316,7 @@ The shipped groups are `left = { context, attention, queue, loop, compaction }`,
 | --- | --- | --- |
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
 | `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
-| `loop` | — (glyph from `labels.loop_message`) | Active timed loops: hidden with no loops; any running loop `↻ N active · running`, otherwise waiting loops `↻ N active` plus ` · N paused` when paused loops exist, all paused `⏸ N paused`. Highlighted `PiLoopStatus`, or `PiLoopStatusPaused` when every loop is paused; glyph from `labels.loop_message` (default `↻`). See [Usage → Loops](usage.md#loops) and [Usage → Statusline](usage.md#statusline) |
+| `loop` | — (glyph from `labels.loop_message`) | Active timed loops (closed loops never contribute): hidden when there are none. With a running fresh round it shows that task — `⏵ <title> · R<n>[/<m>] · <status> [mm:ss]` (or without a title `⏵ R<n> <status>`), `⏸` when paused — highlighted by round outcome (`PiLoopRoundRunning` / `PiLoopRoundSuccess` / `PiLoopRoundFailed` / `PiLoopRoundAborted` / `PiLoopRoundInterrupted`, `PiLoopCardWarn` for paused, `PiLoopCardMeta` for waiting). Otherwise nested active counts: all paused `⏸ N paused` (`PiLoopCardWarn`); one waiting `↻ 1 active · waiting · next mm:ss` (`PiLoopCardMeta`); multiple `↻ N active` plus ` · N running` / ` · N waiting` / ` · N paused` parts (`PiLoopRoundRunning` when anything runs, else `PiLoopCardMeta`). Glyph from `labels.loop_message` (default `↻`). See [Usage → Loops](usage.md#loops) and [Usage → Statusline](usage.md#statusline) |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
 | `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status. When two or more tool calls are running concurrently it appends a `· N tools` suffix (`⠋ Working… 12s · 2 tools`); a single running tool is left unannotated. The suffix is pushed as soon as the running count changes, not on the next spinner tick |
 | `model` / `thinking` | `icon = false`, `provider = "ambiguous"`, `provider_aliases = { cliproxyapi = "cpa" }` / `icon = false`, `colored = true`, `levels.<level>.{icon,text,hl}` | Active model with the provider suffix attached under the default `provider = "ambiguous"` (`@<alias>`, e.g. `deepseek-flash@cpa`; `@<alias>:<host>` for endpoint ambiguity) — soft-dropped on narrow windows; `"always"` attaches `@<alias>` unconditionally and `"never"` hides it — and the active thinking level as a full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default |
@@ -315,6 +347,31 @@ with `labels.agent_response`; system notices use `labels.system_error` / `labels
 In the default grouped layout that agent label is drawn **once per user turn**; a later assistant
 message of the same turn continues under it with no second label (see
 [Assistant runs](#assistant-runs)).
+
+### Loop task cards
+
+Loop lifecycle events render as **in-place task cards** in the chat history instead of one line per
+event. The first event for a loop appends its card, later events replace the card's anchored rows in
+place (the top level row count never grows with events), and separate loops keep separate cards
+even when their prompts or messages match. The card is derived from the shared `pi.loop_view`
+projection and never shows the loop id, raw event message, full prompt or logs; without a
+projection it safely degrades to the event's title, iteration and lifecycle kind.
+
+A collapsed card has a header row (`● <title> · <phase> · R<n>[/<m>]` or `○`/`⏸`/`✗`/`■`/`◌` for
+waiting/paused/failed/closed/unknown) and one result row for the latest round (glyph `↻` running,
+`✓` finished, `✗` failed, `⚠` aborted/interrupted, `·` unknown, plus duration and a truncated
+summary; a stopped fresh loop whose round is still running reads
+`⚠ stopped — round continues in background`). A footer line hints `▸ N rounds · <CR> expand`
+when the ledger has rounds or `▾ <CR> collapse` when expanded, and adds `ledger truncated` when
+the ledger caps dropped data. Pressing `<CR>` on any row of a card toggles it in place: expanded
+lists one row per ledger round (newest first, capped at 20, then `… +N more rounds`). Long result
+text wraps within the history width with two-space continuation indent. Closed loops update their
+existing card in place with the close reason (`max iterations`, `until met`, `expired`, `stopped`,
+`failed`, …) rather than appending a new card row; closing never paints a green success glyph for
+max-iterations or a stopped loop. Card highlights are `PiLoopCardTitle` / `PiLoopCardMeta` /
+`PiLoopCardResult` / `PiLoopCardError` / `PiLoopCardWarn` / `PiLoopCardMuted`, with `gL` on a card
+opening the [Loop Console](#loop-console-piloop-console) at that loop. See
+[Highlight groups → Loop task views](highlight-groups.md#loop-task-views).
 
 ### Assistant runs
 
