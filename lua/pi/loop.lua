@@ -20,6 +20,18 @@ local DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 local DEFAULT_KEEP_ROUNDS = 5
 local BUSY_FALLBACK_MS = 30000
 
+--- Prefix of the private RPC prompt that asks the bundled title extension
+--- (`extensions/title.ts`) to name this session from a loop prompt.
+---
+--- A fresh-context loop runs every round in a child session, so the parent never
+--- completes a turn and the extension's usual `turn_end`/`agent_settled` phases
+--- never fire — `:PiSessions` would show `(unnamed)` for the whole loop. The
+--- prompt travels as an ordinary `prompt` RPC command the extension's `input`
+--- handler always consumes (`{ action = "handled" }`), so it creates no user
+--- message and no agent run. Must stay byte-identical to
+--- `LOOP_TITLE_TRIGGER_PREFIX` in `extensions/title-core.ts`.
+local TITLE_TRIGGER_PREFIX = "__pi2_internal_loop_title__ "
+
 local UNIT_MS = {
     s = 1000,
     m = 60000,
@@ -1209,6 +1221,82 @@ local function goal_is_active(session)
     end
     local ok, active = pcall(Goal.is_active, session)
     return ok and active == true
+end
+
+--- Whether the user's config allows automatic session titles (default: on).
+---
+--- Read at call time like every other config value, so a live `setup()` call
+--- applies to loops started afterwards without a restart.
+---@return boolean
+local function title_enabled()
+    local ok, Config = pcall(require, "pi.config")
+    if ok and type(Config) == "table" and type(Config.options) == "table" then
+        local title = Config.options.title
+        if type(title) == "table" and title.enabled == false then
+            return false
+        end
+    end
+    return true
+end
+
+--- Ask the bundled title extension to name this session from a loop prompt.
+---
+--- Why: under `context=fresh` every round runs in a child session, so the
+--- parent never completes a turn and `extensions/title.ts`'s usual triggers
+--- (`turn_end` / `agent_settled`) never fire — :PiSessions would show `(unnamed)`
+--- for the entire loop. The request is a normal `prompt` RPC whose private
+--- prefix the extension's `input` handler always consumes (`handled`): it
+--- creates no user message and no agent run, and it names the session only when
+--- that session still has no name.
+---
+--- Best effort by design: a session without a live RPC, a disabled title config
+--- or a failed channel write leaves the name alone. A title is cosmetic, so
+--- nothing here may raise or notify — there is no user action to react to.
+---@param session pi.Session
+---@param prompt string|nil
+---@return boolean sent
+local function request_loop_title(session, prompt)
+    if type(prompt) ~= "string" or prompt == "" then
+        return false
+    end
+    if not title_enabled() then
+        return false
+    end
+    local rpc = session and session.rpc
+    if type(rpc) ~= "table" or type(rpc.send) ~= "function" or type(rpc.is_running) ~= "function" then
+        return false
+    end
+    local ok_running, running = pcall(rpc.is_running, rpc)
+    if not ok_running or not running then
+        return false
+    end
+    local state = get_state(session)
+    if not is_idle(session) then
+        if state and not state._invalid then
+            state.pending_title_prompt = prompt
+        end
+        return false
+    end
+    if state and not state._invalid then
+        state.pending_title_prompt = nil
+    end
+    local ok_send, sent = pcall(rpc.send, rpc, { type = "prompt", message = TITLE_TRIGGER_PREFIX .. prompt })
+    return ok_send and sent ~= false
+end
+
+--- Send a deferred loop-title request once the parent session is idle again.
+---@param session pi.Session
+local function flush_pending_loop_title(session)
+    local state = get_state(session)
+    if not state or state._invalid then
+        return
+    end
+    local prompt = state.pending_title_prompt
+    if type(prompt) ~= "string" or prompt == "" or not is_idle(session) then
+        return
+    end
+    state.pending_title_prompt = nil
+    request_loop_title(session, prompt)
 end
 
 ---@param state pi.LoopSessionState
@@ -3476,21 +3564,14 @@ function M.parse_start_args(text)
     return opts, nil
 end
 
---- Start a loop in a session.
----@param session pi.Session
+--- Validate and normalize start options for live form validation and `M.start`.
 ---@param opts table
----@return pi.Loop|nil, string|nil
-function M.start(session, opts)
-    if session == nil then
-        return nil, "No active session"
-    end
+---@return table|nil, string|nil
+function M.validate_start_opts(opts)
     if type(opts) ~= "table" then
         return nil, "start options table is required"
     end
     local prompt = nil
-    local prompt_source = nil
-    local prompt_path = nil
-    local prompt_truncated = nil
     if opts.prompt ~= nil then
         if type(opts.prompt) ~= "string" then
             return nil, "prompt must be a string"
@@ -3500,7 +3581,6 @@ function M.start(session, opts)
         if prompt_err then
             return nil, prompt_err
         end
-        prompt_source = "literal"
     end
     local pace = "fixed"
     if opts.pace ~= nil then
@@ -3653,6 +3733,49 @@ function M.start(session, opts)
         end
         until_marker = opts.until_marker
     end
+    return {
+        prompt = prompt,
+        interval_ms = interval_ms,
+        pace = pace,
+        context = context,
+        cron = cron_expr,
+        tz = cron_tz,
+        max_iterations = max_iterations,
+        expires_in_ms = expires_in_ms,
+        until_marker = until_marker,
+        warnings = warnings,
+    }
+end
+
+--- Start a loop in a session.
+---@param session pi.Session
+---@param opts table
+---@return pi.Loop|nil, string|nil
+function M.start(session, opts)
+    if session == nil then
+        return nil, "No active session"
+    end
+    local normalized, validation_err = M.validate_start_opts(opts)
+    if not normalized then
+        return nil, validation_err
+    end
+    local prompt = normalized.prompt
+    local prompt_source = nil
+    local prompt_path = nil
+    local prompt_truncated = nil
+    if prompt ~= nil then
+        prompt_source = "literal"
+    end
+    local pace = normalized.pace
+    local context = normalized.context
+    local interval_ms = normalized.interval_ms
+    local cron_expr = normalized.cron
+    local cron_tz = normalized.tz
+    local max_iterations = normalized.max_iterations
+    local expires_in_ms = normalized.expires_in_ms
+    local until_marker = normalized.until_marker
+    local warnings = normalized.warnings
+    local is_cron = cron_expr ~= nil
     local existing = get_state(session)
     local active_count = 0
     if existing then
@@ -3745,6 +3868,13 @@ function M.start(session, opts)
     else
         process_session(state, session, now)
         commit(state, session, now)
+    end
+    -- A fresh-context loop runs every round in a child session, so this parent
+    -- never takes a turn and the title extension's usual triggers never fire.
+    -- Ask it to name the session from the (resolved) loop prompt instead. Reuse
+    -- loops complete normal turns, so their naming stays on the existing path.
+    if context == "fresh" then
+        request_loop_title(session, loop.prompt)
     end
     return snapshot(loop), nil
 end
@@ -4147,6 +4277,7 @@ function M.on_session_settled(session, info)
     if not state or state._invalid then
         return
     end
+    flush_pending_loop_title(session)
     local now = current_ms()
     local ar = state.active_run
     if not ar then
@@ -4179,7 +4310,11 @@ end
 ---@param session pi.Session
 function M.on_session_idle(session)
     local state = get_state(session)
-    if not state or state._invalid or state.active_run then
+    if not state or state._invalid then
+        return
+    end
+    flush_pending_loop_title(session)
+    if state.active_run then
         return
     end
     local now = current_ms()
@@ -4391,8 +4526,22 @@ function M.restore(session, record, key)
         message = message .. string.format("; dropped %d invalid/expired", dropped)
     end
     notify("info", message)
+    -- A restored fresh-context loop will again run its rounds in child sessions,
+    -- so the parent still never completes a turn: ask the title extension to
+    -- name it from the loop prompt at the first clean point (after the replay,
+    -- before the scheduled idle pass may start a round). ONE request for the
+    -- whole record — the extension itself skips an already-named session, so a
+    -- resumed, titled session costs nothing but a handled prompt.
+    local title_prompt = nil
+    for _, loop in ipairs(sorted_loops(state)) do
+        if loop.context == "fresh" and type(loop.prompt) == "string" and loop.prompt ~= "" then
+            title_prompt = loop.prompt
+            break
+        end
+    end
     vim.schedule(function()
         if sessions[session] == state and not state._invalid then
+            request_loop_title(session, title_prompt)
             M.on_session_idle(session)
         end
     end)

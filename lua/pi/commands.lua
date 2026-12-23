@@ -55,7 +55,7 @@ local function worktree_names()
 end
 
 ---@type string[]
-local loop_commands = { "start", "list", "status", "pause", "resume", "run", "stop" }
+local loop_commands = { "start", "form", "list", "status", "pause", "resume", "run", "stop" }
 
 ---@type table<string, boolean>
 local loop_id_commands = { status = true, pause = true, resume = true, run = true, stop = true }
@@ -454,7 +454,8 @@ function M.setup()
 
     vim.api.nvim_create_user_command("PiLoop", function(cmd)
         local args = cmd.args or ""
-        if vim.trim(args) == "" then
+        local trimmed = vim.trim(args)
+        if trimmed == "" then
             require("pi.ui.loops").toggle()
             return
         end
@@ -463,11 +464,15 @@ function M.setup()
             require("pi.notify").warn("No active session")
             return
         end
+        if trimmed == "form" then
+            require("pi.ui.loop_form").open({ session = session })
+            return
+        end
         require("pi.loop").run_command(session, args)
     end, {
         nargs = "*",
         complete = complete_loop_command,
-        desc = "Manage timed loops (no args toggles the Loops panel)",
+        desc = "Manage timed loops (no args toggles the Loops panel, form opens the Loop Builder)",
     })
 
     vim.api.nvim_create_user_command("PiGoal", function(cmd)

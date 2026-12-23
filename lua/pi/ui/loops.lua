@@ -152,7 +152,7 @@ local EMPTY_NO_SESSION = {
 ---@type pi.PanelEmpty
 local EMPTY_NO_LOOPS = {
     headline = "no active loops",
-    detail = "start one with /loop",
+    detail = "start one with /loop or n",
     hint = EMPTY_HINT,
 }
 
@@ -502,9 +502,19 @@ local function truncate_to_width(text, max_width)
     return table.concat(out) .. "…"
 end
 
+--- Minimum prompt cells kept when the rich row still carries metadata.
+local MIN_FULL_PROMPT_WIDTH = 3
+
+--- Minimum prompt cells treated as a meaningful fragment once metadata and/or
+--- the loop id have been dropped; below this the compact fallback is used
+--- (width-16 rows leave at most 12 prompt cells, so they stay compact).
+local MIN_PROMPT_WIDTH = 13
+
 --- Format one loop row: status dot/spinner, loop id, truncated prompt summary
---- and state metadata. Chunks are 0-based byte ranges relative to the
---- un-indented line; the shared shell applies the 2-space indent.
+--- and state metadata. Rows degrade in tiers when narrow: rich (id + prompt +
+--- metadata) -> id + prompt -> id dropped, prompt only -> compact status and
+--- countdown. Chunks are 0-based byte ranges relative to the un-indented line;
+--- the shared shell applies the 2-space indent.
 ---@param row pi.LoopsRow
 ---@param tick integer
 ---@param width integer? window display width (defaults to 80)
@@ -528,57 +538,91 @@ function M.format_line(row, tick, width, now)
     local meta = format_meta(loop, now)
     local sep = " · "
     local max_line_width = width - 2
-    -- Budget for the prompt summary: width minus the row's 2-space indent
-    -- and everything except the summary itself (id + both separators + meta).
-    local fixed = prefix .. id .. sep .. sep .. meta
-    local budget = max_line_width - vim.fn.strdisplaywidth(fixed)
 
-    local line
-    local chunks = {}
+    if max_line_width <= 0 then
+        local empty_chunks = { { 0, 0, hl } }
+        if spinner then
+            empty_chunks[#empty_chunks + 1] = { 0, 0, "PiLoopsListRunning" }
+        end
+        empty_chunks[#empty_chunks + 1] = { 0, 0, hl }
+        return "", empty_chunks
+    end
 
-    if budget > 0 then
-        if vim.fn.strdisplaywidth(summary) > budget then
-            summary = truncate_to_width(summary, budget)
-        end
-        line = prefix .. id .. sep .. summary .. sep .. meta
-        if max_line_width <= 0 then
-            line = ""
-        elseif vim.fn.strdisplaywidth(line) > max_line_width then
-            -- Keep the width guarantee if the fixed fields exceed a very
-            -- narrow panel.
-            line = truncate_to_width(line, max_line_width)
-        end
+    ---@param line string
+    ---@return fun(start_col: integer, end_col: integer, group: string): [integer, integer, string]
+    local function chunk_factory(line)
         local line_len = #line
-
-        ---@param start_col integer
-        ---@param end_col integer
-        ---@param group string
-        ---@return [integer, integer, string]
-        local function chunk(start_col, end_col, group)
+        return function(start_col, end_col, group)
             start_col = math.max(0, math.min(line_len, math.floor(start_col)))
             end_col = math.max(start_col, math.min(line_len, math.floor(end_col)))
             return { start_col, end_col, group }
         end
-
-        chunks = {
-            chunk(0, #dot, hl),
-        }
-        if spinner then
-            chunks[#chunks + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
-        end
-        local id_start = #prefix
-        local id_end = id_start + #id
-        chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
-        local summary_start = id_end + #sep
-        local summary_end = summary_start + #summary
-        chunks[#chunks + 1] = chunk(summary_start, summary_end, "Normal")
-        local meta_start = summary_end + #sep
-        chunks[#chunks + 1] = chunk(meta_start, #line, hl)
-        return line, chunks
     end
 
-    -- Too narrow for id + prompt + metadata: keep the status dot/spinner and
-    -- the state/countdown that matters (waiting due, running elapsed, paused).
+    ---@param line string
+    ---@return [integer, integer, string][]
+    local function prefix_chunks(line)
+        local chunk = chunk_factory(line)
+        local out = { chunk(0, #dot, hl) }
+        if spinner then
+            out[#out + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
+        end
+        return out
+    end
+
+    -- Tier 1: keep the rich row (metadata included) when it leaves a minimal
+    -- prompt budget.
+    local full_budget = max_line_width - vim.fn.strdisplaywidth(prefix .. id .. sep .. sep .. meta)
+    if full_budget >= MIN_FULL_PROMPT_WIDTH then
+        local shown = truncate_to_width(summary, full_budget)
+        local line = prefix .. id .. sep .. shown .. sep .. meta
+        if vim.fn.strdisplaywidth(line) <= max_line_width then
+            local chunk = chunk_factory(line)
+            local chunks = prefix_chunks(line)
+            local id_start = #prefix
+            local id_end = id_start + #id
+            chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
+            local summary_start = id_end + #sep
+            local summary_end = summary_start + #shown
+            chunks[#chunks + 1] = chunk(summary_start, summary_end, "Normal")
+            local meta_start = summary_end + #sep
+            chunks[#chunks + 1] = chunk(meta_start, #line, hl)
+            return line, chunks
+        end
+    end
+
+    -- Tier 2: drop all metadata before shortening the prompt; keep id + prompt.
+    local id_budget = max_line_width - vim.fn.strdisplaywidth(prefix .. id .. sep)
+    if id_budget >= MIN_PROMPT_WIDTH then
+        local shown = truncate_to_width(summary, id_budget)
+        local line = prefix .. id .. sep .. shown
+        if vim.fn.strdisplaywidth(line) <= max_line_width then
+            local chunk = chunk_factory(line)
+            local chunks = prefix_chunks(line)
+            local id_start = #prefix
+            local id_end = id_start + #id
+            chunks[#chunks + 1] = chunk(id_start, id_end, "PiLoopsListDotDim")
+            chunks[#chunks + 1] = chunk(id_end + #sep, #line, "Normal")
+            return line, chunks
+        end
+    end
+
+    -- Tier 3: drop the id too; keep prefix + truncated prompt when a meaningful
+    -- fragment still fits.
+    local prompt_budget = max_line_width - vim.fn.strdisplaywidth(prefix)
+    if prompt_budget >= MIN_PROMPT_WIDTH then
+        local shown = truncate_to_width(summary, prompt_budget)
+        local line = prefix .. shown
+        if vim.fn.strdisplaywidth(line) <= max_line_width then
+            local chunk = chunk_factory(line)
+            local chunks = prefix_chunks(line)
+            chunks[#chunks + 1] = chunk(#prefix, #line, "Normal")
+            return line, chunks
+        end
+    end
+
+    -- Tier 4: very narrow panels keep the status dot/spinner and the
+    -- state/countdown that matters (waiting due, running elapsed, paused).
     local state = loop.state or "waiting"
     local compact
     if state == "running" then
@@ -594,28 +638,12 @@ function M.format_line(row, tick, width, now)
             compact = "waiting"
         end
     end
-    line = prefix .. compact
-    if max_line_width <= 0 then
-        line = ""
-    elseif vim.fn.strdisplaywidth(line) > max_line_width then
+    local line = prefix .. compact
+    if vim.fn.strdisplaywidth(line) > max_line_width then
         line = truncate_to_width(line, max_line_width)
     end
-    local line_len = #line
-
-    ---@param start_col integer
-    ---@param end_col integer
-    ---@param group string
-    ---@return [integer, integer, string]
-    local function chunk(start_col, end_col, group)
-        start_col = math.max(0, math.min(line_len, math.floor(start_col)))
-        end_col = math.max(start_col, math.min(line_len, math.floor(end_col)))
-        return { start_col, end_col, group }
-    end
-
-    chunks = { chunk(0, #dot, hl) }
-    if spinner then
-        chunks[#chunks + 1] = chunk(#dot + 1, #dot + 1 + #spinner, "PiLoopsListRunning")
-    end
+    local chunk = chunk_factory(line)
+    local chunks = prefix_chunks(line)
     chunks[#chunks + 1] = chunk(#prefix, #line, hl)
     return line, chunks
 end
@@ -756,6 +784,7 @@ local HELP_ENTRIES = {
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
+    { "n", "New loop (interactive form)" },
     { "p", "Preview loop details (read-only float)" },
     { "x", "Stop the loop under the cursor (current round continues)" },
     { "R", "Refresh the list" },
@@ -1215,6 +1244,16 @@ local function stop_under_cursor()
     end
 end
 
+--- Open the interactive Loop Builder form for the current tab's session.
+local function new_loop_form()
+    local session = current_session()
+    if not session then
+        notify("warn", "No active session")
+        return
+    end
+    require("pi.ui.loop_form").open({ session = session })
+end
+
 -- Buffer & windows ------------------------------------------------------------
 
 --- Toggle `target`'s modifiable flag around `fn`, always restoring the
@@ -1276,6 +1315,7 @@ local function ensure_buf()
     map("e", function()
         run_action_under_cursor("run_now")
     end, "Run the loop under the cursor once now")
+    map("n", new_loop_form, "New loop (interactive form)")
     map("p", function()
         toggle_preview(vim.api.nvim_get_current_win())
     end, "Preview loop details (read-only float)")

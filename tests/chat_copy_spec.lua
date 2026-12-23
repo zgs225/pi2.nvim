@@ -543,3 +543,114 @@ describe("copy: copy key and :PiCopy wiring", function()
         pcall(vim.api.nvim_buf_delete, other, { force = true })
     end)
 end)
+
+-- A turn with more than one assistant message. Grouped rendering labels the
+-- assistant once per turn, so every later message opens a label-less segment
+-- instead of a label row, and that segment's entry anchors the row its prose
+-- grows into — a row the buffer is still writing. The shape that used to break:
+-- a tool-only assistant message (no text of its own) followed by the message
+-- that answers, which left the answer's rows inside the textless entry.
+-- `gy` there reported "this message has no text yet" for a reply that was on
+-- screen in full.
+describe("copy: a turn with several assistant messages", function()
+    local history, win, orig_render
+
+    before_each(function()
+        orig_render = Config.options.render
+        Config.options.render = { engine = "builtin" }
+        pin_left_align()
+        history, win = setup_history()
+    end)
+
+    after_each(function()
+        teardown_history(history, win)
+        Config.options.render = orig_render
+        Config.options.assistant_render = "grouped"
+        restore_align()
+    end)
+
+    --- Stream `messages` as ONE turn, in the order `Manager.replay_messages` and
+    --- the live event stream produce them: consecutive assistant messages of a
+    --- turn share one run, so no `on_agent_end` fires between two of them — the
+    --- boundary is `on_agent_end(nil, { seal_run = false })` when the next message
+    --- starts, and the real `on_agent_end` only at the end of the turn. That
+    --- boundary is what leaves the second message a label-less segment; ending
+    --- each message with a plain `on_agent_end` would seal the run and hide the
+    --- shape this block exists to pin.
+    ---@param messages { tool?: string, text?: string }[]
+    local function stream_turn(messages)
+        for i, message in ipairs(messages) do
+            if i > 1 then
+                history:on_agent_end(nil, { seal_run = false })
+                pump()
+            end
+            history:on_agent_start(nil)
+            pump()
+            history:on_thinking_start()
+            pump()
+            history:on_thinking_delta("deliberating")
+            pump()
+            history:on_thinking_end()
+            pump()
+            if message.tool then
+                local id = ("t%d"):format(i)
+                history:on_tool_start(message.tool, id, { command = "ls" })
+                pump()
+                history:on_tool_end(message.tool, id, "file.txt", false)
+                pump(120)
+            end
+            if message.text then
+                history:on_text_delta(message.text)
+                pump(120)
+            end
+        end
+        history:on_agent_end()
+        pump(150)
+    end
+
+    --- Assert every row from `first_row` to the buffer end copies `text`: the
+    --- reply is the last thing rendered, so nothing below it may fall into
+    --- another entry.
+    ---@param first_row integer 0-indexed first rendered row of the reply
+    ---@param text string expected source text
+    local function assert_rows_copy(first_row, text)
+        local last = vim.api.nvim_buf_line_count(history:buf()) - 1
+        assert.is_true(last >= first_row)
+        for row = first_row, last do
+            local target = history:copy_target_at(row)
+            local shown = table.concat(buffer_lines(history), "\n")
+            assert.is_not_nil(target, ("row %d of the reply has no copy target"):format(row))
+            assert.are.equal(text, target.text, ("row %d must copy the reply, buffer was:\n%s"):format(row, shown))
+            assert.are.equal("assistant", target.kind)
+        end
+    end
+
+    it("copies the reply that follows a tool-only message", function()
+        history:add_user_message("plan the refactor", nil)
+        pump(80)
+        stream_turn({ { tool = "bash" }, { text = "the answer\nsecond line\nthird line" } })
+
+        local first = row_with(history, "the answer")
+        assert.is_not_nil(first, "the reply must be rendered")
+        assert_rows_copy(first, "the answer\nsecond line\nthird line")
+    end)
+
+    it("keeps one owner per row when two label-less segments open on it", function()
+        history:add_user_message("keep going", nil)
+        pump(80)
+        stream_turn({ { tool = "bash" }, { tool = "bash" }, { text = "final answer" } })
+
+        -- `end_row = next.start_row - 1` gives the first of two same-row entries
+        -- an empty range, so a duplicate start row silently hands the rows to
+        -- whichever entry the sort happened to put last.
+        local seen = {}
+        for _, item in ipairs(history:_resolved_entries()) do
+            assert.is_nil(seen[item.start_row], "two entries claim row " .. item.start_row)
+            seen[item.start_row] = true
+        end
+
+        local first = row_with(history, "final answer")
+        assert.is_not_nil(first, "the reply must be rendered")
+        assert_rows_copy(first, "final answer")
+    end)
+end)

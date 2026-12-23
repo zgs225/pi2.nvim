@@ -58,6 +58,7 @@ import {
 	buildPrompt,
 	finalizeTitle,
 	goalObjectiveBasis,
+	parseLoopTitleTrigger,
 	pickSiblingNames,
 	stripUserPreamble,
 	summarizeToolCalls,
@@ -241,28 +242,54 @@ function messageText(message: { content?: unknown } | undefined): string {
 }
 
 /**
- * T1 material: the cleaned first user message, plus the sibling names of this
- * project as a negative example (7.7% of sessions land in an intra-project
- * near-duplicate cluster).
+ * Basis for one piece of user text: the preamble-cleaned message plus the
+ * sibling names of this project as a negative example (7.7% of sessions land in
+ * an intra-project near-duplicate cluster).
  *
  * No project/cwd line: :PiSessions already groups by checkout, so repeating it
  * only spends width. `""` means "nothing to work with" — keep the session
  * unnamed rather than asking a model to name an empty prompt.
+ *
+ * Shared by T1 (first user message) and the fresh-loop trigger (the loop
+ * prompt), so a loop-owned session is named from the same cleaned material as
+ * any other session.
+ */
+function userTextBasis(ctx: ExtensionContext, cfg: TitleConfig, rawText: string): string {
+	const userText = stripUserPreamble(rawText, USER_BUDGET);
+	if (userText === "") return "";
+	const avoidNames =
+		cfg.avoidSiblings > 0
+			? pickSiblingNames(ctx.sessionManager.getSessionDir(), {
+					limit: cfg.avoidSiblings,
+					excludeFile: ctx.sessionManager.getSessionFile(),
+				})
+			: [];
+	return buildBasis(
+		{ userText, assistantText: "", toolLines: [], avoidNames },
+		{ user: USER_BUDGET, assistant: 0, tools: 0, avoid: cfg.avoidSiblings },
+	);
+}
+
+/**
+ * T1 material: the cleaned first user message (or a `/goal` objective when the
+ * session has no user message).
+ *
+ * The first assistant turn is deliberately ignored (see the module comment).
  */
 function firstBasis(ctx: ExtensionContext, cfg: TitleConfig): string {
 	const entries = contextEntries(ctx);
-	let userText = "";
+	let basisText = "";
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const message = entry.message as { role?: unknown; content?: unknown } | undefined;
 		if (message === null || typeof message !== "object" || message.role !== "user") continue;
 		const text = messageText(message);
 		if (text.trim() === "") continue;
-		userText = stripUserPreamble(text, USER_BUDGET);
+		basisText = stripUserPreamble(text, USER_BUDGET);
 		break;
 	}
 	// A `/goal` session has no user message: its objective stands in for one.
-	const basisText = userText === "" ? goalObjectiveBasis(entries) : userText;
+	if (basisText === "") basisText = goalObjectiveBasis(entries);
 	if (basisText === "") return "";
 	const avoidNames =
 		cfg.avoidSiblings > 0
@@ -619,6 +646,47 @@ async function generate(
 }
 
 export default function autoTitle(pi: ExtensionAPI): void {
+	// Fresh-context loops (`pi.loop` context=fresh) never give their parent a
+	// turn: every round runs in a child session, so no turn_end / agent_settled
+	// ever fires here and T1/T2 could never name the session. The loop module
+	// therefore sends the loop prompt as a private RPC prompt prefixed with
+	// LOOP_TITLE_TRIGGER_PREFIX; this handler consumes it and drafts a title from
+	// that prompt.
+	//
+	// A trigger is ALWAYS consumed, whatever the config says: it is a frontend
+	// signal, never a user message and never a run. Only the *generation* is
+	// gated, and only an unnamed session is named — an existing (user or auto)
+	// name is never overwritten by a trigger. Registered BEFORE the naming-API
+	// guard below, because a pi too old to name sessions must still swallow the
+	// trigger instead of turning it into a user message.
+	pi.on("input", (event, ctx) => {
+		const loopPrompt = parseLoopTitleTrigger(event.text, event.source);
+		if (loopPrompt === null) return { action: "continue" };
+		if (typeof pi.getSessionName !== "function" || typeof pi.setSessionName !== "function") {
+			return { action: "handled" };
+		}
+		const cfg = readConfig();
+		if (!cfg.enabled) return { action: "handled" };
+		if (readName(pi) !== "") return { action: "handled" };
+		if (!canWrite(pi, ctx)) return { action: "handled" };
+		if (pending) return { action: "handled" };
+		const basis = userTextBasis(ctx, cfg, loopPrompt);
+		if (basis === "") return { action: "handled" };
+		pending = true;
+		// Fire-and-forget like every other phase: the handler must return before
+		// the model call, or the RPC `prompt` response would wait for it.
+		queueMicrotask(() => {
+			void (async () => {
+				try {
+					await generate(pi, ctx, cfg, { mode: "first", phase: "first", basis });
+				} finally {
+					pending = false;
+				}
+			})().catch(() => {});
+		});
+		return { action: "handled" };
+	});
+
 	if (typeof pi.getSessionName !== "function" || typeof pi.setSessionName !== "function") {
 		// Ancient pi without session naming: nothing to do (and no way to tell).
 		return;

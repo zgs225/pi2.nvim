@@ -7,4 +7,5 @@ return {
     sessions = "pi-sessions",
     todo = "pi-todo",
     diff_review = "pi-diff-review",
+    loop_form = "pi-loop-form",
 }

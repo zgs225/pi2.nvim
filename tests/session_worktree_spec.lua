@@ -37,6 +37,7 @@ local real = {
     select = vim.ui.select,
     parse = History.parse,
     list = History.list,
+    list_fast = History.list_fast,
     on_parent_resumed = Subsessions.on_parent_resumed,
     on_child_settled = Subsessions.on_child_settled,
     get = Sessions.get,
@@ -166,6 +167,7 @@ local function restore()
     vim.notify = real.notify
     History.parse = real.parse
     History.list = real.list
+    History.list_fast = real.list_fast
     vim.ui.select = real.select
     Subsessions.on_parent_resumed = real.on_parent_resumed
     Subsessions.on_child_settled = real.on_child_settled
@@ -759,6 +761,9 @@ describe("cross-worktree resume", function()
             end
             return {}
         end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
+        end
         Subsessions.on_parent_resumed = function() end
 
         local picked
@@ -837,6 +842,9 @@ describe("cross-worktree resume", function()
             end
             return {}
         end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
+        end
         Subsessions.on_parent_resumed = function() end
 
         local picked
@@ -896,6 +904,9 @@ describe("cross-worktree resume", function()
                 }
             end
             return {}
+        end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
         end
         Subsessions.on_parent_resumed = function() end
 
@@ -1352,6 +1363,9 @@ describe("worktree discovery and continue for resume", function()
             calls[tostring(cwd)] = (calls[tostring(cwd)] or 0) + 1
             return by_cwd[cwd] or {}
         end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
+        end
         return calls
     end
 
@@ -1597,6 +1611,9 @@ describe("worktree discovery and continue for resume", function()
                 return { main_item }
             end
             return {}
+        end
+        History.list_fast = function(cwd)
+            return History.list(cwd), {}
         end
         Subsessions.on_parent_resumed = function() end
 

@@ -266,6 +266,18 @@ The Goal panel reuses `PiPanelTitle` for its panel chrome (title, the `? help ·
 
 The Goal form's float window uses `PiGoalFormTitle` as its `FloatTitle`.
 
+## Loop Builder
+
+| Group | Role |
+| --- | --- |
+| `PiLoopFormTitle` | Float title (`Loop Builder`) of the Loop Builder form window |
+| `PiLoopFormLabel` | Label column (`Schedule:`, `Interval:`, …) of the form rows |
+| `PiLoopFormValue` | Value column of the form rows and the `Start loop` action label |
+| `PiLoopFormHint` | Hint/example line for the selected field and the key-hint line |
+| `PiLoopFormSelected` | Line background of the selected row in the form |
+| `PiLoopFormError` | Validation/start error line in the form |
+| `PiLoopFormSummary` | One-line summary of the options that will start |
+
 ## Sub-session viewer
 
 | Group | Role |

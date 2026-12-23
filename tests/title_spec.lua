@@ -156,3 +156,41 @@ describe("pi.compat title floor", function()
         assert.are.equal("0.44.0", Compat.title_min_supported)
     end)
 end)
+
+-- Drift guard for the private fresh-context loop trigger. The prefix is spelled
+-- in two languages (Lua sends it, TypeScript consumes it) and nothing at runtime
+-- can compare them, so a typo in either file would silently make loop parents
+-- unnamed again — the exact bug the trigger exists to fix.
+describe("fresh-context loop title trigger", function()
+    local function repo_root()
+        return vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h")
+    end
+
+    ---@param rel string
+    ---@return string
+    local function read(rel)
+        local f = assert(io.open(repo_root() .. "/" .. rel, "r"))
+        local text = assert(f:read("*a"))
+        f:close()
+        return text
+    end
+
+    it("declares the same prefix in lua/pi/loop.lua and extensions/title-core.ts", function()
+        local lua_prefix = read("lua/pi/loop.lua"):match('local TITLE_TRIGGER_PREFIX = "([^"]+)"')
+        local ts_prefix = read("extensions/title-core.ts"):match('LOOP_TITLE_TRIGGER_PREFIX = "([^"]+)"')
+        assert.is_not_nil(lua_prefix, "lua/pi/loop.lua declares TITLE_TRIGGER_PREFIX")
+        assert.is_not_nil(ts_prefix, "extensions/title-core.ts declares LOOP_TITLE_TRIGGER_PREFIX")
+        assert.are.equal(lua_prefix, ts_prefix)
+        -- One token plus a space: the Lua side concatenates the prompt directly.
+        assert.is_true(ts_prefix:sub(-1) == " ", "the prefix must end with a space")
+    end)
+
+    it("is consumed by the extension's input handler, not by a turn_end phase", function()
+        local body = read("extensions/title.ts")
+        assert.is_truthy(body:find('pi.on("input"', 1, true), "title.ts registers an input handler")
+        assert.is_truthy(body:find("parseLoopTitleTrigger", 1, true), "title.ts parses the trigger")
+        -- The handler must always consume the trigger: a leaked private prompt
+        -- would become a user message and start an agent run.
+        assert.is_truthy(body:find('action: "handled"', 1, true), "the trigger answers handled")
+    end)
+end)

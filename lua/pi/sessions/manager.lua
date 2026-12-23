@@ -3728,6 +3728,14 @@ end
 ---@field worktree? table Managed worktree the session runs in (resume target).
 ---@field worktree_info? table Alias for `worktree` — the resume layout reads either spelling.
 
+---@class pi.ResumePendingEntry
+---@field path string Transcript file whose metadata still needs filling.
+---@field session pi.ResumeSessionInfo Live session table inside the picker items.
+---@field dir string Sessions directory used to resolve `path` in `HistoryCache`.
+
+---@class pi.ResumePickerHooks
+---@field refresh? fun() Re-render the open picker after background metadata updates.
+
 --- Two worktree info tables describe the same checkout (identity or path).
 ---@param a any
 ---@param b any
@@ -4088,7 +4096,7 @@ end
 
 -- Defined below; the pickers reopen themselves from group rows and after a
 -- deletion, so the two backend functions need it in scope.
----@type fun(items: pi.SessionSelectItem[], opts: pi.SessionCreateOpts?)
+---@type fun(items: pi.SessionSelectItem[], opts?: pi.SessionCreateOpts, hooks?: pi.ResumePickerHooks)
 local show_resume_picker
 
 --- Open the resume list through a dedicated telescope picker.
@@ -4104,8 +4112,9 @@ local show_resume_picker
 --- rows are not sessions: the keys step to the next session row.
 ---@param items pi.SessionSelectItem[]
 ---@param opts? pi.SessionCreateOpts
+---@param hooks? pi.ResumePickerHooks
 ---@return boolean handled
-local function open_with_telescope(items, opts)
+local function open_with_telescope(items, opts, hooks)
     local ok_telescope = pcall(require, "telescope")
     if not ok_telescope then
         return false
@@ -4179,96 +4188,122 @@ local function open_with_telescope(items, opts)
     -- NOTE: pickers.new(opts, defaults) lets `opts` (this first table) win on
     -- key conflicts, and get_dropdown pins results_title = false. The titles
     -- must live in that same first table or the key hint gets clobbered.
-    pickers
-        .new(
-            themes.get_dropdown({
-                previewer = false,
-                prompt_title = "Resume session",
-                results_title = " <CR>/o open · t/<C-t> new tab · <C-x> delete ",
-            }),
-            {
-                finder = finders.new_dynamic({ entry_maker = entry_maker, fn = rows_for }),
-                sorter = M._resume_sorter(),
-                attach_mappings = function(prompt_bufnr, map)
-                    local function open(new_tab)
-                        local item = selected_item(prompt_bufnr)
-                        if not item then
-                            return
-                        end
-                        actions.close(prompt_bufnr)
-                        vim.schedule(function()
-                            open_resume_target(item.file, opts, new_tab, resume_target_for(item))
-                        end)
+    local picker = pickers.new(
+        themes.get_dropdown({
+            previewer = false,
+            prompt_title = "Resume session",
+            results_title = " <CR>/o open · t/<C-t> new tab · <C-x> delete ",
+        }),
+        {
+            finder = finders.new_dynamic({ entry_maker = entry_maker, fn = rows_for }),
+            sorter = M._resume_sorter(),
+            attach_mappings = function(prompt_bufnr, map)
+                local function open(new_tab)
+                    local item = selected_item(prompt_bufnr)
+                    if not item then
+                        return
                     end
+                    actions.close(prompt_bufnr)
+                    vim.schedule(function()
+                        open_resume_target(item.file, opts, new_tab, resume_target_for(item))
+                    end)
+                end
 
-                    actions.select_default:replace(function()
-                        open(false)
-                    end)
-                    map("n", "o", function()
-                        open(false)
-                    end)
-                    map("n", "t", function()
-                        open(true)
-                    end)
-                    map("n", "<C-t>", function()
-                        open(true)
-                    end)
-                    map("i", "<C-t>", function()
-                        open(true)
-                    end)
+                actions.select_default:replace(function()
+                    open(false)
+                end)
+                map("n", "o", function()
+                    open(false)
+                end)
+                map("n", "t", function()
+                    open(true)
+                end)
+                map("n", "<C-t>", function()
+                    open(true)
+                end)
+                map("i", "<C-t>", function()
+                    open(true)
+                end)
 
-                    map({ "n", "i" }, "<C-x>", function()
-                        ---@type pi.SessionSelectItem[]
-                        local targets = {}
-                        for _, entry in ipairs(action_state.get_multi_selection(prompt_bufnr)) do
-                            local row = entry.value
-                            if type(row) == "table" and row.kind == "session" then
-                                targets[#targets + 1] = row.item
-                            end
+                map({ "n", "i" }, "<C-x>", function()
+                    ---@type pi.SessionSelectItem[]
+                    local targets = {}
+                    for _, entry in ipairs(action_state.get_multi_selection(prompt_bufnr)) do
+                        local row = entry.value
+                        if type(row) == "table" and row.kind == "session" then
+                            targets[#targets + 1] = row.item
                         end
-                        if #targets == 0 then
-                            local item = selected_item(prompt_bufnr)
-                            if item then
-                                targets[1] = item
-                            end
+                    end
+                    if #targets == 0 then
+                        local item = selected_item(prompt_bufnr)
+                        if item then
+                            targets[1] = item
                         end
-                        if #targets == 0 then
-                            return
+                    end
+                    if #targets == 0 then
+                        return
+                    end
+                    local msg = #targets == 1 and "Delete session?" or (("Delete %d sessions?"):format(#targets))
+                    if vim.fn.confirm(msg, "&Yes\n&No", 2) ~= 1 then
+                        return
+                    end
+                    ---@type table<string, boolean>
+                    local deleted = {}
+                    for _, target in ipairs(targets) do
+                        deleted[target.file] = true
+                        local ok, err = os.remove(target.file)
+                        if not ok then
+                            Notify.warn("Failed to delete session: " .. (err or target.file))
                         end
-                        local msg = #targets == 1 and "Delete session?" or (("Delete %d sessions?"):format(#targets))
-                        if vim.fn.confirm(msg, "&Yes\n&No", 2) ~= 1 then
-                            return
+                    end
+                    local remaining = {}
+                    for _, item in ipairs(items) do
+                        if not deleted[item.file] then
+                            remaining[#remaining + 1] = item
                         end
-                        ---@type table<string, boolean>
-                        local deleted = {}
-                        for _, target in ipairs(targets) do
-                            deleted[target.file] = true
-                            local ok, err = os.remove(target.file)
-                            if not ok then
-                                Notify.warn("Failed to delete session: " .. (err or target.file))
-                            end
-                        end
-                        local remaining = {}
-                        for _, item in ipairs(items) do
-                            if not deleted[item.file] then
-                                remaining[#remaining + 1] = item
-                            end
-                        end
-                        items = remaining
-                        if #remaining == 0 then
-                            actions.close(prompt_bufnr)
-                            Notify.info("No sessions remaining")
-                            return
-                        end
-                        -- The dynamic finder re-runs `rows_for`, so a plain
-                        -- refresh re-groups the surviving sessions.
-                        action_state.get_current_picker(prompt_bufnr):refresh()
-                    end)
-                    return true
-                end,
-            }
-        )
-        :find()
+                    end
+                    items = remaining
+                    if #remaining == 0 then
+                        actions.close(prompt_bufnr)
+                        Notify.info("No sessions remaining")
+                        return
+                    end
+                    -- The dynamic finder re-runs `rows_for`, so a plain
+                    -- refresh re-groups the surviving sessions.
+                    action_state.get_current_picker(prompt_bufnr):refresh()
+                end)
+                return true
+            end,
+        }
+    )
+    local found = picker:find()
+    if found ~= nil then
+        picker = found
+    end
+    if type(hooks) == "table" then
+        local refresh_scheduled = false
+        hooks.refresh = function()
+            if refresh_scheduled then
+                return
+            end
+            refresh_scheduled = true
+            vim.schedule(function()
+                refresh_scheduled = false
+                if type(picker) ~= "table" then
+                    return
+                end
+                -- The picker may have been closed while the fill was running:
+                -- `prompt_bufnr` is nil on fake pickers (specs) and a stale
+                -- integer on a closed real one — refresh neither in the latter
+                -- case nor without a refresh function.
+                local prompt_bufnr = picker.prompt_bufnr
+                if type(prompt_bufnr) == "number" and not vim.api.nvim_buf_is_valid(prompt_bufnr) then
+                    return
+                end
+                pcall(picker.refresh, picker)
+            end)
+        end
+    end
     return true
 end
 
@@ -4278,17 +4313,68 @@ end
 --- parentage is only decidable against the workspace(s) it could belong to:
 --- Neovim's cwd for a child spawned from the main checkout into a `sub-*`
 --- worktree, the checkout itself when the parent ran there.
+---
+--- Each workspace's child-id set is preloaded once (not looked up per session)
+--- from `pi.sessions.history_cache`, validated against the manifest's stat
+--- fingerprint. A cache miss re-reads the manifest (invalidating its in-memory
+--- cache first) and stores the set for the next resume.
 ---@param cwds string[] Workspaces whose manifests record the children
 ---@return fun(id: string?): boolean
 local function child_session_check(cwds)
     local Manifest = require("pi.subsessions.manifest")
+    local History = require("pi.sessions.history")
+    local HistoryCache = require("pi.sessions.history_cache")
+    ---@type table<string, boolean>[]
+    local child_sets = {}
+    for _, cwd in ipairs(cwds) do
+        local ok, ids = pcall(function()
+            local dir = History.get_sessions_dir(cwd)
+            local manifest_path = Manifest.path(cwd)
+            local stat = HistoryCache.stat(manifest_path)
+            local cache = HistoryCache.load(dir)
+            local cached = nil
+            if stat and type(cache.get_children) == "function" then
+                local ok_get, hit = pcall(cache.get_children, cache, manifest_path, stat)
+                if ok_get then
+                    cached = hit
+                end
+            end
+            if cached ~= nil then
+                return cached
+            end
+            if type(Manifest.invalidate) == "function" then
+                pcall(Manifest.invalidate, cwd)
+            end
+            local manifest = Manifest.load(cwd)
+            ---@type table<string, boolean>
+            local set = {}
+            if type(manifest) == "table" then
+                for id, entry in pairs(manifest) do
+                    if type(id) == "string" and id ~= "" and type(entry) == "table" and entry.parent_id ~= nil then
+                        set[id] = true
+                    end
+                end
+            end
+            if stat then
+                if type(cache.put_children) == "function" then
+                    pcall(cache.put_children, cache, manifest_path, stat, set)
+                end
+                if type(cache.save) == "function" then
+                    pcall(cache.save, cache)
+                end
+            end
+            return set
+        end)
+        if ok and type(ids) == "table" then
+            child_sets[#child_sets + 1] = ids
+        end
+    end
     return function(id)
         if type(id) ~= "string" or id == "" then
             return false
         end
-        for _, cwd in ipairs(cwds) do
-            local ok, child = pcall(Manifest.is_child_session, id, cwd)
-            if ok and child then
+        for _, set in ipairs(child_sets) do
+            if set[id] then
                 return true
             end
         end
@@ -4322,8 +4408,8 @@ end
 ---
 --- Cross-worktree resume must not require `:cd` into the checkout: candidate
 --- worktrees are enumerated through the git-side module and each checkout's
---- session directory is read through `History.list(cwd)` (which is a pure path
---- encoding, so it also works for a directory that no longer exists). Rows
+--- session directory is read through `History.list_fast(cwd)` (which is a pure
+--- path encoding, so it also works for a directory that no longer exists). Rows
 --- carry the worktree name for display and the info table so opening one can
 --- start the process in that cwd — or recover the checkout first.
 ---
@@ -4331,18 +4417,68 @@ end
 --- discover (no worktree module, no `list`/`snapshot_worktrees`, and neither the
 --- repository's worktree root, a snapshot store, nor git's linked-worktree
 --- registry) — plain sessions keep their exact old behaviour and ordering.
----@param callback fun(items: pi.ResumeSessionInfo[])
+---
+--- Listings use `History.list_fast`, so rows appear from header/cache metadata
+--- immediately. Header-only entries that survive filtering are reported in
+--- `pending` so the caller can fill them in the background (never a child
+--- session: `filter_top_level_sessions` already dropped those).
+---@class pi.ResumeRawListing
+---@field sessions pi.SessionInfo[]
+---@field pending_set table<string, boolean>
+
+---@param callback fun(items: pi.ResumeSessionInfo[], pending: pi.ResumePendingEntry[])
 local function collect_resume_sessions(callback)
     local History = require("pi.sessions.history")
     ---@type pi.ResumeSessionInfo[]
     local items = {}
     ---@type table<string, pi.ResumeSessionInfo>
     local by_path = {}
+    ---@type pi.ResumePendingEntry[]
+    local pending = {}
+    ---@type table<string, boolean>
+    local pending_added = {}
     local merged = false
+    --- Raw listings memoized per sessions directory: Neovim running inside a
+    --- linked worktree can see the same directory from the cwd listing and from
+    --- `Worktree.list`, and must not list/read it twice.
+    ---@type table<string, pi.ResumeRawListing>
+    local listings = {}
+
+    ---@param cwd? string
+    ---@return pi.ResumeRawListing, string
+    local function list_workspace(cwd)
+        local dir = History.get_sessions_dir(cwd)
+        local cached = listings[dir]
+        if cached then
+            return cached, dir
+        end
+        local sessions
+        local pending_paths
+        if type(History.list_fast) == "function" then
+            sessions, pending_paths = History.list_fast(cwd)
+        else
+            sessions, pending_paths = History.list(cwd), {}
+        end
+        if type(sessions) ~= "table" then
+            sessions = {}
+        end
+        local pending_set = {}
+        if type(pending_paths) == "table" then
+            for _, path in ipairs(pending_paths) do
+                if type(path) == "string" then
+                    pending_set[path] = true
+                end
+            end
+        end
+        cached = { sessions = sessions, pending_set = pending_set }
+        listings[dir] = cached
+        return cached, dir
+    end
 
     ---@param info pi.SessionInfo
     ---@param worktree? table
-    local function add(info, worktree)
+    ---@param sessions_dir? string
+    local function add(info, worktree, sessions_dir)
         if type(info) ~= "table" or type(info.path) ~= "string" then
             return
         end
@@ -4367,21 +4503,29 @@ local function collect_resume_sessions(callback)
         end
         by_path[info.path] = entry
         items[#items + 1] = entry
+        if type(sessions_dir) == "string" and not pending_added[info.path] then
+            local raw = listings[sessions_dir]
+            if raw and raw.pending_set[info.path] then
+                pending_added[info.path] = true
+                pending[#pending + 1] = { path = info.path, session = entry, dir = sessions_dir }
+            end
+        end
     end
 
-    for _, info in ipairs(filter_top_level_sessions(History.list(), { vim.fn.getcwd() })) do
-        add(info)
+    local cwd_raw, cwd_dir = list_workspace(nil)
+    for _, info in ipairs(filter_top_level_sessions(cwd_raw.sessions, { vim.fn.getcwd() })) do
+        add(info, nil, cwd_dir)
     end
 
     local ok, Worktree = pcall(require, "pi.worktree")
     if not ok or type(Worktree) ~= "table" then
-        callback(items)
+        callback(items, pending)
         return
     end
     local has_list = type(Worktree.list) == "function"
     local has_snapshots = type(Worktree.snapshot_worktrees) == "function"
     if not has_list and not has_snapshots then
-        callback(items)
+        callback(items, pending)
         return
     end
 
@@ -4434,7 +4578,7 @@ local function collect_resume_sessions(callback)
     if not may_have_worktrees and not has_snapshot_dir and not has_linked_registry then
         -- Nothing to discover here: keep the historical synchronous
         -- single-workspace picker and never spawn git for it.
-        callback(items)
+        callback(items, pending)
         return
     end
 
@@ -4486,7 +4630,9 @@ local function collect_resume_sessions(callback)
             for _, worktree in ipairs(sorted) do
                 -- Missing/prunable checkouts have no directory, but their
                 -- session files still live in the per-cwd agent directory;
-                -- History.list() only encodes the path, so this works.
+                -- History.list_fast() only encodes the path, so this works.
+                -- Listings are memoized per sessions directory, so a checkout
+                -- that is also Neovim's cwd is not listed/read twice.
                 --
                 -- Children are dropped here as well as in the cwd list: a
                 -- subagent's transcript belongs to `:PiSubSwitch`, and a dead
@@ -4494,10 +4640,10 @@ local function collect_resume_sessions(callback)
                 -- partition of its own. The scopes cover the case where Neovim
                 -- itself runs in a linked checkout or a subdirectory, so the
                 -- child row is only recorded in the main checkout's manifest.
-                local listed =
-                    filter_top_level_sessions(History.list(worktree.path), child_manifest_scopes(worktree.path))
+                local raw, dir = list_workspace(worktree.path)
+                local listed = filter_top_level_sessions(raw.sessions, child_manifest_scopes(worktree.path))
                 for _, info in ipairs(listed) do
-                    add(info, worktree)
+                    add(info, worktree, dir)
                 end
             end
             if merged then
@@ -4505,7 +4651,7 @@ local function collect_resume_sessions(callback)
                     return a.modified > b.modified
                 end)
             end
-            callback(items)
+            callback(items, pending)
         end
         if vim.in_fast_event() then
             vim.schedule(run)
@@ -4710,17 +4856,20 @@ end
 --- `vim.ui.select`) and open the chosen session.
 ---@param items pi.SessionSelectItem[]
 ---@param opts? pi.SessionCreateOpts
-function show_resume_picker(items, opts)
+---@param hooks? pi.ResumePickerHooks
+function show_resume_picker(items, opts, hooks)
+    hooks = hooks or {}
     -- Telescope gets a purpose-built picker (dedicated keybindings plus a
     -- fixed key-hint title); every other backend keeps the generic
     -- vim.ui.select rendering below.
-    if open_with_telescope(items, opts) then
+    if open_with_telescope(items, opts, hooks) then
         return
     end
 
     -- The same rows the telescope finder gets (partition titles included),
     -- computed once: `vim.ui.select` has no dynamic finder, and choosing a
-    -- title only reopens the picker.
+    -- title only reopens the picker. `format_item` reads `row.item.session`
+    -- at call time, so background metadata updates still show up here.
     local rows = resume_rows(items, nil)
 
     vim.ui.select(rows, {
@@ -4823,7 +4972,7 @@ function show_resume_picker(items, opts)
                     end
                     -- Reopen instead of refresh: the rows (titles included) are
                     -- recomputed from the surviving items.
-                    show_resume_picker(items, opts)
+                    show_resume_picker(items, opts, hooks)
                 end,
             },
         },
@@ -4834,7 +4983,7 @@ function show_resume_picker(items, opts)
         if row.kind ~= "session" then
             -- A group title is not resumable: reopen the full list.
             vim.schedule(function()
-                show_resume_picker(items, opts)
+                show_resume_picker(items, opts, hooks)
             end)
             return
         end
@@ -4849,7 +4998,7 @@ end
 --- process in that cwd instead of resuming the transcript in the main checkout.
 ---@param opts? pi.SessionCreateOpts
 function M.resume_session(opts)
-    collect_resume_sessions(function(sessions_list)
+    collect_resume_sessions(function(sessions_list, pending)
         if #sessions_list == 0 then
             Notify.info("No sessions found")
             return
@@ -4864,7 +5013,19 @@ function M.resume_session(opts)
                 worktree = session.worktree_info,
             }
         end
-        show_resume_picker(items, opts)
+        ---@type pi.ResumePickerHooks
+        local hooks = {}
+        if type(pending) == "table" and #pending > 0 then
+            -- Start the background fill before opening the picker so its timer
+            -- is armed first and `hooks.refresh` is installed by the time the
+            -- first tick resolves entries (the timer fires after this stack).
+            require("pi.sessions.history_fill").start(pending, function()
+                if hooks.refresh then
+                    hooks.refresh()
+                end
+            end)
+        end
+        show_resume_picker(items, opts, hooks)
     end)
 end
 

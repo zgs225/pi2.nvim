@@ -274,12 +274,38 @@ describe("completion popup items", function()
                     kind = Kinds.Keyword,
                     insertText = "/loop",
                     filterText = "/loop",
-                    textEdit = text_edit_for("/l", "/", "/loop"),
+                    textEdit = text_edit_for("/loo", "/", "/loop"),
                     sortText = "0loop",
                     score_offset = 0,
-                    labelDetails = { description = "Repeat a prompt on an interval, cron or self-paced schedule" },
+                    labelDetails = { description = "Start a timed loop (opens a form without arguments)" },
                 },
-            }, blink("/l"))
+            }, blink("/loo"))
+        end)
+
+        it("renders every frontend-local command as a Keyword item with its description", function()
+            with_commands({})
+            local expected = {
+                new = "Start a fresh conversation",
+                tree = "Open the session tree navigator",
+                fork = "Fork a new session from a past user message",
+                clone = "Clone the current branch into a new session",
+                loop = "Start a timed loop (opens a form without arguments)",
+            }
+            for name, description in pairs(expected) do
+                local text = "/" .. name
+                assert.same({
+                    {
+                        label = text,
+                        kind = Kinds.Keyword,
+                        insertText = text,
+                        filterText = text,
+                        textEdit = text_edit_for(text, "/", text),
+                        sortText = "0" .. name,
+                        score_offset = 0,
+                        labelDetails = { description = description },
+                    },
+                }, blink(text))
+            end
         end)
     end)
 
@@ -414,17 +440,17 @@ describe("completion popup items", function()
             }, Omnifunc.completefunc(0, "@lua/"))
         end)
 
-        it("returns the built-in /loop command for a prompt line of /l", function()
+        it("returns the built-in /loop command for a prompt line of /loo", function()
             with_commands({})
             local orig_buf = vim.api.nvim_get_current_buf()
             local buf = vim.api.nvim_create_buf(false, true)
             vim.api.nvim_set_current_buf(buf)
             vim.bo[buf].filetype = "pi-chat-prompt"
-            vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "/l" })
-            vim.api.nvim_win_set_cursor(0, { 1, 1 })
+            vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "/loo" })
+            vim.api.nvim_win_set_cursor(0, { 1, 3 })
             local ok, items = pcall(function()
                 assert.are.equal(0, Omnifunc.completefunc(1, ""))
-                return Omnifunc.completefunc(0, "/l")
+                return Omnifunc.completefunc(0, "/loo")
             end)
             pcall(vim.api.nvim_buf_delete, buf, { force = true })
             if vim.api.nvim_buf_is_valid(orig_buf) then
@@ -438,9 +464,26 @@ describe("completion popup items", function()
                     word = "/loop",
                     kind = "c",
                     menu = "[Pi]",
-                    info = "local: Repeat a prompt on an interval, cron or self-paced schedule",
+                    info = "local: Start a timed loop (opens a form without arguments)",
                 },
             }, items)
+        end)
+
+        it("returns every frontend-local command with local source metadata", function()
+            with_commands({})
+            local expected = {
+                new = "Start a fresh conversation",
+                tree = "Open the session tree navigator",
+                fork = "Fork a new session from a past user message",
+                clone = "Clone the current branch into a new session",
+                loop = "Start a timed loop (opens a form without arguments)",
+            }
+            for name, description in pairs(expected) do
+                local text = "/" .. name
+                assert.same({
+                    { word = text, kind = "c", menu = "[Pi]", info = "local: " .. description },
+                }, Omnifunc.completefunc(0, text))
+            end
         end)
     end)
 

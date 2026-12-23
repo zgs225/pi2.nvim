@@ -1796,11 +1796,22 @@ function Chat:_send_message(queue_type)
         return
     end
 
-    -- `/loop ...` is handled locally (start / list / status / pause / resume /
-    -- run / stop timed loops). Like the other local commands, only the prompt
-    -- text is cleared; attachments are left untouched.
+    -- A bare `/loop` opens the interactive Loop Builder form, while `/loop ...`
+    -- is handled locally with the command-line grammar (start / list / status /
+    -- pause / resume / run / stop timed loops). Like the other local commands,
+    -- only the prompt text is cleared; attachments are left untouched.
     local trimmed = vim.trim(text)
-    if trimmed == "/loop" or trimmed:match("^/loop%s") then
+    if trimmed == "/loop" then
+        self._prompt:clear_text()
+        local session = require("pi.sessions.manager").get()
+        if session then
+            require("pi.ui.loop_form").open({ session = session })
+        else
+            Notify.warn("No active session")
+        end
+        return
+    end
+    if trimmed:match("^/loop%s") then
         self._prompt:clear_text()
         local session = require("pi.sessions.manager").get()
         if session then

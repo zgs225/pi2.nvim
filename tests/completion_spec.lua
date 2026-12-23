@@ -247,29 +247,58 @@ describe("completion matcher", function()
             return out
         end
 
-        it("empty prefix lists everything", function()
+        it("empty prefix lists backend commands then the local ones", function()
             with_commands(commands)
             assert.same({
                 { "help", false },
                 { "compact", false },
                 { "skill:deploy-helper", false },
+                { "new", false },
+                { "tree", false },
+                { "fork", false },
+                { "clone", false },
                 { "loop", false },
             }, run_commands(""))
         end)
 
-        it("prefix-matches local loop even when the backend has no loop", function()
+        it("prefix-matches every local command with an empty backend cache", function()
             with_commands({})
-            assert.same({ { "loop", false } }, run_commands("l"))
+            assert.same({ { "new", false } }, run_commands("new"))
+            assert.same({ { "tree", false } }, run_commands("tre"))
+            assert.same({ { "fork", false } }, run_commands("for"))
+            assert.same({ { "clone", false } }, run_commands("clo"))
+            assert.same({ { "loop", false } }, run_commands("loo"))
         end)
 
-        it("fuzzy-matches local loop", function()
+        it("prefix matches local commands case-insensitively", function()
             with_commands({})
+            assert.same({ { "new", false } }, run_commands("NEW"))
+            assert.same({ { "tree", false } }, run_commands("TRE"))
+            assert.same({ { "fork", false } }, run_commands("FOR"))
+            assert.same({ { "clone", false } }, run_commands("CLO"))
+            assert.same({ { "loop", false } }, run_commands("LOO"))
+        end)
+
+        it("fuzzy-matches local commands case-insensitively", function()
+            with_commands({})
+            assert.same({ { "new", true } }, run_commands("ew"))
+            assert.same({ { "new", true } }, run_commands("EW"))
+            assert.same({ { "tree", true } }, run_commands("tee"))
+            assert.same({ { "fork", true } }, run_commands("fk"))
+            assert.same({ { "clone", true } }, run_commands("cne"))
             assert.same({ { "loop", true } }, run_commands("lp"))
         end)
 
-        it("dedupes local loop in favor of the backend entry", function()
+        it("a short ambiguous prefix puts prefix matches before fuzzy ones", function()
+            with_commands({})
+            -- "l" prefixes "loop" and (case-insensitively) fuzzes "clone".
+            assert.same({ { "loop", false }, { "clone", true } }, run_commands("l"))
+        end)
+
+        it("dedupes same-name backend commands in favor of the backend entry", function()
             with_commands({
                 { name = "loop", description = "backend loop", source = "extension" },
+                { name = "tree", description = "backend tree", source = "extension" },
             })
             local function run_detailed(prefix)
                 local out = {}
@@ -284,15 +313,18 @@ describe("completion matcher", function()
                 end)
                 return out
             end
-            for _, prefix in ipairs({ "", "l" }) do
+            for _, case in ipairs({
+                { prefix = "loo", name = "loop", description = "backend loop" },
+                { prefix = "tre", name = "tree", description = "backend tree" },
+            }) do
                 assert.same({
                     {
-                        name = "loop",
-                        description = "backend loop",
+                        name = case.name,
+                        description = case.description,
                         source = "extension",
                         is_fuzzy = false,
                     },
-                }, run_detailed(prefix))
+                }, run_detailed(case.prefix))
             end
             assert.same({
                 {
@@ -302,6 +334,24 @@ describe("completion matcher", function()
                     is_fuzzy = true,
                 },
             }, run_detailed("lp"))
+            -- The empty prefix keeps the backend entries first and appends only
+            -- the locals the backend does not shadow.
+            assert.same(
+                {
+                    { name = "loop", source = "extension", is_fuzzy = false },
+                    { name = "tree", source = "extension", is_fuzzy = false },
+                    { name = "new", source = "local", is_fuzzy = false },
+                    { name = "fork", source = "local", is_fuzzy = false },
+                    { name = "clone", source = "local", is_fuzzy = false },
+                },
+                (function()
+                    local out = {}
+                    for _, cmd in ipairs(run_detailed("")) do
+                        out[#out + 1] = { name = cmd.name, source = cmd.source, is_fuzzy = cmd.is_fuzzy }
+                    end
+                    return out
+                end)()
+            )
         end)
 
         it("prefix matches on name and skill short name, case-insensitive", function()
@@ -327,36 +377,70 @@ describe("completion matcher", function()
     end)
 
     describe("CommandsCache.match", function()
-        it("includes the built-in local loop command", function()
+        it("includes every built-in local command", function()
             with_commands({})
             assert.same({
                 {
-                    name = "loop",
-                    description = "Repeat a prompt on an interval, cron or self-paced schedule",
+                    name = "new",
+                    description = "Start a fresh conversation",
                     source = "local",
                 },
-            }, CommandsCache.match("loop"))
+                {
+                    name = "tree",
+                    description = "Open the session tree navigator",
+                    source = "local",
+                },
+                {
+                    name = "fork",
+                    description = "Fork a new session from a past user message",
+                    source = "local",
+                },
+                {
+                    name = "clone",
+                    description = "Clone the current branch into a new session",
+                    source = "local",
+                },
+                {
+                    name = "loop",
+                    description = "Start a timed loop (opens a form without arguments)",
+                    source = "local",
+                },
+            }, CommandsCache.match(""))
         end)
 
         it("matches local commands case-insensitively", function()
             with_commands({})
-            local matches = CommandsCache.match("LO")
-            assert.are.equal(1, #matches)
-            assert.are.equal("loop", matches[1].name)
-            assert.are.equal("local", matches[1].source)
-            assert.are.equal("Repeat a prompt on an interval, cron or self-paced schedule", matches[1].description)
+            for name, prefix in pairs({ new = "NE", tree = "Tre", fork = "FOR", clone = "Clo", loop = "LO" }) do
+                local matches = CommandsCache.match(prefix)
+                assert.are.equal(1, #matches)
+                assert.are.equal(name, matches[1].name)
+                assert.are.equal("local", matches[1].source)
+                assert.is_truthy(matches[1].description)
+            end
         end)
 
-        it("dedupes loop when the backend also defines it", function()
+        it("dedupes same-name backend commands in favor of the backend entry", function()
             with_commands({
                 { name = "loop", description = "backend loop", source = "extension" },
+                { name = "tree", description = "backend tree", source = "extension" },
             })
-            local expected = {
+            local expected_loop = {
                 { name = "loop", description = "backend loop", source = "extension" },
             }
-            assert.same(expected, CommandsCache.match("loop"))
-            assert.same(expected, CommandsCache.match("LO"))
-            assert.same(expected, CommandsCache.match(""))
+            assert.same(expected_loop, CommandsCache.match("loop"))
+            assert.same(expected_loop, CommandsCache.match("LO"))
+            -- /tree falls back to the bundled extension's backend entry.
+            assert.same(
+                { { name = "tree", description = "backend tree", source = "extension" } },
+                CommandsCache.match("tree")
+            )
+            assert.same({
+                { name = "loop", description = "backend loop", source = "extension" },
+                { name = "tree", description = "backend tree", source = "extension" },
+                { name = "new", description = "Start a fresh conversation", source = "local" },
+                { name = "fork", description = "Fork a new session from a past user message", source = "local" },
+                { name = "clone", description = "Clone the current branch into a new session", source = "local" },
+            }, CommandsCache.match(""))
         end)
     end)
 end)
@@ -394,7 +478,7 @@ describe(":PiLoop command completion", function()
 
     it("keeps subcommand completion working", function()
         assert.same(
-            { "start", "list", "status", "pause", "resume", "run", "stop" },
+            { "start", "form", "list", "status", "pause", "resume", "run", "stop" },
             vim.fn.getcompletion("PiLoop ", "cmdline")
         )
         assert.same({ "start", "status", "stop" }, vim.fn.getcompletion("PiLoop st", "cmdline"))

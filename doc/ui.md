@@ -187,7 +187,7 @@ in the right column at `compaction.panel.order = 4`.
 tab's session loops in the shared `pi://loops` buffer (filetype `pi-loops`), with one window per
 tab. The panel uses the shared side-panel header (`Loops · N active`, `N paused`, or both when
 mixed); when the tab has no session it shows `no session in this tab` with `open one from
-:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop`
+:PiSessions`, and with no loops it shows `no active loops` with `start one with /loop or n`
 and the `? help · q close` hint. At regular widths, rows show a status dot (animated for running loops), loop id,
 truncated prompt, iteration count (`N`, or `N/M` when max is set), state and next-due/elapsed time,
 plus paused/failure reason when relevant; a fresh-context loop adds `context=fresh`, and when round fields exist
@@ -195,8 +195,9 @@ the row adds `round=<status>` and the short `round_id=<first 8 chars>` part. A r
 `source=<prompt_source>` metadata part, and a cron/at loop adds sanitized `cron=<expr>` and (when set) `tz=<zone>` parts. A self-paced
 loop adds `pace=auto`; when present, the last settled delay adds `last_delay=<duration>`, its source adds
 `delay_source=<source>`, and a non-empty reason adds sanitized `reason=<text>`.
-In very narrow windows a row adapts to a compact status-dot
-+ state/countdown line (dropping the id and prompt) so it never overflows the window. Preview metadata
+When a row does not fit, metadata is dropped first and the row keeps the loop id and a truncated prompt;
+only when even that prompt fragment cannot fit (e.g. a 16-column panel) does it adapt to a compact
+status-dot + state/countdown line. No row ever overflows the window. Preview metadata
 uses `PiLoopsPreviewMeta`: `context` (always, `reuse` or `fresh`), `round status`, `round session` (full id) and
 `round file` (path) when present, `source` (`literal`, `project`, `user` or `builtin`), `prompt path` when read from a
 file, `prompt truncated` when truncated, id, state, `interval` for interval loops or `cron` plus optional `tz`
@@ -212,6 +213,7 @@ fields are present.
 | `a`, `i` | Return to chat and type at the prompt's end |
 | `<Space>` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
+| `n` | New loop (interactive form) |
 | `p` | Preview loop details (read-only float; `p` or `q` closes it) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
@@ -293,6 +295,46 @@ payload, preserves id/state/counters/history/evaluator usage, and closes the flo
 All keys are buffer-local on the `pi-goal-form` buffer. See [Goal → Form](goal.md#form-goal-edit),
 [Usage → Goal](usage.md#goal), [Keymaps → Goal form](keymaps.md#goal-form-goal-edit-pigoal-edit)
 and [Configuration → Layout and panels](configuration.md#layout-and-panels).
+
+### Loop builder (`/loop`, `:PiLoop form`)
+
+The **Loop Builder** is a single-screen modal form float (title `Loop Builder`, filetype
+`pi-loop-form`) opened by bare `/loop` in the prompt, `:PiLoop form`, or `n` in the Loops panel.
+It collects the same start options as the `/loop <args>` / `:PiLoop start` grammar and starts the
+loop through the same `pi.loop.start` path. It is normal-mode only (the read-only buffer refuses
+insert mode) and one form is kept per tab: opening it again focuses the existing form. With no
+active session it warns `No active session` and opens nothing.
+
+The rows are **Schedule** (`interval` / `cron` / `at`), **Interval**, **Cron**, **At**, **Time zone**,
+**Pace** (`fixed` / `auto`), **Context** (`reuse` / `fresh`), **Max rounds**, **Expires in**,
+**Until marker**, **Prompt** (multiline), and the **Start loop** action row. Visibility is
+dynamic: the schedule choice shows only Interval, Cron or At and shows Time zone for `cron`/`at`
+only; Pace offers `auto` only for interval schedules (switching to cron/at settles it to `fixed`).
+Empty values show a placeholder naming the backing default (interval from `loop.default_interval_ms`,
+context from `loop.context`, default prompt from `loop.md`/builtin, and so on).
+
+Each row renders its label with `PiLoopFormLabel` and its value with `PiLoopFormValue`; the selected
+row gets a `PiLoopFormSelected` line highlight. Below the rows, the selected field's hint (or the
+Start-loop hint) and the key hint use `PiLoopFormHint`, live validation errors use `PiLoopFormError`,
+warnings use `PiWarning`, and a valid form shows a one-line `PiLoopFormSummary` of what will start.
+Validation runs the same option validator as the CLI while editing, so invalid combinations are
+visible before submitting; a rejected submit keeps the form open with the error, and a successful
+submit closes it. The float's width is decided when the form opens from all field hints and the
+summary, so moving between rows with `j`/`k` never changes the width or horizontal position; a
+long value or error can grow it up to `dialog.max_width`, and it only grows while the form stays
+open.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the visible fields and the Start loop row |
+| `<CR>` | Edit the selected text field, open the select dialog for a choice field, or submit on the Start loop row |
+| `s` | Submit the form and start the loop |
+| `q`, `<Esc>` | Cancel and close the form with no side effects |
+
+All keys are buffer-local on the `pi-loop-form` buffer. Cancelling (including closing the float by
+other means) creates no loop and restores insert mode when the form was opened from insert mode;
+submitting starts the loop via `pi.loop.start` (with the usual notifications) and closes the form.
+See [Usage → Loop Builder form](usage.md#loop-builder-form).
 
 ## Statusline
 

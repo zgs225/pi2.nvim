@@ -18,10 +18,17 @@ local M = {}
 ---@type pi.SlashCommand[]
 local cache = {}
 
---- Built-in slash commands handled locally, not provided by the pi backend.
+--- Built-in slash commands handled locally by `Chat:_send_message`, not provided
+--- by the pi backend (`/tree` is also a backend extension command when
+--- `tree.enabled` is on — the backend entry wins the dedupe and this stays the
+--- fallback for when the extension is disabled or the cache is still empty).
 ---@type pi.SlashCommand[]
 local local_commands = {
-    { name = "loop", description = "Repeat a prompt on an interval, cron or self-paced schedule", source = "local" },
+    { name = "new", description = "Start a fresh conversation", source = "local" },
+    { name = "tree", description = "Open the session tree navigator", source = "local" },
+    { name = "fork", description = "Fork a new session from a past user message", source = "local" },
+    { name = "clone", description = "Clone the current branch into a new session", source = "local" },
+    { name = "loop", description = "Start a timed loop (opens a form without arguments)", source = "local" },
 }
 
 ---@type boolean

@@ -1099,7 +1099,7 @@ describe("loop argument completion", function()
             assert.are.equal(#line, found.textEdit.range["end"].character)
         end)
 
-        it("keeps slash-command completion for /loop and /l", function()
+        it("keeps slash-command completion for /loop and /loo", function()
             with_commands({})
             local loop_result = blink_result("/loop")
             assert.are.equal(1, #loop_result.items)
@@ -1111,24 +1111,18 @@ describe("loop argument completion", function()
             assert.same(text_edit_for("/loop", 0, "/loop"), loop_item.textEdit)
             assert.are.equal("0loop", loop_item.sortText)
             assert.are.equal(0, loop_item.score_offset)
-            assert.are.equal(
-                "Repeat a prompt on an interval, cron or self-paced schedule",
-                loop_item.labelDetails.description
-            )
+            assert.are.equal("Start a timed loop (opens a form without arguments)", loop_item.labelDetails.description)
             assert.is_true(loop_result.is_incomplete_forward)
             assert.is_true(loop_result.is_incomplete_backward)
 
-            local l_result = blink_result("/l")
+            local l_result = blink_result("/loo")
             assert.are.equal(1, #l_result.items)
             local l_item = l_result.items[1]
             assert.are.equal("/loop", l_item.label)
             assert.are.equal(Kinds.Keyword, l_item.kind)
-            assert.same(text_edit_for("/l", 0, "/loop"), l_item.textEdit)
+            assert.same(text_edit_for("/loo", 0, "/loop"), l_item.textEdit)
             assert.are.equal("0loop", l_item.sortText)
-            assert.are.equal(
-                "Repeat a prompt on an interval, cron or self-paced schedule",
-                l_item.labelDetails.description
-            )
+            assert.are.equal("Start a timed loop (opens a form without arguments)", l_item.labelDetails.description)
         end)
     end)
 
@@ -1453,19 +1447,19 @@ describe("loop argument completion", function()
             assert.is_nil(found.info)
         end)
 
-        it("keeps /loop command completion for /l", function()
+        it("keeps /loop command completion for /loo", function()
             with_commands({})
-            vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "/l" })
-            vim.api.nvim_win_set_cursor(0, { 1, 1 })
+            vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "/loo" })
+            vim.api.nvim_win_set_cursor(0, { 1, 3 })
             local start_col = Omnifunc.completefunc(1, "")
             assert.are.equal(0, start_col)
-            local items = Omnifunc.completefunc(0, "/l")
+            local items = Omnifunc.completefunc(0, "/loo")
             assert.same({
                 {
                     word = "/loop",
                     kind = "c",
                     menu = "[Pi]",
-                    info = "local: Repeat a prompt on an interval, cron or self-paced schedule",
+                    info = "local: Start a timed loop (opens a form without arguments)",
                 },
             }, items)
         end)

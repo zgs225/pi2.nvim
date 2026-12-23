@@ -232,9 +232,19 @@ local ok, err = pcall(function()
         return
     end
 
-    local ok_rows = vim.wait(15000, function()
-        return #row_texts(picker) >= 8
-    end, 20)
+    local function rows_ready()
+        local current = row_texts(picker)
+        if #current < 8 then
+            return false
+        end
+        for _, row in ipairs(current) do
+            if row:find("…", 1, true) then
+                return false
+            end
+        end
+        return true
+    end
+    local ok_rows = vim.wait(15000, rows_ready, 20)
     local rows = row_texts(picker)
     check("unfiltered list shows every partition", ok_rows)
 
@@ -414,7 +424,15 @@ local ok, err = pcall(function()
         if picker2 then
             vim.wait(15000, function()
                 rows2 = row_texts(picker2)
-                return #rows2 >= 5
+                if #rows2 < 5 then
+                    return false
+                end
+                for _, row in ipairs(rows2) do
+                    if row:find("…", 1, true) then
+                        return false
+                    end
+                end
+                return true
             end, 20)
         end
         check(

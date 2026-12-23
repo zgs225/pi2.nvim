@@ -13,6 +13,7 @@ local Sidebar = require("pi.ui.sidebar")
 -- lazy-requires both, but specs should never reach the real implementations).
 local saved_manager = package.loaded["pi.sessions.manager"]
 local saved_loop = package.loaded["pi.loop"]
+local saved_form = package.loaded["pi.ui.loop_form"]
 local sessions_by_tab = {}
 local manager_stub = {
     get_for_tab = function(tab)
@@ -21,17 +22,25 @@ local manager_stub = {
 }
 local loops_by_session = {}
 local api_calls = {}
+local form_calls = {}
 local core_stub = {}
 local now = 0
 
 local function install_stubs()
     package.loaded["pi.sessions.manager"] = manager_stub
     package.loaded["pi.loop"] = core_stub
+    package.loaded["pi.ui.loop_form"] = {
+        open = function(opts)
+            form_calls[#form_calls + 1] = opts
+            return true
+        end,
+    }
 end
 
 local function restore_stubs()
     package.loaded["pi.sessions.manager"] = saved_manager
     package.loaded["pi.loop"] = saved_loop
+    package.loaded["pi.ui.loop_form"] = saved_form
 end
 
 local function find_loop(session, id)
@@ -95,6 +104,7 @@ local EXPECTED_HELP = {
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
+    { "n", "New loop (interactive form)" },
     { "p", "Preview loop details (read-only float)" },
     { "x", "Stop the loop under the cursor (current round continues)" },
     { "R", "Refresh the list" },
@@ -270,6 +280,7 @@ describe("loops panel", function()
         sessions_by_tab = { [tab] = session }
         loops_by_session = {}
         api_calls = {}
+        form_calls = {}
         chat_calls = session._calls
     end)
 
@@ -331,7 +342,7 @@ describe("loops panel", function()
             assert.equals("  Loops", panel_lines()[2])
             local text = panel_text()
             assert.is_truthy(text:find("no active loops", 1, true))
-            assert.is_truthy(text:find("start one with /loop", 1, true))
+            assert.is_truthy(text:find("start one with /loop or n", 1, true))
             assert.is_truthy(text:find("? help · q close", 1, true))
         end)
 
@@ -717,6 +728,111 @@ describe("loops panel", function()
                 end
             end
         end)
+
+        it("degrades fresh rows by dropping metadata before the prompt at panel widths", function()
+            local fresh_waiting = make_loop({
+                id = "freshw01",
+                prompt = "fresh task",
+                context = "fresh",
+                state = "waiting",
+                iterations = 1,
+                max_iterations = 2,
+                next_due_at = now + 300000,
+                round_status = "completed",
+                round_session_id = "abcdef1234567890",
+            })
+            local fresh_running = make_loop({
+                id = "freshr01",
+                prompt = "fresh task",
+                context = "fresh",
+                state = "running",
+                iterations = 1,
+                max_iterations = 2,
+                last_started_at = now - 5000,
+                next_due_at = nil,
+                round_status = "running",
+                round_session_id = "abcdef1234567890",
+            })
+
+            local function assert_valid_row(loop, line, chunks, width)
+                assert.is_true(
+                    vim.fn.strdisplaywidth("  " .. line) <= width,
+                    "line exceeds width " .. width .. ": " .. line
+                )
+                for i, chunk in ipairs(chunks) do
+                    assert.is_true(chunk[1] >= 0)
+                    assert.is_true(chunk[2] >= chunk[1])
+                    assert.is_true(chunk[2] <= #line)
+                    assert.is_true(line:sub(chunk[1] + 1, chunk[2]) ~= "", "chunk covers an empty range")
+                    if i > 1 then
+                        assert.is_true(chunk[1] >= chunks[i - 1][2])
+                    end
+                end
+                local expected_dot = loop.state == "running" and "●" or "○"
+                assert.equals(expected_dot, line:sub(chunks[1][1] + 1, chunks[1][2]))
+                local id_piece
+                for _, chunk in ipairs(chunks) do
+                    if chunk[3] == "PiLoopsListDotDim" then
+                        id_piece = line:sub(chunk[1] + 1, chunk[2])
+                    end
+                end
+                assert.equals(loop.id, id_piece)
+            end
+
+            for _, width in ipairs({ 42, 60, 80, 100 }) do
+                for _, loop in ipairs({ fresh_waiting, fresh_running }) do
+                    local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
+                    assert_valid_row(loop, line, chunks, width)
+                    assert.is_truthy(line:find(loop.id, 1, true), "missing id at width " .. width .. ": " .. line)
+                    assert.is_truthy(line:find("fresh", 1, true), "missing prompt at width " .. width .. ": " .. line)
+                end
+            end
+            -- Metadata is dropped first: the 100-column waiting row has only 2
+            -- cells left once metadata is kept, so it must degrade to id+prompt.
+            for _, width in ipairs({ 42, 60, 80, 100 }) do
+                local line = Panel.format_line({ loop = fresh_waiting }, 0, width, now)
+                assert.is_nil(line:find("context=fresh", 1, true))
+                assert.is_nil(line:find("round=", 1, true))
+                assert.is_nil(line:find("round_id=", 1, true))
+            end
+            for _, width in ipairs({ 42, 60, 80 }) do
+                local line = Panel.format_line({ loop = fresh_running }, 0, width, now)
+                assert.is_nil(line:find("context=fresh", 1, true))
+            end
+
+            -- Dropping the id keeps the prompt at narrow-but-not-compact widths.
+            local narrow_waiting, narrow_chunks = Panel.format_line({ loop = fresh_waiting }, 0, 20, now)
+            assert.is_nil(narrow_waiting:find("freshw01", 1, true))
+            assert.is_truthy(narrow_waiting:find("fresh task", 1, true))
+            for _, chunk in ipairs(narrow_chunks) do
+                assert.is_true(chunk[1] >= 0)
+                assert.is_true(chunk[2] >= chunk[1])
+                assert.is_true(chunk[2] <= #narrow_waiting)
+            end
+
+            for _, loop in ipairs({ fresh_waiting, fresh_running }) do
+                local line, chunks = Panel.format_line({ loop = loop }, 0, 160, now)
+                assert_valid_row(loop, line, chunks, 160)
+                assert.is_truthy(line:find(loop.id, 1, true))
+                assert.is_truthy(line:find("fresh task", 1, true))
+                assert.is_truthy(line:find("context=fresh", 1, true))
+                assert.is_truthy(line:find("round=" .. loop.round_status, 1, true))
+                assert.is_truthy(line:find("round_id=abcdef12", 1, true))
+                assert.is_nil(line:find("abcdef1234567890", 1, true))
+            end
+
+            local waiting_compact = Panel.format_line({ loop = fresh_waiting }, 0, 16, now)
+            assert.are.equal("○ next in 5m", waiting_compact)
+            assert.is_nil(waiting_compact:find("freshw01", 1, true))
+            local running_compact, running_chunks = Panel.format_line({ loop = fresh_running }, 0, 16, now)
+            assert.are.equal("● " .. Panel.spinner_frame(0) .. " running 5s", running_compact)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. running_compact) <= 16)
+            for _, chunk in ipairs(running_chunks) do
+                assert.is_true(chunk[1] >= 0)
+                assert.is_true(chunk[2] >= chunk[1])
+                assert.is_true(chunk[2] <= #running_compact)
+            end
+        end)
     end)
 
     describe("buffer safety", function()
@@ -761,6 +877,7 @@ describe("loops panel", function()
                 i = "Return to chat and type at the prompt's end",
                 ["<Space>"] = "Pause / resume the loop under the cursor",
                 e = "Run the loop under the cursor once now",
+                n = "New loop (interactive form)",
                 p = "Preview loop details (read-only float)",
                 x = "Stop the loop under the cursor (current round continues)",
                 R = "Refresh the list",
@@ -839,6 +956,28 @@ describe("loops panel", function()
             assert.equals("run_now", api_calls[1].name)
             assert.equals(session, api_calls[1].session)
             assert.equals("loop0002", api_calls[1].id)
+        end)
+
+        it("n opens the interactive form for the tab's session and keeps the panel open", function()
+            Panel.open()
+            press("n")
+            assert.equals(1, #form_calls)
+            assert.equals(session, form_calls[1].session)
+            assert.is_not_nil(panel_win(), "the panel stays open")
+        end)
+
+        it("n warns and does not open the form when the tab has no session", function()
+            sessions_by_tab = {}
+            Panel.open()
+            local notified = {}
+            vim.notify = function(msg, level)
+                notified[#notified + 1] = { msg = msg, level = level }
+            end
+            press("n")
+            assert.equals(0, #form_calls)
+            assert.equals(1, #notified)
+            assert.equals(vim.log.levels.WARN, notified[1].level)
+            assert.is_truthy(notified[1].msg:find("No active session", 1, true))
         end)
 
         it("x confirms before stopping and notes the running round continues", function()
