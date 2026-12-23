@@ -656,6 +656,30 @@ local function reset_todo_state(session)
     end
 end
 
+--- Call an optional hook on the goal module, loading it only when the hook
+--- actually fires. A missing module is not an error; a raising hook is
+--- surfaced without breaking session teardown.
+---@param hook string
+---@param session pi.Session
+---@param ... any
+local function call_goal_hook(hook, session, ...)
+    local ok, Goal = pcall(require, "pi.goal")
+    if not ok or type(Goal) ~= "table" or type(Goal[hook]) ~= "function" then
+        return
+    end
+    local call_ok, err = pcall(Goal[hook], session, ...)
+    if not call_ok then
+        Notify.warn("goal " .. hook .. " failed: " .. tostring(err))
+    end
+end
+
+--- Prune the goal module's per-session state when a session is removed or its
+--- process exits.
+---@param session pi.Session
+local function on_session_closed_goal_state(session)
+    call_goal_hook("on_session_closed", session)
+end
+
 --- Normalize captured loop-store keys (`string`, `{ file?, fallback? }` or an
 --- array) into an ordered list of key strings.
 ---@param keys any
@@ -2340,6 +2364,7 @@ function M.handle_event(session, msg)
         end
         -- The session object is gone from the registry; drop its todo state.
         prune_todo_state(session)
+        on_session_closed_goal_state(session)
         suspend_loop_state(session)
         -- The process (and its cwd) is gone: hand the worktree back. The
         -- once-only guard makes this a no-op when close_session()/stop()
@@ -2368,6 +2393,9 @@ function M.handle_event(session, msg)
             -- the previous de-facto behavior.
             if message.customType == "pi2_bg_task" then
                 handle_bg_task_message(message, session.id, session.attached_tab)
+            end
+            if message.customType == "pi2_goal_turn" then
+                call_goal_hook("on_turn_message", session, message)
             end
             render_bg_task_note(message, chat)
         else
@@ -2448,6 +2476,8 @@ function M.handle_event(session, msg)
         if type(entry) == "table" and entry.type == "custom" then
             if entry.customType == "pi2_bg_task" or entry.customType == "pi2_bg_tasks_snapshot" then
                 handle_bg_task_entry(entry, session.id, session.attached_tab)
+            elseif entry.customType == "pi2_goal_state" or entry.customType == "pi2_goal_digest" then
+                call_goal_hook("on_entry", session, entry)
             end
         end
         return true
@@ -2764,6 +2794,7 @@ function M.close_session(session)
         registry[session.id] = nil
     end
     prune_todo_state(session)
+    on_session_closed_goal_state(session)
     release_session_worktree(session)
     require("pi.ui.sessions").request_refresh()
     notify_terminal_status()
@@ -2934,6 +2965,7 @@ function M.stop()
     end
     registry[session_id] = nil
     prune_todo_state(session)
+    on_session_closed_goal_state(session)
     release_session_worktree(session)
     require("pi.ui.sessions").request_refresh()
     notify_terminal_status()
@@ -2959,6 +2991,9 @@ local function start_new_session(session)
             end)
             return
         end
+        -- Bump the goal replacement watermark before the new conversation can
+        -- emit any entry_appended digest.
+        call_goal_hook("on_conversation_started", session)
         local sent_new = session.rpc:send({ type = "new_session" }, function(res)
             local data = res.data or {}
             vim.schedule(function()
@@ -2978,6 +3013,12 @@ local function start_new_session(session)
                 require("pi.ui.sessions").clear_flags(session)
                 require("pi.ui.sessions").request_refresh()
                 reset_todo_state(session)
+                -- The goal mirror is refreshed by the backend extension's
+                -- `session_start` digest; the replacement watermark keeps a
+                -- digest that already arrived for this new conversation alive,
+                -- while clearing a stale mirror when the extension is disabled
+                -- or missing (no digest ever comes).
+                call_goal_hook("on_conversation_replaced", session)
                 -- A fresh conversation never inherits or restores the old
                 -- conversation epoch's loops: delete the saved record.
                 session._loop_restore_done = true
@@ -3277,6 +3318,9 @@ local function replay_messages(session, messages, opts)
             -- cleared buffer, so the lines are drawn once per report.
             fold_bg_task_record(msg, session.id, session.attached_tab or session.tab)
             render_bg_task_note(msg, session.chat)
+            if msg.customType == "pi2_goal_turn" then
+                call_goal_hook("on_turn_message", session, msg)
+            end
         end
     end
     -- Flush any remaining pending agent_end
@@ -3337,6 +3381,7 @@ rebuild_after_compaction = function(session, result, will_retry)
             session.changed_files = {}
             session._pending_file_change_args = nil
             session.chat:clear_for_compaction_rebuild()
+            call_goal_hook("on_history_cleared", session)
             show_startup_block(session, CommandsCache.list())
             replay_messages(session, messages)
             session.chat:add_notice(compaction_finished_text(result))
@@ -3366,6 +3411,11 @@ function M.reload_messages(session)
         session.changed_files = {}
         session._pending_file_change_args = nil
         session.chat:clear()
+        call_goal_hook("on_history_cleared", session)
+        -- A branch switch (`:PiTree` / fork / clone / `--fork`) replaced the
+        -- conversation: clear a stale goal mirror unless a digest for the new
+        -- conversation already arrived at/after the bumped epoch.
+        call_goal_hook("on_conversation_replaced", session)
         session.chat:show_loading()
     end)
 
@@ -3430,6 +3480,7 @@ function M.reattach_view(session, callback, opts)
     session.changed_files = {}
     session._pending_file_change_args = nil
     chat:clear()
+    call_goal_hook("on_history_cleared", session)
     chat:show_loading()
 
     local sent = session.rpc:send({ type = "get_messages" }, function(res)
@@ -3495,6 +3546,9 @@ function load_session(session, session_path, opts, callback)
     local rebind_context = opts.rebind_parent_context ~= false
     session._loop_replay_pending = true
     Attention.begin_session_transition(session)
+    -- Bump the goal replacement watermark before switch_session can emit the
+    -- resumed conversation's session_start digest.
+    call_goal_hook("on_conversation_started", session)
 
     local function done(ok)
         if callback then
@@ -3586,6 +3640,11 @@ function load_session(session, session_path, opts, callback)
         require("pi.ui.sessions").clear_flags(session)
         require("pi.ui.sessions").request_refresh()
         reset_todo_state(session)
+        -- The resumed conversation's goal is rehydrated from the backend
+        -- extension's session_start digest (which lands via entry_appended).
+        -- The watermark keeps a digest that arrived before this response and
+        -- clears the old conversation's mirror when no digest ever comes.
+        call_goal_hook("on_conversation_replaced", session)
         -- The resumed session's model was restored from its session file by
         -- core; adopt it as this tab's pin.
         refresh_state_and_pin(session)
@@ -3606,6 +3665,7 @@ function load_session(session, session_path, opts, callback)
             session.changed_files = {}
             session._pending_file_change_args = nil
             session.chat:clear()
+            call_goal_hook("on_history_cleared", session)
             session.chat:show_loading()
         end)
 

@@ -6,8 +6,9 @@ local M = {}
 local Matcher = require("pi.completion")
 local Icons = require("pi.icons")
 local LoopArgs = require("pi.completion.loop_args")
+local GoalArgs = require("pi.completion.goal_args")
 
----@type { bufnr: integer, line: string, before: string, start_col: integer }?
+---@type { bufnr: integer, line: string, before: string, start_col: integer, kind: "loop"|"goal" }?
 local last_arg_find = nil
 
 --- Popup abbreviation for a file item: the glyph (only when `completion.icons`
@@ -48,13 +49,20 @@ function M.completefunc(findstart, base)
         -- Check for / at start of line (commands and /loop arguments)
         if cursor_row == 1 and line:byte(1) == 47 then -- /
             local before = line:sub(1, col)
+            ---@type pi.LoopArgCompletion|pi.GoalArgCompletion|nil
             local completion = LoopArgs.complete(before)
+            local arg_kind = "loop"
+            if not completion then
+                completion = GoalArgs.complete(before)
+                arg_kind = "goal"
+            end
             if completion then
                 last_arg_find = {
                     bufnr = vim.api.nvim_get_current_buf(),
                     line = line,
                     before = before,
                     start_col = completion.start_col,
+                    kind = arg_kind,
                 }
                 return completion.start_col
             end
@@ -90,7 +98,9 @@ function M.completefunc(findstart, base)
             and pending.before:sub(pending.start_col + 1) == base
             and current_line:sub(1, pending.start_col) == pending.before:sub(1, pending.start_col)
         then
-            local completion = LoopArgs.complete(pending.before)
+            local Args = pending.kind == "goal" and GoalArgs or LoopArgs
+            local menu = pending.kind == "goal" and "[Pi] goal" or "[Pi] loop"
+            local completion = Args.complete(pending.before)
             if completion then
                 local items = {}
                 for _, item in ipairs(completion.items) do
@@ -98,7 +108,7 @@ function M.completefunc(findstart, base)
                     items[#items + 1] = {
                         word = item.insert,
                         abbr = item.label,
-                        menu = "[Pi] loop",
+                        menu = menu,
                         info = item.description,
                         kind = is_value and "v" or "c",
                     }

@@ -99,12 +99,13 @@ Hand this to your coding agent:
 - **Ask with real context** — `@mentions` (files, `#L12-20` ranges, `@git-diff`, `@lsp-errors`, `@quickfix`, your own providers), slash commands, image attachments, and `!` direct bash. → [Usage](doc/usage.md#mentions)
 - **Review before it lands** — with the diff-review extension from [`contrib/permission/`](contrib/permission/README.md) installed, an `edit`/`write` is intercepted into a two-way diff you can edit, annotate with review notes, accept or reject — that interception is opt-in: π² ships no permission system, and without the extension edits land directly. `:PiDiff` needs no extension and reviews everything the session already changed. → [Diff review](doc/diff-review.md)
 - **Plan and track** — the agent keeps a `todo_write` checklist mirrored into the `:PiTodo` panel, and `:PiCompactions` gives every compaction a row with jump/diff/re-run. → [Todo list](doc/usage.md#todo-list)
+- **Pursue a goal autonomously** — `/goal <objective> [--done <text>] [--turns N] [--tokens N] [--cost X] [--time 2h] [--verify <cmd>]` sets a session goal and starts working toward it; an independent evaluator (no tools) judges each goal-driven turn's evidence, an optional verify command is the final gate, and guardrails pause on no progress, evaluator failures, budget exhaustion (turns, tokens, cost or active time), abort/error or a branch switch. A model-maintained `.pi/goal.md` plan is fed to the next turn and the evaluator. Persisted per session on the active branch, with a Goal panel (`:PiGoal`), a seven-field edit form (`/goal edit`), a statusline `goal` component and a small Lua API. → [Goal](doc/goal.md)
 - **Loop on a schedule** — `/loop 10m [prompt]`, `/loop pace=auto 10m [prompt]`, `/loop cron="0 9 * * 1-5" tz=Asia/Shanghai [prompt]` or `/loop at=09:30 [prompt]` (or `:PiLoop start …`) repeats a prompt in the current session — a bare `/loop` or options-only start uses the project/user `.pi/loop.md` prompt (resolved on every round), falling back to a built-in default — with interval schedules (and `pace=auto` for a model-chosen dynamic delay via an HTML marker in the final assistant text, clamped to `loop.self_paced.min_interval_ms`/`max_interval_ms`, hidden from rendering and copy) or strict five-field cron/`at=HH:MM` schedules in an optional IANA time zone (`tz=`, default `loop.cron.default_tz` or local, DST-aware, optional `loop.cron.jitter_ms`), an optional `context=fresh` mode that runs each round in a clean dedicated `loop_round` child session (default `context=reuse` keeps the session conversation; `loop.keep_rounds` retains recent round rows while JSONL files stay on disk), plus Claude-style safety limits (1-minute interval floor, 10-minute default, 30-day expiry, at most 50 loops, one loop-triggered turn at a time, pause on abort or 3 consecutive errors), an optional `until=…` completion condition that stops the loop when a round's assistant text contains the marker, a statusline `loop` component and a Loops panel (`:PiLoop`) for pause/resume/run/stop and preview. Loops are session-scoped and persisted per session by default (restored on resume/restart, discarded when the conversation is replaced; `loop.persist = false` disables persistence), and add no LLM tools. → [Loops](doc/usage.md#loops)
 - **Parallelise** — a parent session spawns sub-sessions with their own model and thinking level, watches them live in a read-only viewer, and steers them with `dispatch_subagents` / `wait_subagents`. → [Sessions](doc/sessions.md#sub-sessions)
 - **Isolate** — `:PiNewTab worktree=<name>` gives a conversation its own git checkout, with `pi.worktree_apply` / `worktree_ship` / `worktree_remove` for the git side. → [Worktrees](doc/worktrees.md)
 - **Stay in flow** — blocking requests land in an attention queue instead of stealing focus, a finished turn notifies you, queued steer and follow-up messages are labelled, and buffers the agent edits reload in place. The same attention and run state reaches your terminal tab — idle, working, done, blocked or failed — through OSC 7501, so you can watch it from outside Neovim. → [Attention](doc/attention.md), [Terminal status](doc/attention.md#terminal-status-osc-7501)
 - **Let the model ask you** — the `ask` tool poses up to four multiple-choice questions in a vim-keyed float, so a decision only you can make comes back as an answer. → [The ask tool](doc/ask.md)
-- **Extend the engine** — TypeScript extensions, twelve of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance, progress-update guidance). → [Extensions](doc/extensions.md)
+- **Extend the engine** — TypeScript extensions, thirteen of them bundled (goal, sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance, progress-update guidance). → [Extensions](doc/extensions.md)
 
 ## Screenshots
 
@@ -182,7 +183,7 @@ Provider credentials, the model catalogue and `enabledModels` live on the engine
 ## Requirements
 
 - **Neovim 0.10+**
-- **`pi` CLI in `$PATH`** — **0.65.2+** overall. Per-feature floors: the [vision fallback](doc/usage.md#vision-fallback) needs **0.81.0+**, [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, [progress-update reminders](doc/extensions.md#bundled-progress-update-extension-extensionsprogress-updatests) **0.87.0+**, deleting a queued message **1.1.0+**
+- **`pi` CLI in `$PATH`** — **0.65.2+** overall. Per-feature floors: the [vision fallback](doc/usage.md#vision-fallback) needs **0.81.0+**, [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, [progress-update reminders](doc/extensions.md#bundled-progress-update-extension-extensionsprogress-updatests) **0.87.0+**, deleting a queued message **1.1.0+**, the [goal](doc/extensions.md#bundled-goal-extension-extensionsgoalts) extension **1.10.0+**
 - **[`render-markdown.nvim`](https://github.com/MeanderingProgrammer/render-markdown.nvim)** — required by the default renderer (`render.engine = "render-markdown"`); `render.engine = "builtin"` is the treesitter fallback
 - Optional: `nvim-treesitter`'s `markdown` parser for nicer history highlighting, [`img-clip.nvim`](https://github.com/HakonHarnes/img-clip.nvim) for `:PiPasteImage`, `blink.cmp` for completion in the prompt buffer
 
@@ -192,7 +193,7 @@ Run `:checkhealth pi` to verify all of it.
 
 ### Commands
 
-Every `:Pi*` command is documented next to the feature it drives, and [API](doc/api.md) lists all of them with their Lua counterparts. The entry points you reach for first: `:Pi`, `:PiNewTab`, `:PiContinue`, `:PiResume`, `:PiSessions`, `:PiDiff`, `:PiTodo`, `:PiTasks`, `:PiLoop`, `:PiSelectModel`.
+Every `:Pi*` command is documented next to the feature it drives, and [API](doc/api.md) lists all of them with their Lua counterparts. The entry points you reach for first: `:Pi`, `:PiNewTab`, `:PiContinue`, `:PiResume`, `:PiSessions`, `:PiDiff`, `:PiTodo`, `:PiTasks`, `:PiLoop`, `:PiGoal`, `:PiSelectModel`.
 
 ### Guides
 
@@ -204,6 +205,7 @@ Every `:Pi*` command is documented next to the feature it drives, and [API](doc/
 | [Configuration](doc/configuration.md) | The full annotated `setup()` reference and project trust |
 | [Models](doc/models.md) | Model and thinking-level config, pickers, provider auth, version compatibility |
 | [Usage](doc/usage.md) | Prompt, mentions, slash commands, attachments, tool blocks, todo list, compaction, statusline |
+| [Goal](doc/goal.md) | Session goals: `/goal`, independent evaluator, verify gate, guardrails, panel/form, persistence and API |
 | [Sessions](doc/sessions.md) | One session per tab, continue/resume, sub-sessions, tree navigation, rewinding and cloning a conversation, compaction |
 | [Diff review](doc/diff-review.md) | The two-way review, review notes, `:PiDiff`, the permission-extension protocol |
 | [Attention](doc/attention.md) | The attention queue, dialogs, notifications, queue inspection |

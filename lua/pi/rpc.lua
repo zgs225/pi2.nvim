@@ -416,6 +416,10 @@ function Rpc:start(opts)
     -- every live setup() call, so option changes apply without respawning the
     -- RPC process (same rationale as the todo file).
     require("pi.ask").publish(Config.options.ask)
+    -- The goal extension reads its options from PI_NVIM_GOAL_FILE on every
+    -- relevant event; republish here so a process spawned before setup() still
+    -- sees the resolved defaults (same rationale as todo/ask).
+    require("pi.goal").publish(Config.options.goal)
     local env = {
         PI_NVIM_VISION_FILE = require("pi.vision").state_path(),
         PI_NVIM_TITLE_FILE = require("pi.title").state_path(),
@@ -430,6 +434,9 @@ function Rpc:start(opts)
         -- The pi2-compaction extension re-reads its cleaner/checkpoint/state/
         -- prune options from this file on every compaction event.
         PI_NVIM_COMPACTION_FILE = require("pi.compaction.extension").state_path(),
+        -- The goal extension re-reads its config and evaluator options from
+        -- this runtime file.
+        PI_NVIM_GOAL_FILE = require("pi.goal").state_path(),
     }
     -- Extensions (e.g. subagent.ts) must know this process runs inside an
     -- isolated git worktree. The spawn-time env is the only channel that

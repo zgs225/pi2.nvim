@@ -11,7 +11,8 @@
  * Two phases (see `doc/sessions.md#auto-session-titles`):
  *
  *  T1 `turn_end` with `turnIndex === 0` — a draft, built from the *cleaned user
- *  text only*. The first assistant turn is deliberately ignored: 28.5% of them
+ *  text only*, or from the `/goal` objective when the session has no user
+ *  message. The first assistant turn is deliberately ignored: 28.5% of them
  *  carry no text at all and 99% of the rest are `I'll start by…` narration, so
  *  it dilutes attention instead of adding signal.
  *
@@ -56,6 +57,7 @@ import {
 	buildBasis,
 	buildPrompt,
 	finalizeTitle,
+	goalObjectiveBasis,
 	pickSiblingNames,
 	stripUserPreamble,
 	summarizeToolCalls,
@@ -259,7 +261,9 @@ function firstBasis(ctx: ExtensionContext, cfg: TitleConfig): string {
 		userText = stripUserPreamble(text, USER_BUDGET);
 		break;
 	}
-	if (userText === "") return "";
+	// A `/goal` session has no user message: its objective stands in for one.
+	const basisText = userText === "" ? goalObjectiveBasis(entries) : userText;
+	if (basisText === "") return "";
 	const avoidNames =
 		cfg.avoidSiblings > 0
 			? pickSiblingNames(ctx.sessionManager.getSessionDir(), {
@@ -268,7 +272,7 @@ function firstBasis(ctx: ExtensionContext, cfg: TitleConfig): string {
 				})
 			: [];
 	return buildBasis(
-		{ userText, assistantText: "", toolLines: [], avoidNames },
+		{ userText: basisText, assistantText: "", toolLines: [], avoidNames },
 		{ user: USER_BUDGET, assistant: 0, tools: 0, avoid: cfg.avoidSiblings },
 	);
 }

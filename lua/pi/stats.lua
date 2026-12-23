@@ -15,7 +15,13 @@ local M = {}
 -- Token formatting
 -- ============================================================================
 
---- Format token count for display (e.g. 200000 -> "200k").
+--- Format token count for display (e.g. 200000 -> "200k", 1300000000 -> "1.3B").
+---
+--- One decimal while the count is below 9.95 of the unit, whole units up to 999.5 of the
+--- unit, then the next unit; below 1000 the count is shown verbatim. The `999.5` cut is where
+--- `%.0f` would otherwise round up to a four-digit mantissa (999,999 -> "1.0M" rather than
+--- "1000k"). `B` is the largest unit, so counts from 999.5e9 up keep growing in whole billions
+--- ("1500B") instead of switching again.
 ---@param count number
 ---@return string
 function M.format_tokens(count)
@@ -23,12 +29,16 @@ function M.format_tokens(count)
         return tostring(count)
     elseif count < 9950 then
         return string.format("%.1fk", count / 1000)
-    elseif count < 1000000 then
+    elseif count < 999500 then
         return string.format("%dk", math.floor(count / 1000 + 0.5))
     elseif count < 9950000 then
         return string.format("%.1fM", count / 1000000)
-    else
+    elseif count < 999500000 then
         return string.format("%dM", math.floor(count / 1000000 + 0.5))
+    elseif count < 9950000000 then
+        return string.format("%.1fB", count / 1000000000)
+    else
+        return string.format("%dB", math.floor(count / 1000000000 + 0.5))
     end
 end
 

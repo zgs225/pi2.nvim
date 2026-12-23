@@ -751,6 +751,84 @@ function M.loops()
     require("pi.ui.loops").toggle()
 end
 
+--- Start a session goal in the current tab's session (`/goal`, `:PiGoal`).
+--- `opts` may be a plain objective string or a table with `objective` plus
+--- optional `done_when`, `turns` (0 = no budget) and `verify`.
+---@param opts string|{ objective: string, done_when?: string, turns?: integer, verify?: string }
+---@return boolean
+function M.goal_start(opts)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return false
+    end
+    if type(opts) == "string" then
+        opts = { objective = opts }
+    end
+    local ok, result = pcall(require("pi.goal").start, opts)
+    if not ok then
+        return false
+    end
+    return result ~= nil and result ~= false
+end
+
+--- Return the current session's goal table, or nil when there is none.
+---@return table|nil
+function M.goal_status()
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return nil
+    end
+    local ok, result = pcall(require("pi.goal").status)
+    if not ok then
+        return nil
+    end
+    return result
+end
+
+--- Forward a goal action to the goal module, nil-guarded by the current session.
+---@param action "pause"|"resume"|"clear"|"edit"
+---@return boolean
+local function goal_action(action)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return false
+    end
+    local ok, result = pcall(require("pi.goal")[action])
+    if not ok then
+        return false
+    end
+    return result ~= nil and result ~= false
+end
+
+--- Pause the current session's active goal.
+---@return boolean
+function M.goal_pause()
+    return goal_action("pause")
+end
+
+--- Resume a paused goal.
+---@return boolean
+function M.goal_resume()
+    return goal_action("resume")
+end
+
+--- Clear the current session's goal.
+---@return boolean
+function M.goal_clear()
+    return goal_action("clear")
+end
+
+--- Open the goal edit form for the current session.
+---@return boolean
+function M.goal_edit()
+    return goal_action("edit")
+end
+
+--- Toggle the Goal panel (`:PiGoal` with no arguments).
+function M.goals()
+    require("pi.ui.goal").toggle()
+end
+
 --- Review every file changed by a session (:PiDiff): a floating
 --- window with the combined `git diff` of the session's changed files.
 --- Untracked files render as full-file additions; <CR>/o jumps to the file

@@ -18,6 +18,22 @@ local M = {}
 
 local Notify = require("pi.notify")
 local Sessions = require("pi.sessions.manager")
+
+--- Call an optional hook on the goal module (nil-safe and pcall'd, like the
+--- session manager's goal hooks). A raising hook is surfaced without breaking
+--- worktree session startup.
+---@param hook string
+---@param session pi.Session
+local function call_goal_hook(hook, session)
+    local ok, Goal = pcall(require, "pi.goal")
+    if not ok or type(Goal) ~= "table" or type(Goal[hook]) ~= "function" then
+        return
+    end
+    local call_ok, err = pcall(Goal[hook], session)
+    if not call_ok then
+        Notify.warn("goal " .. hook .. " failed: " .. tostring(err))
+    end
+end
 local TabOrder = require("pi.sessions.tab_order")
 local Config = require("pi.config")
 local Dialog = require("pi.ui.dialog")
@@ -676,6 +692,10 @@ local function open_worktree_session(Worktree, info, opts, source)
     end
 
     if source then
+        -- Bump the goal replacement epoch before the `--fork` conversation's
+        -- replay/`on_conversation_replaced` runs, so a digest the backend emits
+        -- for the forked session is stamped at the NEW epoch and survives it.
+        call_goal_hook("on_conversation_started", session)
         session.forked_from = {
             session_id = source.session.id,
             session_file = source.file,

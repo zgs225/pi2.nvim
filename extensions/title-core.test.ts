@@ -18,6 +18,7 @@ import {
 	buildPrompt,
 	displayWidth,
 	finalizeTitle,
+	goalObjectiveBasis,
 	parseTitleReply,
 	pickSiblingNames,
 	stripUserPreamble,
@@ -208,6 +209,88 @@ test("stripUserPreamble: clips to the character budget", () => {
 	const out = stripUserPreamble(long, 100);
 	assert.ok(out.length <= 101, `${out.length}`);
 	assert.ok(out.endsWith("…"), out);
+});
+
+/* ------------------------------------------------------------------ */
+/* goalObjectiveBasis                                                  */
+/* ------------------------------------------------------------------ */
+
+test("goalObjectiveBasis: no goal entries yields an empty basis", () => {
+	assert.equal(goalObjectiveBasis([]), "");
+	assert.equal(
+		goalObjectiveBasis([{ type: "message", message: { role: "assistant", content: "hi" } }]),
+		"",
+	);
+});
+
+test("goalObjectiveBasis: goal:null and non-goal custom entries are skipped", () => {
+	assert.equal(goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: null } }]), "");
+	assert.equal(
+		goalObjectiveBasis([
+			{ type: "custom", customType: "other", data: { v: 1, goal: { objective: "not a goal" } } },
+		]),
+		"",
+	);
+});
+
+test("goalObjectiveBasis: a data version other than 1 is ignored", () => {
+	assert.equal(
+		goalObjectiveBasis([
+			{ type: "custom", customType: "pi2_goal_state", data: { v: 2, goal: { objective: "v2 goal" } } },
+		]),
+		"",
+	);
+});
+
+test("goalObjectiveBasis: the earliest valid goal wins", () => {
+	const entries = [
+		{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: { objective: "first goal" } } },
+		{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: { objective: "second goal" } } },
+	];
+	assert.equal(goalObjectiveBasis(entries), "first goal");
+});
+
+test("goalObjectiveBasis: a blank objective is skipped in favour of the next valid one", () => {
+	const entries = [
+		{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: { objective: "   \n\t " } } },
+		{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: { objective: "real goal" } } },
+	];
+	assert.equal(goalObjectiveBasis(entries), "real goal");
+});
+
+test("goalObjectiveBasis: objective and done_when are whitespace-collapsed", () => {
+	const entries = [
+		{
+			type: "custom",
+			customType: "pi2_goal_state",
+			data: {
+				v: 1,
+				goal: { objective: "  ship\n  the   feature ", done_when: " tests   pass\nand lint " },
+			},
+		},
+	];
+	assert.equal(goalObjectiveBasis(entries), "ship the feature (done when: tests pass and lint)");
+});
+
+test("goalObjectiveBasis: malformed data never throws", () => {
+	assert.equal(goalObjectiveBasis([null as never]), "");
+	assert.equal(goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state" }]), "");
+	assert.equal(
+		goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state", data: "not an object" }]),
+		"",
+	);
+	assert.equal(
+		goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state", data: [1, 2] }]),
+		"",
+	);
+	assert.equal(
+		goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: "not an object" } }]),
+		"",
+	);
+	assert.equal(
+		goalObjectiveBasis([{ type: "custom", customType: "pi2_goal_state", data: { v: 1, goal: { objective: 42 } } }]),
+		"",
+	);
 });
 
 /* ------------------------------------------------------------------ */

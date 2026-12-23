@@ -188,6 +188,43 @@ local function complete_loop_command(arg_lead, cmd_line, cursor_pos)
     return ids
 end
 
+---@type string[]
+local goal_commands = { "pause", "resume", "clear", "edit", "history", "status" }
+
+---@type string[]
+local goal_start_options = { "--done=", "--turns=", "--verify=" }
+
+--- Complete `:PiGoal` arguments: subcommands or start flags. Free-form
+--- objective text stops flag completion.
+---@param arg_lead string
+---@param cmd_line string
+---@param cursor_pos integer
+---@return string[]
+local function complete_goal_command(arg_lead, cmd_line, cursor_pos)
+    local before = cmd_line:sub(1, cursor_pos)
+    local body = before:match("^%s*:?%S+%s+(.*)$") or ""
+    local words, ended_with_space = split_loop_words(body)
+    if #words == 0 or (#words == 1 and not ended_with_space) then
+        local prefix = arg_lead
+        if #words == 1 and not ended_with_space and prefix == "" then
+            prefix = words[1]
+        end
+        return vim.tbl_filter(function(name)
+            return vim.startswith(name, prefix)
+        end, goal_commands)
+    end
+    local prefix = arg_lead
+    if not ended_with_space and prefix == "" then
+        prefix = words[#words] or ""
+    end
+    if prefix:sub(1, 1) ~= "-" then
+        return {}
+    end
+    return vim.tbl_filter(function(option)
+        return vim.startswith(option, prefix)
+    end, goal_start_options)
+end
+
 ---@param prefix string
 ---@return string[]
 local function complete_flags(prefix)
@@ -431,6 +468,24 @@ function M.setup()
         nargs = "*",
         complete = complete_loop_command,
         desc = "Manage timed loops (no args toggles the Loops panel)",
+    })
+
+    vim.api.nvim_create_user_command("PiGoal", function(cmd)
+        local args = cmd.args or ""
+        if vim.trim(args) == "" then
+            require("pi.ui.goal").toggle()
+            return
+        end
+        local session = require("pi.sessions.manager").get()
+        if not session then
+            require("pi.notify").warn("No active session")
+            return
+        end
+        require("pi.goal").run_command(session, args)
+    end, {
+        nargs = "*",
+        complete = complete_goal_command,
+        desc = "Manage the session goal (no args toggles the Goal panel)",
     })
 
     vim.api.nvim_create_user_command("PiSessionStats", function()
