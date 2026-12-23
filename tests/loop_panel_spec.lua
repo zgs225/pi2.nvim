@@ -100,7 +100,8 @@ local Panel = require("pi.ui.loops")
 
 ---@type [string, string][] expected help table (the contract's exact lines)
 local EXPECTED_HELP = {
-    { "<CR>, o", "Return to this loop's session chat" },
+    { "<CR>", "Open the Loop Console" },
+    { "o", "Open the loop's current/latest round (read-only)" },
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
@@ -871,8 +872,8 @@ describe("loops panel", function()
             Panel.open()
             local b = panel_buf()
             local expected = {
-                ["<CR>"] = "Return to this loop's session chat",
-                o = "Return to this loop's session chat",
+                ["<CR>"] = "Open the Loop Console",
+                o = "Open the loop's current/latest round (read-only)",
                 a = "Return to chat and type at the prompt's end",
                 i = "Return to chat and type at the prompt's end",
                 ["<Space>"] = "Pause / resume the loop under the cursor",
@@ -900,17 +901,48 @@ describe("loops panel", function()
             end
         end)
 
-        it("<CR> and o close the panel and focus the session prompt", function()
-            loops_by_session[session] = { make_loop() }
-            for _, key in ipairs({ "<CR>", "o" }) do
-                Panel.open()
-                local before = #chat_calls
-                press(key)
-                assert.is_nil(panel_win(), key .. " closes the panel")
-                assert.equals(before + 1, #chat_calls)
-                assert.equals("focus_prompt", chat_calls[#chat_calls].name)
-                assert.equals(session.chat, chat_calls[#chat_calls].self)
+        it("<CR> opens the Loop Console and o opens the loop's latest round read-only", function()
+            local saved_console = package.loaded["pi.ui.loop_console"]
+            local saved_viewer = package.loaded["pi.ui.subsession_viewer"]
+            local console_calls = {}
+            local round_calls = {}
+            package.loaded["pi.ui.loop_console"] = {
+                open = function(s)
+                    console_calls[#console_calls + 1] = s
+                    return 1
+                end,
+            }
+            package.loaded["pi.ui.subsession_viewer"] = {
+                open_round = function(round, opts)
+                    round_calls[#round_calls + 1] = { round = round, opts = opts }
+                    return true
+                end,
+            }
+            local round = {
+                loop_id = "roundloop",
+                iteration = 2,
+                status = "completed",
+                round_session_id = "round-sess-2",
+                round_session_file = "/tmp/round-2.jsonl",
+            }
+            core_stub.rounds = function(_session, loop_id)
+                assert.equals("roundloop", loop_id)
+                return { round }
             end
+            loops_by_session[session] = { make_loop({ id = "roundloop", iterations = 2 }) }
+            Panel.open()
+            press("<CR>")
+            assert.equals(1, #console_calls)
+            assert.equals(session, console_calls[1])
+            assert.is_not_nil(panel_win(), "<CR> keeps the panel open")
+            cursor_on_row(1)
+            press("o")
+            assert.equals(1, #round_calls)
+            assert.equals(round, round_calls[1].round)
+            assert.equals(session.cwd, round_calls[1].opts.cwd)
+            package.loaded["pi.ui.loop_console"] = saved_console
+            package.loaded["pi.ui.subsession_viewer"] = saved_viewer
+            core_stub.rounds = nil
         end)
 
         it("a and i close the panel and focus the prompt at its end", function()

@@ -1564,9 +1564,20 @@ end
 
 ---@param child_id string
 ---@param callback fun(ok: boolean, err: string?)
----@param opts? { tab?: pi.TabId }
+---@param opts? { tab?: pi.TabId, cwd?: string }
 function M.switch_to(child_id, callback, opts)
     opts = opts or {}
+    -- Loop-round rows are read-only transcript records, never sub-agents: a
+    -- switch must not bind a live round to the tab nor revive a dormant one.
+    -- Locate before touching the tab so the rejection is the only side effect;
+    -- a row trimmed out of the manifest stays on the historical path, where a
+    -- revive reports the missing session file.
+    local locate_cwd = type(opts.cwd) == "string" and opts.cwd ~= "" and opts.cwd or nil
+    local entry = Manifest.locate(child_id, locate_cwd)
+    if Manifest.is_loop_round(entry) then
+        callback(false, "loop rounds are read-only; open them in the viewer")
+        return
+    end
     local tab = opts.tab or vim.api.nvim_get_current_tabpage()
     if vim.api.nvim_get_current_tabpage() ~= tab then
         vim.api.nvim_set_current_tabpage(tab)
@@ -1906,6 +1917,12 @@ function M.revive(child_id, callback)
     local entry, manifest_cwd = Manifest.locate(child_id)
     if type(entry) ~= "table" then
         callback(nil, "session file not found")
+        return
+    end
+    -- Loop rounds are not sub-agents: they occupy no sub-agent quota, own no
+    -- tool allowlist and are never revived. Viewing them is read-only.
+    if Manifest.is_loop_round(entry) then
+        callback(nil, "loop rounds are read-only and cannot be revived")
         return
     end
     local generation = (type(entry.run_generation) == "number" and entry.run_generation or 0) + 1
@@ -3339,6 +3356,15 @@ function M.sub_switch()
         -- also allow switching among siblings when already in child view
         children = Manifest.children_of(lineage, cwd)
     end
+    -- Loop rounds are read-only viewer targets, not switchable sub-sessions:
+    -- offering one would only end in switch_to's read-only rejection.
+    local switchable = {}
+    for _, entry in ipairs(children) do
+        if not Manifest.is_loop_round(entry) then
+            switchable[#switchable + 1] = entry
+        end
+    end
+    children = switchable
     if #children == 0 then
         Notify.info("No sub-sessions for this conversation")
         return

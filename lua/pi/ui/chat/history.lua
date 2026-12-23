@@ -905,6 +905,7 @@ function History.new(tab)
     self._run_realign_pending = false
     self._realign_aucmd = nil
     self._entries = {}
+    self._loop_event_seen = {}
     self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
     self._ansi_text_tail = ""
     self._ansi_helper_tail = ""
@@ -4881,6 +4882,90 @@ function History:_history_width()
     return 80
 end
 
+---@param severity? string
+---@param kind? string
+---@return string icon, string hl_group
+local function loop_event_style(severity, kind)
+    if severity == "error" then
+        return "✗", "PiLoopEventFailed"
+    elseif severity == "ok" then
+        return "✓", "PiLoopEventFinished"
+    elseif severity == "warn" then
+        if kind == "stopped" then
+            return "⚠", "PiLoopEventStopped"
+        end
+        return "⚠", "PiLoopEventAborted"
+    end
+    return "↻", "PiLoopEventStarted"
+end
+
+--- Render one structured loop lifecycle event (UI-only, never an entry).
+---@param event table
+function History:add_loop_event(event)
+    if type(event) ~= "table" then
+        return
+    end
+    local message = sanitize_line(event.message or "")
+    if message == "" then
+        return
+    end
+    self._loop_event_seen = self._loop_event_seen or {}
+    if self._loop_event_seen[message] then
+        return
+    end
+    self._loop_event_seen[message] = true
+
+    self:_finish_loop_stream(false)
+    self:_seal_stream_text()
+    vim.schedule(function()
+        if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+            return
+        end
+        self:_pop_text_batch()
+        self:_drop_prose_tail()
+        if self:_grouped() then
+            self:_run_seal()
+        end
+        local had_content = self._has_conversation_content
+        self:_begin_conversation_content()
+        if not had_content and self._startup_block_line_count > 0 then
+            local count = self._startup_block_line_count
+            self:_with_modifiable(function()
+                vim.api.nvim_buf_clear_namespace(self._buf, ns, 0, count)
+                vim.api.nvim_buf_set_lines(self._buf, 0, count, false, {})
+            end)
+            self._startup_block_line_count = 0
+        end
+
+        local icon, hl_group = loop_event_style(event.severity, event.kind)
+        local prefix = icon .. " "
+        local prefix_w = vim.fn.strdisplaywidth(prefix)
+        local body_w = math.max(1, self:_history_width() - 2 - prefix_w - 1)
+        local chunks = Text.wrap(message, body_w)
+        local lines = {} ---@type string[]
+        local indent = string.rep(" ", prefix_w)
+        for i, chunk in ipairs(chunks) do
+            lines[#lines + 1] = (i == 1) and (prefix .. chunk) or (indent .. chunk)
+        end
+        local start = self:_append_lines(lines)
+        for i, line in ipairs(lines) do
+            local row = start + i - 1
+            vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {
+                end_col = #line,
+                hl_group = hl_group,
+            })
+            if event.severity == "error" then
+                vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {
+                    virt_text = { { "▌ ", "PiErrorRail" } },
+                    virt_text_pos = "inline",
+                    hl_mode = "replace",
+                })
+            end
+        end
+        self:_maybe_scroll()
+    end)
+end
+
 ---@param error_message string
 ---@param opts? pi.ChatErrorOpts
 function History:on_error(error_message, opts)
@@ -8333,6 +8418,7 @@ function History:clear()
     self._turn_anchors = {}
     self._user_blocks = {}
     self._entries = {}
+    self._loop_event_seen = {}
     vim.api.nvim_buf_clear_namespace(self._buf, ns, 0, -1)
     vim.api.nvim_buf_clear_namespace(self._buf, align_ns, 0, -1)
     vim.api.nvim_buf_clear_namespace(self._buf, turn_ns, 0, -1)

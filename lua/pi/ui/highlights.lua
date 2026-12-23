@@ -325,6 +325,13 @@ local function set_defaults()
     vim.api.nvim_set_hl(0, "PiLoopsListFloatTitle", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiLoopsPreviewMeta", { default = true, link = "Comment" })
     vim.api.nvim_set_hl(0, "PiLoopFormTitle", { default = true, fg = title.fg, bold = true })
+    -- Structured loop lifecycle event cards in the chat history.
+    vim.api.nvim_set_hl(0, "PiLoopEventStarted", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopEventFinished", { default = true, link = "DiagnosticOk" })
+    vim.api.nvim_set_hl(0, "PiLoopEventFailed", { default = true, link = "DiagnosticError" })
+    vim.api.nvim_set_hl(0, "PiLoopEventAborted", { default = true, link = "DiagnosticWarn" })
+    vim.api.nvim_set_hl(0, "PiLoopEventStopped", { default = true, link = "DiagnosticWarn" })
+    vim.api.nvim_set_hl(0, "PiLoopEventMeta", { default = true, link = "Comment" })
     -- Loop Builder form (lua/pi/ui/loop_form.lua): the label column is dim
     -- chrome, the value column carries the normal foreground, the selected row
     -- gets the cursorline background, hints/examples recede like a comment,

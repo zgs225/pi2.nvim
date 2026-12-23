@@ -3434,9 +3434,11 @@ describe("pi.loop", function()
             assert.are.equal("round-child-1", snap.round_session_id)
             assert.are.equal("/tmp/round-1.jsonl", snap.round_session_file)
             assert.are.equal(0, #session.submissions)
-            assert.is_truthy(notices[1]:find(loop.id, 1, true))
-            assert.is_truthy(notices[1]:find("#1", 1, true))
-            assert.is_truthy(notices[1]:find("round-child-1", 1, true))
+            local started_notice = notices[#notices]
+            assert.is_truthy(started_notice:find("Round #1 started", 1, true))
+            assert.is_truthy(started_notice:find("do work", 1, true))
+            -- The rendered event no longer exposes the raw child UUID.
+            assert.is_falsy(started_notice:find("round-child-1", 1, true))
 
             notify_log = {}
             assert.is_true(Loop.handle_slash(session, "/loop status " .. loop.id))
@@ -3487,8 +3489,9 @@ describe("pi.loop", function()
             assert.are.equal(1, #trim_calls)
             assert.are.equal(until_loop.id, trim_calls[1].loop_id)
             assert.are.equal(2, trim_calls[1].keep)
-            assert.is_truthy(until_notices[#until_notices]:find("completed", 1, true))
-            assert.is_truthy(until_notices[#until_notices]:find("all DONE", 1, true))
+            assert.is_truthy(table.concat(until_notices, "\n"):find("finished", 1, true))
+            assert.is_truthy(table.concat(until_notices, "\n"):find("all DONE", 1, true))
+            assert.is_truthy(until_notices[#until_notices]:find("completion condition met", 1, true))
 
             local ok_notices = {}
             local ok_session = make_fresh_session(ok_notices)
@@ -3509,7 +3512,7 @@ describe("pi.loop", function()
             assert.are.equal("round-ok", ok_snap.round_session_id)
             assert.are.equal("/tmp/ok-2.jsonl", ok_snap.round_session_file)
             assert.are.equal(2, #trim_calls)
-            assert.is_truthy(ok_notices[#ok_notices]:find("completed", 1, true))
+            assert.is_truthy(ok_notices[#ok_notices]:find("finished", 1, true))
             assert.is_truthy(ok_notices[#ok_notices]:find("still going", 1, true))
 
             local abort_notices = {}
@@ -3771,12 +3774,14 @@ describe("pi.loop", function()
                 assert.are.equal(1, #session.submissions)
             end)
 
-            it("sends nothing when title generation is disabled", function()
+            it("still sends the title trigger when AI titles are disabled (deterministic fallback)", function()
                 Config.options.title.enabled = false
                 local notices = {}
                 local session = make_fresh_session(notices)
                 start_fresh(session, { prompt = "silent loop" })
-                assert.are.equal(0, #session.rpc_sent)
+                local sent = title_prompts(session)
+                assert.are.equal(1, #sent)
+                assert.are.equal(TRIGGER_PREFIX .. "silent loop", sent[1])
                 assert.are.equal(1, #spawn_calls)
             end)
 

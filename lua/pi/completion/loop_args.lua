@@ -52,6 +52,16 @@ local OPTION_DESCRIPTIONS = {
 ---@type string[]
 local MANAGEMENT_ORDER = { "list", "status", "pause", "resume", "run", "stop" }
 
+--- `:PiLoop` subcommand candidates (the `/loop` slash grammar deliberately
+--- keeps `MANAGEMENT_ORDER` above and does not offer `console`).
+---@type string[]
+M.PI_COMMAND_ORDER = { "start", "form", "list", "status", "pause", "resume", "run", "stop", "console" }
+
+---@type table<string, string>
+M.PI_COMMAND_DESCRIPTIONS = {
+    console = "Open the Loop Console",
+}
+
 ---@type table<string, boolean>
 local MANAGEMENT_SET = {
     list = true,

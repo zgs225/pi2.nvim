@@ -703,6 +703,18 @@ function Chat:_set_keymaps()
         require("pi.subsessions").switch_to_parent(function() end)
     end, { buffer = hbuf, desc = "π: return to parent session" })
 
+    vim.keymap.set("n", "gL", function()
+        local ok, console = pcall(require, "pi.ui.loop_console")
+        if not ok or type(console) ~= "table" or type(console.open) ~= "function" then
+            Notify.warn("Loop Console is not available")
+            return
+        end
+        local ok_open, err = pcall(console.open)
+        if not ok_open then
+            Notify.warn("Failed to open Loop Console: " .. tostring(err))
+        end
+    end, { buffer = hbuf, desc = "Open Loop Console" })
+
     vim.keymap.set("n", "dd", function()
         self:delete_pending_at_cursor()
     end, { buffer = hbuf, desc = "π: delete queued message under cursor" })
@@ -2652,6 +2664,11 @@ end
 ---@param opts? pi.ChatErrorOpts
 function Chat:on_error(error_message, opts)
     self._history:on_error(error_message, opts)
+end
+
+---@param event table
+function Chat:add_loop_event(event)
+    self._history:add_loop_event(event)
 end
 
 --- Render one neutral notice line in the history (the compaction label as the

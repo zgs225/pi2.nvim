@@ -55,7 +55,16 @@ local function worktree_names()
 end
 
 ---@type string[]
-local loop_commands = { "start", "form", "list", "status", "pause", "resume", "run", "stop" }
+local loop_commands = { "start", "form", "list", "status", "pause", "resume", "run", "stop", "console" }
+
+---@return string[]
+local function loop_subcommands()
+    local ok, LoopArgs = pcall(require, "pi.completion.loop_args")
+    if ok and type(LoopArgs) == "table" and type(LoopArgs.PI_COMMAND_ORDER) == "table" then
+        return LoopArgs.PI_COMMAND_ORDER
+    end
+    return loop_commands
+end
 
 ---@type table<string, boolean>
 local loop_id_commands = { status = true, pause = true, resume = true, run = true, stop = true }
@@ -150,7 +159,7 @@ local function complete_loop_command(arg_lead, cmd_line, cursor_pos)
     if #words == 0 or (#words == 1 and not ended_with_space) then
         return vim.tbl_filter(function(name)
             return vim.startswith(name, arg_lead)
-        end, loop_commands)
+        end, loop_subcommands())
     end
     local verb = words[1]
     if verb == "start" then
@@ -422,6 +431,10 @@ function M.setup()
             require("pi.ui.loops").toggle()
             return
         end
+        if trimmed == "console" then
+            require("pi.ui.loop_console").toggle()
+            return
+        end
         local session = require("pi.sessions.manager").get()
         if not session then
             require("pi.notify").warn("No active session")
@@ -435,7 +448,7 @@ function M.setup()
     end, {
         nargs = "*",
         complete = complete_loop_command,
-        desc = "Manage timed loops (no args toggles the Loops panel, form opens the Loop Builder)",
+        desc = "Manage timed loops (no args toggles the Loops panel, form opens the Loop Builder, console opens the Loop Console)",
     })
 
     vim.api.nvim_create_user_command("PiSessionStats", function()

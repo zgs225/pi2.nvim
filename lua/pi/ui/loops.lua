@@ -780,7 +780,8 @@ end
 --- Shortcuts shown by the help overlay: { key(s), description } pairs.
 ---@type [string, string][]
 local HELP_ENTRIES = {
-    { "<CR>, o", "Return to this loop's session chat" },
+    { "<CR>", "Open the Loop Console" },
+    { "o", "Open the loop's current/latest round (read-only)" },
     { "a, i", "Return to chat and type at the prompt's end" },
     { "<Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
@@ -1150,6 +1151,63 @@ end
 
 -- Actions ---------------------------------------------------------------------
 
+--- Open the Loop Console for the current tab's session.
+local function open_loop_console()
+    local session = current_session()
+    local ok, Console = pcall(require, "pi.ui.loop_console")
+    if not ok or type(Console) ~= "table" or type(Console.open) ~= "function" then
+        notify("warn", "Loop Console unavailable")
+        return
+    end
+    Console.open(session)
+end
+
+--- Open the loop's current/latest round read-only in the subsession viewer.
+local function open_current_round()
+    local row = row_under_cursor()
+    local loop = row and row.loop
+    local session = current_session()
+    if not loop or not session then
+        notify("info", "No loop on this line")
+        return
+    end
+    local Loop = loop_api()
+    local round = nil
+    if Loop and type(Loop.rounds) == "function" then
+        local ok, rounds = pcall(Loop.rounds, session, loop.id)
+        if ok and type(rounds) == "table" and type(rounds[1]) == "table" then
+            round = rounds[1]
+        end
+    end
+    if not round then
+        local has_id = type(loop.round_session_id) == "string" and loop.round_session_id ~= ""
+        local has_file = type(loop.round_session_file) == "string" and loop.round_session_file ~= ""
+        if has_id or has_file then
+            round = {
+                loop_id = loop.id,
+                iteration = loop.iterations,
+                round_session_id = loop.round_session_id,
+                round_session_file = loop.round_session_file,
+                title = loop.title,
+                status = loop.round_status or (loop.state == "running" and "running" or "completed"),
+            }
+        end
+    end
+    if not round then
+        notify("info", "No round to open for loop " .. tostring(loop.id))
+        return
+    end
+    local ok, Viewer = pcall(require, "pi.ui.subsession_viewer")
+    if not ok or type(Viewer) ~= "table" or type(Viewer.open_round) ~= "function" then
+        notify("warn", "Subsession viewer unavailable")
+        return
+    end
+    local call_ok, result = pcall(Viewer.open_round, round, { cwd = session.cwd })
+    if not call_ok then
+        notify("warn", "Failed to open loop round: " .. tostring(result))
+    end
+end
+
 --- Close the panel and return to the session chat (prompt start, or insert at
 --- the prompt's end for `a`/`i`).
 ---@param at_end boolean
@@ -1299,12 +1357,8 @@ local function ensure_buf()
     local function map(lhs, rhs, desc)
         vim.keymap.set("n", lhs, rhs, vim.tbl_extend("force", map_opts, { desc = desc }))
     end
-    map("<CR>", function()
-        return_to_chat(false)
-    end, "Return to this loop's session chat")
-    map("o", function()
-        return_to_chat(false)
-    end, "Return to this loop's session chat")
+    map("<CR>", open_loop_console, "Open the Loop Console")
+    map("o", open_current_round, "Open the loop's current/latest round (read-only)")
     map("a", function()
         return_to_chat(true)
     end, "Return to chat and type at the prompt's end")

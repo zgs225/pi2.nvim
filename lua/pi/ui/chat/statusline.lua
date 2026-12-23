@@ -395,6 +395,57 @@ function builtin.loop(state)
     if type(summary) ~= "table" then
         return nil
     end
+    local active_round = summary.active_round
+    if type(active_round) == "table" then
+        local glyph = tostring(Config.options.labels.loop_message or "")
+        local iteration = tonumber(active_round.iteration) or 0
+        local status = type(active_round.status) == "string" and active_round.status or "running"
+        local present
+        local ok_present, mod = pcall(require, "pi.loop_present")
+        if ok_present and type(mod) == "table" then
+            present = mod
+        end
+        if present and type(present.status_label) == "function" then
+            local ok_label, label = pcall(present.status_label, status)
+            if ok_label and type(label) == "string" then
+                status = label
+            end
+        end
+        local text = glyph .. " R" .. tostring(iteration) .. " " .. status
+        local started_at = tonumber(active_round.started_at)
+        if started_at then
+            local elapsed
+            local ok_now, now_ms = pcall(function()
+                local uv = vim.uv or vim.loop
+                return uv.hrtime() / 1e6
+            end)
+            if ok_now and type(now_ms) == "number" then
+                elapsed = math.max(0, now_ms - started_at)
+            end
+            if elapsed then
+                local duration
+                if present and type(present.format_duration) == "function" then
+                    local ok_fmt, formatted = pcall(present.format_duration, elapsed)
+                    if ok_fmt and type(formatted) == "string" then
+                        duration = formatted
+                    end
+                end
+                if not duration then
+                    if elapsed < 60000 then
+                        duration = string.format("%ds", math.floor(elapsed / 1000))
+                    elseif elapsed < 3600000 then
+                        duration = string.format("%dm", math.floor(elapsed / 60000))
+                    elseif elapsed < 86400000 then
+                        duration = string.format("%dh", math.floor(elapsed / 3600000))
+                    else
+                        duration = string.format("%dd", math.floor(elapsed / 86400000))
+                    end
+                end
+                text = text .. " · " .. duration
+            end
+        end
+        return text, "PiLoopStatus"
+    end
     local total = tonumber(summary.total) or 0
     if total <= 0 then
         return nil
@@ -643,11 +694,24 @@ local function loop_summary_equal(a, b)
     if type(a) ~= "table" or type(b) ~= "table" then
         return false
     end
+    local function active_round_equal(x, y)
+        if x == y then
+            return true
+        end
+        if type(x) ~= "table" or type(y) ~= "table" then
+            return false
+        end
+        return x.iteration == y.iteration
+            and x.status == y.status
+            and x.started_at == y.started_at
+            and x.title == y.title
+    end
     return a.total == b.total
         and a.waiting == b.waiting
         and a.running == b.running
         and a.paused == b.paused
         and a.next_due_at == b.next_due_at
+        and active_round_equal(a.active_round, b.active_round)
 end
 
 --- Set or clear the timed-loop summary shown by the loop component.

@@ -29,10 +29,25 @@ local function sanitize_text(text)
     return (Ansi.strip(text):gsub("[\r\n]+", " "))
 end
 
+---@class pi.SubsessionViewerRound
+---@field loop_id? string Loop that owns the round
+---@field iteration? integer|string Round iteration number (`R<iteration>` in the title)
+---@field title? string Display title of the loop round
+---@field status? string Last known round status (informational)
+---@field round_session_id? string Session id of the round transcript
+---@field round_session_file? string Transcript path of the round
+---@field session_file? string Compatibility alias for the transcript path
+---@field id? string Compatibility alias for the round session id
+---@field workspace? string Workspace the round ran in
+---@field model? pi.ModelRef|string Config shown in the footer when the manifest row is gone
+---@field thinking_level? string Thinking config shown in the footer when the manifest row is gone
+
 ---@class pi.SubsessionViewerOpts
 ---@field on_close? fun()
 ---@field name? string Display-name override (beats manifest entry and JSONL session_info)
 ---@field cwd? string Workspace whose manifest holds the row (default: locate it)
+---@field session_file? string Fallback transcript path when no manifest row exists
+---@field round? pi.SubsessionViewerRound Read-only loop-round descriptor; also marks the viewer non-promotable
 ---@field width? number Width in columns (>=1) or fraction of editor width (<1)
 ---@field height? number Height in lines (>=1) or fraction of editor height (<1)
 ---@field border? string|string[] Float border style
@@ -60,6 +75,8 @@ local viewer_history = nil
 local viewer_child_id = nil
 ---@type boolean
 local viewer_is_child = false
+---@type boolean
+local viewer_is_loop_round = false
 ---@type pi.Session?
 local viewer_live_session = nil
 ---@type string?
@@ -1198,6 +1215,7 @@ function M.close()
     viewer_session_name = nil
     viewer_child_id = nil
     viewer_is_child = false
+    viewer_is_loop_round = false
     viewer_live_session = nil
     viewer_statusline_enabled = true
     viewer_todo_details = nil
@@ -1526,12 +1544,20 @@ function M.open(child_id, opts)
     -- 2. Look up the child's manifest row. Sub-session rows live in the *parent*
     -- session's workspace manifest, which is not necessarily Neovim's cwd (a tab
     -- can run in a worktree checkout): `opts.cwd` is the hint, otherwise the row
-    -- is located across live workspaces and the manifests on disk.
+    -- is located across live workspaces and the manifests on disk. A loop-round
+    -- descriptor (a row trimmed by loop retention) still opens without a row.
+    local round = type(opts.round) == "table" and opts.round or nil
+    local opts_session_file = type(opts.session_file) == "string" and opts.session_file ~= "" and opts.session_file
+        or nil
     local workspace = type(opts.cwd) == "string" and opts.cwd ~= "" and opts.cwd or nil
+    if not workspace and round and type(round.workspace) == "string" and round.workspace ~= "" then
+        workspace = round.workspace
+    end
     local entry, entry_cwd = Manifest.locate(child_id, workspace)
     workspace = entry_cwd or workspace
 
-    -- Name precedence: opts.name > manifest entry name > JSONL session_info > raw id.
+    -- Name precedence: opts.name > manifest entry name > JSONL session_info >
+    -- loop-round descriptor (`<title> · R<iteration>`) > raw id.
     ---@type string?
     local entry_name
     if entry and type(entry.name) == "string" and entry.name ~= "" then
@@ -1542,7 +1568,17 @@ function M.open(child_id, opts)
     if type(opts.name) == "string" and opts.name ~= "" then
         opts_name = opts.name
     end
-    local name = opts_name or entry_name or child_id
+    ---@type string?
+    local round_name
+    if round and round.iteration ~= nil then
+        local title = type(round.title) == "string" and round.title ~= "" and round.title or nil
+        if not title then
+            local loop_id = type(round.loop_id) == "string" and round.loop_id ~= "" and round.loop_id or "?"
+            title = "loop " .. loop_id
+        end
+        round_name = title .. " · R" .. tostring(round.iteration)
+    end
+    local name = opts_name or entry_name or round_name or child_id
 
     viewer_status = {
         model_id = nil,
@@ -1566,9 +1602,46 @@ function M.open(child_id, opts)
             viewer_status.thinking_level = cfg.thinking_level
         end
     end
+    -- A loop-round descriptor may carry the config a trimmed manifest row lost;
+    -- a descriptor with no config leaves the footer fields empty (never errors).
+    if round then
+        local round_model = round.model
+        if type(round_model) == "table" then
+            if not viewer_status.model_id and type(round_model.id) == "string" and round_model.id ~= "" then
+                viewer_status.model_id = round_model.id
+            end
+            if
+                not viewer_status.model_provider
+                and type(round_model.provider) == "string"
+                and round_model.provider ~= ""
+            then
+                viewer_status.model_provider = round_model.provider
+            end
+        elseif type(round_model) == "string" and round_model ~= "" and not viewer_status.model_id then
+            viewer_status.model_id = round_model
+        end
+        if
+            not viewer_status.thinking_level
+            and type(round.thinking_level) == "string"
+            and round.thinking_level ~= ""
+        then
+            viewer_status.thinking_level = round.thinking_level
+        end
+    end
 
     -- 3. Determine if live (Sessions.get_by_id) or dormant (disk)
     local session = Sessions.get_by_id(child_id)
+    if not session and round then
+        -- A round descriptor may name the live session while the viewer was
+        -- opened by a compatibility id or its transcript path.
+        local round_session_id = round.round_session_id
+        if type(round_session_id) ~= "string" or round_session_id == "" then
+            round_session_id = round.id
+        end
+        if type(round_session_id) == "string" and round_session_id ~= "" then
+            session = Sessions.get_by_id(round_session_id)
+        end
+    end
     local is_live = session ~= nil and session.rpc ~= nil and session.rpc:is_running()
     -- The viewed session's id, resolved once for both paths: a live session's
     -- registry id is the id the viewer was opened for, and a dormant session is
@@ -1599,11 +1672,23 @@ function M.open(child_id, opts)
         -- Transcript lookup: the manifest's recorded path first (a child
         -- running in its own worktree keeps its JSONL in *that* workspace's
         -- session directory, which the id lookup scoped to the parent's
-        -- workspace cannot see), then the live session's reported file, then
+        -- workspace cannot see), then a loop-round descriptor's transcript, an
+        -- explicit `opts.session_file`, the live session's reported file, then
         -- the id lookup — searched in the assigned checkout before the legacy
         -- parent/live workspace.
         local entry_file = type(entry) == "table" and entry.session_file or nil
-        local path = readable_path(entry_file) or readable_path(session and session.session_file)
+        local round_file
+        if round then
+            if type(round.round_session_file) == "string" and round.round_session_file ~= "" then
+                round_file = round.round_session_file
+            elseif type(round.session_file) == "string" and round.session_file ~= "" then
+                round_file = round.session_file
+            end
+        end
+        local path = readable_path(entry_file)
+            or readable_path(round_file)
+            or readable_path(opts_session_file)
+            or readable_path(session and session.session_file)
         if not path then
             local assigned_cwd = assigned_worktree_path(entry)
             if assigned_cwd then
@@ -1724,6 +1809,7 @@ function M.open(child_id, opts)
     viewer_history = history
     viewer_child_id = child_id
     viewer_is_child = type(entry) == "table" and entry.parent_id ~= nil
+    viewer_is_loop_round = round ~= nil or Manifest.is_loop_round(entry)
     viewer_session_name = name
     viewer_loading = false
     viewer_event_queue = nil
@@ -1766,8 +1852,13 @@ function M.open(child_id, opts)
     -- <CR> promotes a sub-session into the tab, or jumps to the chat of a
     -- parent/tab session. Parent semantics differ: switch_to() sets
     -- view_parent_id on the target and may patch the manifest lineage, so it
-    -- must never run for a non-child.
+    -- must never run for a non-child. Loop rounds are read-only transcript
+    -- records (live or dormant): never close the viewer nor rebind the tab.
     vim.keymap.set("n", "<CR>", function()
+        if viewer_is_loop_round then
+            Notify.info("Loop rounds are read-only; reopen from the loop console or :PiSubView")
+            return
+        end
         if viewer_is_child then
             M.close()
             require("pi.subsessions").switch_to(child_id, function(ok, err)
@@ -2004,6 +2095,28 @@ function M.open(child_id, opts)
     else
         replay(history, dormant_messages or {}, viewed_session_id)
     end
+end
+
+--- Open the read-only viewer for a loop-round descriptor.
+---
+--- Accepts a `pi.LoopHistoryRound`-shaped table (`round_session_id` /
+--- `round_session_file`) or the compatibility shape (`id` / `session_file`).
+--- The viewer is always non-promotable for a round: a missing manifest row (loop
+--- retention trimmed it) is fine while the transcript path is known.
+---@param round pi.SubsessionViewerRound
+---@param opts? pi.SubsessionViewerOpts
+function M.open_round(round, opts)
+    if type(round) ~= "table" then
+        return
+    end
+    opts = opts or {}
+    local round_id = round.round_session_id or round.id or round.session_file or round.round_session_file or ""
+    local merged = vim.tbl_extend("force", opts, {
+        round = round,
+        cwd = opts.cwd or round.workspace,
+        name = opts.name or nil,
+    })
+    return M.open(round_id, merged)
 end
 
 -- Test hooks
