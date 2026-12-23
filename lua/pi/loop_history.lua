@@ -58,10 +58,20 @@ local MAX_TEMP_ATTEMPTS = 100
 ---@field close_reason? string
 ---@field state? string
 
+---@class pi.LoopHistoryTruncated
+---@field bytes boolean True when the ledger file exceeded the read window (oldest lines skipped)
+---@field rounds boolean True when the per-loop round cap dropped older rounds
+---@field events boolean True when the global event cap dropped older events
+---@field rounds_dropped integer
+---@field events_dropped integer
+---@field rounds_kept integer
+---@field events_kept integer
+
 ---@class pi.LoopHistoryFolded
 ---@field loops table<string, pi.LoopHistoryMeta>
 ---@field rounds table<string, pi.LoopHistoryRound[]>
 ---@field events table<string, pi.LoopHistoryEvent[]>
+---@field truncated pi.LoopHistoryTruncated Bounded-read honesty: what was dropped, never silent
 
 ---@type string?
 local base_dir_override = nil
@@ -79,6 +89,16 @@ local event_seq = 0
 
 ---@type table<string, boolean>
 local VALID_STATUS = {
+    completed = true,
+    failed = true,
+    aborted = true,
+    interrupted = true,
+}
+
+--- Valid `status` values for a merged round record (settled plus running).
+---@type table<string, boolean>
+local VALID_ROUND_STATUS = {
+    running = true,
     completed = true,
     failed = true,
     aborted = true,
@@ -415,9 +435,22 @@ end
 -- Read / fold
 -- ---------------------------------------------------------------------------
 
+---@return pi.LoopHistoryTruncated
+local function empty_truncated()
+    return {
+        bytes = false,
+        rounds = false,
+        events = false,
+        rounds_dropped = 0,
+        events_dropped = 0,
+        rounds_kept = 0,
+        events_kept = 0,
+    }
+end
+
 ---@return pi.LoopHistoryFolded
 local function empty_result()
-    return { loops = {}, rounds = {}, events = {} }
+    return { loops = {}, rounds = {}, events = {}, truncated = empty_truncated() }
 end
 
 ---@param line any
@@ -429,9 +462,26 @@ local function event_at_value(line)
     return 0
 end
 
+--- Fields a `round_started` line may carry; a settled or merged `round` line
+--- copies every non-reserved field instead, so a new field never needs a
+--- second list to survive the fold.
+---@type string[]
+local ROUND_START_FIELDS = {
+    "title",
+    "round_session_id",
+    "round_session_file",
+    "session_id",
+    "session_file",
+    "workspace",
+    "model",
+    "thinking_level",
+    "started_at",
+}
+
 ---@param path string
 ---@return string? content
 ---@return "ok"|"missing"|"error" status
+---@return boolean bytes_truncated
 local function load_content(path)
     local ok_open, fd, open_err, open_name = pcall(uv.fs_open, path, "r", 438)
     if not ok_open then
@@ -459,7 +509,7 @@ local function load_content(path)
     end
     if size == 0 then
         safe_close(fd)
-        return "", "ok"
+        return "", "ok", false
     end
     local offset = 0
     local to_read = size
@@ -498,13 +548,32 @@ local function load_content(path)
             content = ""
         end
     end
-    return content, "ok"
+    return content, "ok", truncated
+end
+
+---@param round pi.LoopHistoryRound
+local function normalize_round_aliases(round)
+    if type(round.round_session_id) ~= "string" and type(round.session_id) == "string" then
+        round.round_session_id = round.session_id
+    end
+    if type(round.session_id) ~= "string" and type(round.round_session_id) == "string" then
+        round.session_id = round.round_session_id
+    end
+    if type(round.round_session_file) ~= "string" and type(round.session_file) == "string" then
+        round.round_session_file = round.session_file
+    end
+    if type(round.session_file) ~= "string" and type(round.round_session_file) == "string" then
+        round.session_file = round.round_session_file
+    end
 end
 
 ---@param content string
+---@param bytes_truncated? boolean
 ---@return pi.LoopHistoryFolded
-local function fold_content(content)
+local function fold_content(content, bytes_truncated)
     local result = empty_result()
+    local trunc = result.truncated
+    trunc.bytes = bytes_truncated == true
     ---@type table<string, table<number, pi.LoopHistoryRound>>
     local round_maps = {}
     ---@type table<any, boolean>
@@ -538,7 +607,7 @@ local function fold_content(content)
                         end
                         meta.id = loop_id
                     end
-                elseif line_type == "round_started" or line_type == "round_settled" then
+                elseif line_type == "round_started" or line_type == "round_settled" or line_type == "round" then
                     local loop_id = decoded.loop_id
                     local iteration = decoded.iteration
                     if valid_loop_id(loop_id) and valid_iteration(iteration) then
@@ -555,12 +624,7 @@ local function fold_content(content)
                             is_new = true
                         end
                         if line_type == "round_started" then
-                            copy_fields(round, decoded, {
-                                "title",
-                                "round_session_id",
-                                "round_session_file",
-                                "started_at",
-                            })
+                            copy_fields(round, decoded, ROUND_START_FIELDS)
                             if is_new and type(decoded.status) == "string" and decoded.status ~= "" then
                                 round.status = decoded.status
                             end
@@ -575,6 +639,9 @@ local function fold_content(content)
                                 then
                                     round[field] = value
                                 end
+                            end
+                            if is_new and (type(round.status) ~= "string" or round.status == "") then
+                                round.status = "running"
                             end
                         end
                     end
@@ -631,6 +698,7 @@ local function fold_content(content)
         ---@type pi.LoopHistoryRound[]
         local list = {}
         for _, round in pairs(by_iter) do
+            normalize_round_aliases(round)
             list[#list + 1] = round
         end
         table.sort(list, function(a, b)
@@ -642,6 +710,7 @@ local function fold_content(content)
             return tostring(a.loop_id) < tostring(b.loop_id)
         end)
         if #list > M.MAX_ROUNDS then
+            trunc.rounds_dropped = trunc.rounds_dropped + (#list - M.MAX_ROUNDS)
             ---@type pi.LoopHistoryRound[]
             local trimmed = {}
             for i = 1, M.MAX_ROUNDS do
@@ -649,6 +718,7 @@ local function fold_content(content)
             end
             list = trimmed
         end
+        trunc.rounds_kept = trunc.rounds_kept + #list
         if #list > 0 then
             result.rounds[loop_id] = list
         end
@@ -664,6 +734,7 @@ local function fold_content(content)
     end)
     local first_event = 1
     if #flat_events > M.MAX_EVENTS then
+        trunc.events_dropped = #flat_events - M.MAX_EVENTS
         first_event = #flat_events - M.MAX_EVENTS + 1
     end
     for i = first_event, #flat_events do
@@ -676,6 +747,13 @@ local function fold_content(content)
         end
         bucket[#bucket + 1] = event
     end
+    trunc.events_kept = #flat_events - trunc.events_dropped
+    if trunc.rounds_dropped > 0 then
+        trunc.rounds = true
+    end
+    if trunc.events_dropped > 0 then
+        trunc.events = true
+    end
     return result
 end
 
@@ -683,14 +761,14 @@ end
 ---@return pi.LoopHistoryFolded? result
 ---@return "ok"|"missing"|"error" status
 local function load_folded(key)
-    local ok_content, content, status = pcall(load_content, target_path(key))
+    local ok_content, content, status, bytes_truncated = pcall(load_content, target_path(key))
     if not ok_content then
         return nil, "error"
     end
     if status ~= "ok" or type(content) ~= "string" then
         return empty_result(), status or "error"
     end
-    local ok_fold, result = pcall(fold_content, content)
+    local ok_fold, result = pcall(fold_content, content, bytes_truncated)
     if not ok_fold or type(result) ~= "table" then
         return nil, "error"
     end
@@ -740,6 +818,73 @@ function M.record_loop_meta(key, meta)
     return append_record(key, line)
 end
 
+--- Shared writer for one round ledger line. `line_type` is `"round"` (one
+--- merged record per recorded state), `"round_started"` or `"round_settled"`
+--- (the v1 split shape). Every non-reserved field of `round` is copied, so a
+--- new round field needs no change here.
+---@param key string
+---@param round table
+---@param line_type "round"|"round_started"|"round_settled"
+---@param with_status boolean
+---@return boolean
+local function write_round_line(key, round, line_type, with_status)
+    local loop_id = round.loop_id
+    local iteration = round.iteration
+    if not valid_loop_id(loop_id) or not valid_iteration(iteration) then
+        return false
+    end
+    local status = round.status
+    if status == nil or status == "" then
+        status = "running"
+    end
+    if with_status and not VALID_ROUND_STATUS[status] then
+        return false
+    end
+    local line = { type = line_type, v = M.VERSION, loop_id = loop_id, iteration = iteration }
+    if with_status then
+        line.status = status
+    end
+    for field, value in pairs(round) do
+        if
+            field ~= "type"
+            and field ~= "v"
+            and field ~= "loop_id"
+            and field ~= "iteration"
+            and field ~= "status"
+            and value ~= nil
+        then
+            line[field] = value
+        end
+    end
+    if line_type ~= "round_settled" and not is_finite_number(line.started_at) then
+        line.started_at = wall_now_ms()
+    end
+    if line_type == "round_settled" or (with_status and status ~= "running") then
+        if not is_finite_number(line.settled_at) then
+            line.settled_at = wall_now_ms()
+        end
+    end
+    return append_record(key, line)
+end
+
+--- Record one merged round line (`type = "round"`): the started facts and the
+--- settled outcome of ONE iteration as a single self-contained record. A later
+--- line for the same iteration merges by iteration on read, so the start can be
+--- recorded first and the outcome appended when the round settles.
+---
+--- Carries `session_id`/`session_file`, `started_at`/`settled_at`, `duration_ms`,
+--- `status`, `headline`, `excerpt`, `error`, `workspace`, `model`,
+--- `thinking_level` and `usage` when the caller provides them.
+---@param key any
+---@param round any
+---@return boolean
+function M.record_round(key, round)
+    if not valid_key(key) or type(round) ~= "table" then
+        return false
+    end
+    return write_round_line(key, round, "round", true)
+end
+
 ---@param key any
 ---@param round any
 ---@return boolean
@@ -747,24 +892,7 @@ function M.record_round_started(key, round)
     if not valid_key(key) or type(round) ~= "table" then
         return false
     end
-    local loop_id = round.loop_id
-    local iteration = round.iteration
-    if not valid_loop_id(loop_id) or not valid_iteration(iteration) then
-        return false
-    end
-    local started_at = round.started_at
-    if not is_finite_number(started_at) then
-        started_at = wall_now_ms()
-    end
-    local line = {
-        type = "round_started",
-        v = M.VERSION,
-        loop_id = loop_id,
-        iteration = iteration,
-        started_at = started_at,
-    }
-    copy_fields(line, round, { "title", "round_session_id", "round_session_file" })
-    return append_record(key, line)
+    return write_round_line(key, round, "round_started", false)
 end
 
 ---@param key any
@@ -774,37 +902,10 @@ function M.record_round_settled(key, round)
     if not valid_key(key) or type(round) ~= "table" then
         return false
     end
-    local loop_id = round.loop_id
-    local iteration = round.iteration
-    local status = round.status
-    if not valid_loop_id(loop_id) or not valid_iteration(iteration) or not VALID_STATUS[status] then
+    if not VALID_STATUS[round.status] then
         return false
     end
-    local settled_at = round.settled_at
-    if not is_finite_number(settled_at) then
-        settled_at = wall_now_ms()
-    end
-    local line = {
-        type = "round_settled",
-        v = M.VERSION,
-        loop_id = loop_id,
-        iteration = iteration,
-        status = status,
-        settled_at = settled_at,
-    }
-    copy_fields(line, round, {
-        "title",
-        "round_session_id",
-        "round_session_file",
-        "started_at",
-        "duration_ms",
-        "headline",
-        "excerpt",
-        "error",
-        "usage",
-        "backfilled",
-    })
-    return append_record(key, line)
+    return write_round_line(key, round, "round_settled", true)
 end
 
 ---@param key any
@@ -926,7 +1027,16 @@ function M.record_backfilled_round(key, round)
         iteration = iteration,
         started_at = started_at,
     }
-    copy_fields(started_line, round, { "title", "round_session_id", "round_session_file" })
+    copy_fields(started_line, round, {
+        "title",
+        "round_session_id",
+        "round_session_file",
+        "session_id",
+        "session_file",
+        "workspace",
+        "model",
+        "thinking_level",
+    })
     local settled_line = {
         type = "round_settled",
         v = M.VERSION,
@@ -941,6 +1051,11 @@ function M.record_backfilled_round(key, round)
         "title",
         "round_session_id",
         "round_session_file",
+        "session_id",
+        "session_file",
+        "workspace",
+        "model",
+        "thinking_level",
         "duration_ms",
         "headline",
         "excerpt",
@@ -1117,7 +1232,17 @@ local function compact_impl(key)
                 loop_id = round_loop_id,
                 iteration = round.iteration,
             }
-            copy_fields(started, round, { "title", "round_session_id", "round_session_file", "started_at" })
+            copy_fields(started, round, {
+                "title",
+                "round_session_id",
+                "round_session_file",
+                "session_id",
+                "session_file",
+                "workspace",
+                "model",
+                "thinking_level",
+                "started_at",
+            })
             if not push_line(started) then
                 return false
             end
@@ -1134,6 +1259,11 @@ local function compact_impl(key)
                     "title",
                     "round_session_id",
                     "round_session_file",
+                    "session_id",
+                    "session_file",
+                    "workspace",
+                    "model",
+                    "thinking_level",
                     "started_at",
                     "settled_at",
                     "duration_ms",
@@ -1174,17 +1304,11 @@ local function compact_impl(key)
     for _, item in ipairs(flat_events) do
         local event = item.event
         local line = { type = "event", v = M.VERSION }
-        copy_fields(line, event, {
-            "id",
-            "at",
-            "loop_id",
-            "kind",
-            "severity",
-            "message",
-            "iteration",
-            "session_id",
-            "title",
-        })
+        for field, value in pairs(event) do
+            if field ~= "type" and field ~= "v" and value ~= nil then
+                line[field] = value
+            end
+        end
         if not push_line(line) then
             return false
         end

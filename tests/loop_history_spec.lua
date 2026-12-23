@@ -361,7 +361,16 @@ describe("pi.loop_history", function()
         assert.are.equal("x", r.events.bad[1].id)
 
         local missing = H.read(KEY2)
-        assert.are.same({ loops = {}, rounds = {}, events = {} }, missing)
+        assert.are.same({ loops = {}, rounds = {}, events = {} }, {
+            loops = missing.loops,
+            rounds = missing.rounds,
+            events = missing.events,
+        })
+        assert.is_false(missing.truncated.bytes)
+        assert.is_false(missing.truncated.rounds)
+        assert.is_false(missing.truncated.events)
+        assert.are.equal(0, missing.truncated.rounds_dropped)
+        assert.are.equal(0, missing.truncated.events_dropped)
         assert.is_nil(H.read("bad key"))
         assert.has_no.errors(function()
             H.read("bad key")

@@ -347,6 +347,17 @@ local function get_history()
     return nil
 end
 
+--- Lazily loaded read-only loop projection (`pi.loop_view`); never loaded at
+--- module load or from the setup path.
+---@return table?
+local function get_view()
+    local ok, View = pcall(require, "pi.loop_view")
+    if ok and type(View) == "table" then
+        return View
+    end
+    return nil
+end
+
 --- Persistence enabled check from the loop store (read lazily).
 ---@return boolean
 local function history_enabled()
@@ -583,6 +594,71 @@ local function history_round_count(session, state, loop_id)
 end
 
 ---@param session pi.Session?
+---@return string?
+local function session_model(session)
+    if type(session) ~= "table" then
+        return nil
+    end
+    ---@param ref any
+    ---@return string?
+    local function ref_text(ref)
+        if type(ref) == "table" and type(ref.provider) == "string" and type(ref.id) == "string" then
+            if ref.provider ~= "" and ref.id ~= "" then
+                return ref.provider .. "/" .. ref.id
+            end
+        end
+        return nil
+    end
+    local pin = type(session.pinned_config) == "table" and session.pinned_config or nil
+    local label = pin and ref_text(pin.model) or nil
+    if label then
+        return label
+    end
+    local state = type(session.model_state) == "table" and session.model_state or nil
+    if state then
+        label = ref_text(state.model)
+        if label then
+            return label
+        end
+        if type(state.model) == "string" and state.model ~= "" then
+            return state.model
+        end
+    end
+    return nil
+end
+
+---@param session pi.Session?
+---@return string?
+local function session_thinking(session)
+    if type(session) ~= "table" then
+        return nil
+    end
+    local pin = type(session.pinned_config) == "table" and session.pinned_config or nil
+    if pin and type(pin.thinking_level) == "string" and pin.thinking_level ~= "" then
+        return pin.thinking_level
+    end
+    local state = type(session.model_state) == "table" and session.model_state or nil
+    if state and type(state.thinkingLevel) == "string" and state.thinkingLevel ~= "" then
+        return state.thinkingLevel
+    end
+    return nil
+end
+
+--- Ledger context a round record keeps so its descriptor stays openable and
+--- readable after `keep_rounds` trimmed the sub-session manifest.
+---@param session pi.Session?
+---@return table
+local function round_scope(session)
+    local scope = {}
+    if type(session) == "table" and type(session.cwd) == "string" and session.cwd ~= "" then
+        scope.workspace = session.cwd
+    end
+    scope.model = session_model(session)
+    scope.thinking_level = session_thinking(session)
+    return scope
+end
+
+---@param session pi.Session?
 ---@param state pi.LoopSessionState?
 ---@param loop table
 ---@param opts? { iteration?: integer, round_session_id?: string, round_session_file?: string, started_at?: integer }
@@ -592,13 +668,26 @@ local function record_round_started(session, state, loop, opts)
     if type(loop) ~= "table" or type(loop.id) ~= "string" or iteration <= 0 then
         return false
     end
-    return history_record(session, state, "record_round_started", {
+    local scope = round_scope(session)
+    local session_id = type(opts.round_session_id) == "string" and opts.round_session_id ~= "" and opts.round_session_id
+        or nil
+    local session_file = nil
+    if type(opts.round_session_file) == "string" and opts.round_session_file ~= "" then
+        session_file = opts.round_session_file
+    end
+    return history_record(session, state, "record_round", {
         loop_id = loop.id,
         iteration = iteration,
+        status = "running",
         title = loop_title(loop),
-        round_session_id = opts.round_session_id,
-        round_session_file = opts.round_session_file,
+        session_id = session_id,
+        session_file = session_file,
+        round_session_id = session_id,
+        round_session_file = session_file,
         started_at = opts.started_at or wall_now_ms(),
+        workspace = scope.workspace,
+        model = scope.model,
+        thinking_level = scope.thinking_level,
     })
 end
 
@@ -624,11 +713,13 @@ local function record_round_settled(session, state, loop_id, iteration, status, 
     else
         error_text = nil
     end
-    history_record(session, state, "record_round_settled", {
+    history_record(session, state, "record_round", {
         loop_id = loop_id,
         iteration = iteration,
         status = status,
         title = opts.title,
+        session_id = opts.round_session_id,
+        session_file = opts.round_session_file,
         round_session_id = opts.round_session_id,
         round_session_file = opts.round_session_file,
         started_at = opts.started_at,
@@ -639,6 +730,9 @@ local function record_round_settled(session, state, loop_id, iteration, status, 
         error = error_text,
         usage = opts.usage,
         backfilled = opts.backfilled,
+        workspace = opts.workspace or round_scope(session).workspace,
+        model = opts.model or round_scope(session).model,
+        thinking_level = opts.thinking_level or round_scope(session).thinking_level,
     })
     return headline, excerpt
 end
@@ -1323,6 +1417,26 @@ local function remove_loop_internal(state, loop)
             state.running_loop_id = nil
         end
     end
+end
+
+--- Close a fresh loop with a recorded reason before dropping it from memory.
+--- Every removal path that used to just drop a loop goes through here, so the
+--- ledger always explains why a loop ended (never a silent disappearance).
+---@param state pi.LoopSessionState
+---@param session pi.Session?
+---@param loop pi.LoopInternal
+---@param reason "max_iterations"|"until_met"|"expired"|"stopped"|"failed"|"finished"|"self_paced"
+local function close_loop(state, session, loop, reason)
+    if type(loop) == "table" and loop.context == "fresh" then
+        history_record(session, state, "record_loop_closed", {
+            loop_id = loop.id,
+            closed_at = wall_now_ms(),
+            close_reason = reason,
+            state = "closed",
+            title = loop_title(loop),
+        })
+    end
+    remove_loop_internal(state, loop)
 end
 
 ---@param state pi.LoopSessionState
@@ -2603,10 +2717,11 @@ local function expire_loops(state, now)
     for _, entry in ipairs(entries) do
         local loop = entry.loop
         if state.loops[loop.id] == loop then
-            remove_loop_internal(state, loop)
             if entry.reason == "expired" then
+                close_loop(state, state.session, loop, "expired")
                 notify("warn", "Loop " .. loop.id .. " expired")
             else
+                close_loop(state, state.session, loop, "max_iterations")
                 notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
             end
         end
@@ -2664,12 +2779,12 @@ local function complete_success(state, session, loop, ar, now)
     loop.consecutive_failures = 0
     loop.round_status = "completed"
     if loop.max_iterations and loop.iterations >= loop.max_iterations then
-        remove_loop_internal(state, loop)
+        close_loop(state, session, loop, "max_iterations")
         notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
         return
     end
     if now >= loop.expires_at then
-        remove_loop_internal(state, loop)
+        close_loop(state, session, loop, "expired")
         notify("warn", "Loop " .. loop.id .. " expired")
         return
     end
@@ -2923,10 +3038,10 @@ start_loop = function(state, session, loop, kind, now)
     end
     if not can_run_more(loop, now) then
         if now >= loop.expires_at then
-            remove_loop_internal(state, loop)
+            close_loop(state, session, loop, "expired")
             notify("warn", "Loop " .. loop.id .. " expired")
         else
-            remove_loop_internal(state, loop)
+            close_loop(state, session, loop, "max_iterations")
             notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
         end
         return
@@ -4367,13 +4482,29 @@ function M.start(session, opts)
     end
     notify("info", "Loop " .. id .. " started")
     if context == "fresh" then
+        local scope = round_scope(session)
         history_record(session, state, "record_loop_meta", {
             loop_id = id,
             title = title,
+            prompt = prompt,
             prompt_source = prompt_source,
+            prompt_path = prompt_path,
+            prompt_truncated = prompt_truncated,
             context = context,
+            pace = pace,
+            interval_ms = interval_ms,
+            cron = cron_expr,
+            tz = cron_tz,
+            max_iterations = max_iterations,
+            until_marker = until_marker,
+            iterations = 0,
             created_at = wall_now_ms(),
+            expires_at = wall_now_ms() + expires_in_ms,
+            next_wall_ms = cron_target,
             state = "waiting",
+            workspace = scope.workspace,
+            model = scope.model,
+            thinking_level = scope.thinking_level,
         })
         emit_loop_event(session, state, loop, "started", "info", string.format("%s started", title), { iteration = 0 })
     end
@@ -4459,6 +4590,89 @@ function M.rounds(session, loop_id)
         return tostring(a.loop_id or "") < tostring(b.loop_id or "")
     end)
     return rounds
+end
+
+---@param snap pi.Loop?
+---@param session pi.Session?
+---@return pi.Loop?
+local function enrich_snapshot(snap, session)
+    if type(snap) ~= "table" then
+        return nil
+    end
+    local scope = round_scope(session)
+    snap.workspace = scope.workspace
+    snap.model = scope.model
+    snap.thinking_level = scope.thinking_level
+    return snap
+end
+
+--- Projected read-only view for ONE loop: the live snapshot (when present)
+--- merged with its ledger rounds/events. History-only loops (closed or known
+--- only from the ledger) are found by exact id. Returns nil when unknown.
+---@param session pi.Session
+---@param id? string
+---@return pi.LoopView|nil
+function M.view(session, id)
+    local View = get_view()
+    if not View or session == nil then
+        return nil
+    end
+    local state = get_state(session)
+    local found = nil
+    if state then
+        if id ~= nil then
+            found = resolve_loop(state, id)
+        else
+            local count = 0
+            for _, candidate in pairs(state.loops) do
+                count = count + 1
+                found = candidate
+            end
+            if count ~= 1 then
+                found = nil
+            end
+        end
+    end
+    local loop_id = found and found.id or (type(id) == "string" and id ~= "" and id or nil)
+    if loop_id == nil then
+        return nil
+    end
+    local history = M.history(session)
+    local meta = type(history.loops[loop_id]) == "table" and history.loops[loop_id] or nil
+    if not found and not meta then
+        return nil
+    end
+    return View.build({
+        live = found ~= nil,
+        loop = found and enrich_snapshot(snapshot(found), session) or nil,
+        meta = meta,
+        rounds = history.rounds[loop_id],
+        events = history.events[loop_id],
+        truncated = history.truncated,
+        now = wall_now_ms(),
+    })
+end
+
+--- Project every loop this session knows about: live loops first (running,
+--- waiting, paused), then loops that exist only in the ledger (closed).
+---@param session pi.Session
+---@param opts? { now?: integer, max_events?: integer }
+---@return pi.LoopView[]
+function M.views(session, opts)
+    local View = get_view()
+    if not View or session == nil then
+        return {}
+    end
+    opts = type(opts) == "table" and opts or {}
+    local list = {}
+    local state = get_state(session)
+    if state then
+        for _, loop in ipairs(sorted_loops(state)) do
+            list[#list + 1] = enrich_snapshot(snapshot(loop), session)
+        end
+    end
+    local history = M.history(session)
+    return View.views(list, history, { now = opts.now or wall_now_ms(), max_events = opts.max_events })
 end
 
 --- Get one loop (by id/prefix) or an overview when id is omitted.
@@ -5164,6 +5378,7 @@ function M.restore(session, record, key)
                 round_session_file = loop.round_session_file,
                 settled_at = wall_now_ms(),
                 error = "session closed before the round settled",
+                backfilled = true,
             })
             history_record(session, state, "record_event", {
                 loop_id = loop_id,
