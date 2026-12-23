@@ -1340,7 +1340,7 @@ describe("loops panel", function()
                 if not row_line then
                     return false
                 end
-                local width = vim.fn.strdisplaywidth(row_line)
+                local width = vim.fn.strdisplaywidth(row_line) or 0
                 -- The default mock renders at 80 columns; wait for the 120-column redraw.
                 if width > 80 and width <= 120 and row_line:find("宽字符", 1, true) then
                     wide_width = width
@@ -1357,7 +1357,7 @@ describe("loops panel", function()
                 if not row_line then
                     return false
                 end
-                local width = vim.fn.strdisplaywidth(row_line)
+                local width = vim.fn.strdisplaywidth(row_line) or 0
                 if width <= 90 and width < wide_width and row_line:find("…", 1, true) then
                     narrow_width = width
                     return true
