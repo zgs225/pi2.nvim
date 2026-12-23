@@ -906,6 +906,7 @@ function History.new(tab)
     self._realign_aucmd = nil
     self._entries = {}
     self._loop_event_seen = {}
+    self._loop_cards = {}
     self._text_batches = { { deltas = {} } } -- invariant: always ends with one open batch
     self._ansi_text_tail = ""
     self._ansi_helper_tail = ""
@@ -4882,26 +4883,17 @@ function History:_history_width()
     return 80
 end
 
----@param severity? string
----@param kind? string
----@return string icon, string hl_group
-local function loop_event_style(severity, kind)
-    if severity == "error" then
-        return "✗", "PiLoopEventFailed"
-    elseif severity == "ok" then
-        return "✓", "PiLoopEventFinished"
-    elseif severity == "warn" then
-        if kind == "stopped" then
-            return "⚠", "PiLoopEventStopped"
-        end
-        return "⚠", "PiLoopEventAborted"
-    end
-    return "↻", "PiLoopEventStarted"
-end
-
---- Render one structured loop lifecycle event (UI-only, never an entry).
+--- Render one loop lifecycle event as an in-place task card (UI-only, never
+--- an entry). One card per loop: the first event appends the card, later
+--- events replace the card's anchored rows in place, so a loop's lifecycle
+--- (start, round start/end, max reached, stop, failure) only changes the
+--- card's fields — the top-level row count never grows with events.
+--- With a projected `view` (`pi.loop.view`) the card renders from the
+--- unified projection; without one it degrades to the event's title /
+--- iteration / lifecycle kind (the `message` text is never used as data).
 ---@param event table
-function History:add_loop_event(event)
+---@param opts? { view?: pi.LoopView }
+function History:add_loop_event(event, opts)
     if type(event) ~= "table" then
         return
     end
@@ -4909,11 +4901,19 @@ function History:add_loop_event(event)
     if message == "" then
         return
     end
-    self._loop_event_seen = self._loop_event_seen or {}
-    if self._loop_event_seen[message] then
+    local loop_id = type(event.loop_id) == "string" and event.loop_id or ""
+    if loop_id == "" then
         return
     end
-    self._loop_event_seen[message] = true
+    -- Dedupe per loop: two loops sharing a prompt (same message text) must
+    -- each keep their own card.
+    self._loop_event_seen = self._loop_event_seen or {}
+    local seen_key = loop_id .. "\0" .. message
+    if self._loop_event_seen[seen_key] then
+        return
+    end
+    self._loop_event_seen[seen_key] = true
+    local view = type(opts) == "table" and type(opts.view) == "table" and opts.view or nil
 
     self:_finish_loop_stream(false)
     self:_seal_stream_text()
@@ -4937,33 +4937,195 @@ function History:add_loop_event(event)
             self._startup_block_line_count = 0
         end
 
-        local icon, hl_group = loop_event_style(event.severity, event.kind)
-        local prefix = icon .. " "
-        local prefix_w = vim.fn.strdisplaywidth(prefix)
-        local body_w = math.max(1, self:_history_width() - 2 - prefix_w - 1)
-        local chunks = Text.wrap(message, body_w)
-        local lines = {} ---@type string[]
-        local indent = string.rep(" ", prefix_w)
-        for i, chunk in ipairs(chunks) do
-            lines[#lines + 1] = (i == 1) and (prefix .. chunk) or (indent .. chunk)
-        end
-        local start = self:_append_lines(lines)
-        for i, line in ipairs(lines) do
-            local row = start + i - 1
-            vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {
-                end_col = #line,
-                hl_group = hl_group,
-            })
-            if event.severity == "error" then
-                vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {
-                    virt_text = { { "▌ ", "PiErrorRail" } },
-                    virt_text_pos = "inline",
-                    hl_mode = "replace",
-                })
-            end
-        end
+        self:_render_loop_card(event, view)
         self:_maybe_scroll()
     end)
+end
+
+--- Wall-clock milliseconds, matching `pi.loop`'s default clock.
+---@return integer
+local function wall_ms()
+    local uv = vim.uv or vim.loop
+    if type(uv.gettimeofday) == "function" then
+        local ok, sec, usec = pcall(uv.gettimeofday)
+        if ok and type(sec) == "number" and type(usec) == "number" then
+            return math.floor(sec * 1000 + usec / 1000)
+        end
+    end
+    return math.floor(os.time() * 1000)
+end
+
+--- Build the card rows for one loop from its view (or the safe-degrade
+--- fallback when no projection data exists) and place/update the card.
+---@param event table
+---@param view pi.LoopView? nil falls back to the event's lifecycle data
+---@param expanded? boolean
+---@return table|nil card Updated card record, or nil when rendering failed
+function History:_render_loop_card(event, view, expanded)
+    local loop_id = type(event) == "table" and type(event.loop_id) == "string" and event.loop_id or ""
+    if loop_id == "" then
+        return nil
+    end
+    local ok_card, LoopCard = pcall(require, "pi.ui.loop_card")
+    if not ok_card or type(LoopCard) ~= "table" or type(LoopCard.render) ~= "function" then
+        return nil
+    end
+    self._loop_cards = self._loop_cards or {}
+    local card = self._loop_cards[loop_id]
+    if expanded == nil and card then
+        expanded = card.expanded == true
+    end
+    local ok_rows, rows = pcall(LoopCard.render, view, {
+        now = wall_ms(),
+        width = self:_history_width() - 2,
+        expanded = expanded == true,
+        event = event,
+    })
+    if not ok_rows or type(rows) ~= "table" or #rows == 0 then
+        return nil
+    end
+    local lines = {}
+    for i, row in ipairs(rows) do
+        lines[i] = row.text
+    end
+    local signature = table.concat(lines, "\n")
+    if card and card.signature == signature then
+        card.expanded = expanded == true
+        return card
+    end
+    local ok_apply, applied = pcall(self._apply_loop_card, self, card, lines, rows, signature, expanded == true)
+    if not ok_apply or type(applied) ~= "table" then
+        return nil
+    end
+    applied.view = type(view) == "table" and view or nil
+    self._loop_cards[loop_id] = applied
+    return applied
+end
+
+--- Place one loop card in the buffer: replace the anchored rows in place
+--- when the card exists, otherwise append it at the buffer end. The anchor
+--- extmark (right-gravity off) travels with content inserted at its row, and
+--- the first-line check drops anchors that no longer sit on their card.
+--- Other content and extmarks are untouched; a cursor below the card keeps
+--- its row when the card grows or shrinks.
+---@param card table? Existing card record (nil on the first render)
+---@param lines string[]
+---@param rows pi.LoopCardRow[]
+---@param signature string Content signature of `lines`
+---@param expanded boolean Expanded state persisted on the card
+---@return table card
+function History:_apply_loop_card(card, lines, rows, signature, expanded)
+    local start = nil
+    if card and card.mark and card.count then
+        local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, card.mark, {})
+        local row = type(pos) == "table" and pos[1] or nil
+        if row then
+            local existing = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1]
+            if existing == card.first_line then
+                start = row
+            end
+        end
+    end
+    local win, cursor = self._win, nil
+    if win and vim.api.nvim_win_is_valid(win) then
+        local ok_b, wbuf = pcall(vim.api.nvim_win_get_buf, win)
+        if ok_b and wbuf == self._buf then
+            local ok_c, c = pcall(vim.api.nvim_win_get_cursor, win)
+            if ok_c and type(c) == "table" then
+                cursor = c
+            end
+        else
+            win = nil
+        end
+    else
+        win = nil
+    end
+    local marks = {}
+    if start and card then
+        self:_with_pending_stripped(function()
+            for _, m in ipairs(card.marks or {}) do
+                pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, m)
+            end
+            vim.api.nvim_buf_set_lines(self._buf, start, start + card.count, false, lines)
+        end)
+        if win and cursor and cursor[1] - 1 >= start + card.count then
+            local delta = #lines - card.count
+            if delta ~= 0 then
+                pcall(vim.api.nvim_win_set_cursor, win, { cursor[1] + delta, cursor[2] })
+            end
+        end
+    else
+        start = self:_append_lines(lines)
+    end
+    self:_with_modifiable(function()
+        for i, row in ipairs(rows) do
+            local line_row = start + i - 1
+            for _, span in ipairs(row.spans or {}) do
+                local id = vim.api.nvim_buf_set_extmark(self._buf, ns, line_row, span[1], {
+                    end_col = span[2],
+                    hl_group = span[3],
+                })
+                marks[#marks + 1] = id
+            end
+        end
+    end)
+    local anchor = card and card.mark or nil
+    if not anchor then
+        anchor = vim.api.nvim_buf_set_extmark(self._buf, ns, start, 0, { right_gravity = false })
+    end
+    return {
+        mark = anchor,
+        count = #lines,
+        marks = marks,
+        first_line = lines[1],
+        signature = signature,
+        expanded = expanded == true,
+    }
+end
+
+--- Loop id of the card covering buffer row `row` (0-based), or nil.
+---@param row integer?
+---@return string|nil
+function History:loop_card_loop_id_at(row)
+    if type(row) ~= "number" or type(self._loop_cards) ~= "table" or not self._buf then
+        return nil
+    end
+    for loop_id, card in pairs(self._loop_cards) do
+        if type(card) == "table" and card.mark and card.count then
+            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, card.mark, {})
+            local start = type(pos) == "table" and pos[1] or nil
+            if start and row >= start and row < start + card.count then
+                return loop_id
+            end
+        end
+    end
+    return nil
+end
+
+--- Expand or collapse the card of `loop_id` in place, keeping its position
+--- and expanded state. `view` refreshes the card data (fresh projection);
+--- nil falls back to the card's last rendered data.
+---@param loop_id string
+---@param view? pi.LoopView
+---@return boolean toggled, boolean? expanded
+function History:toggle_loop_card(loop_id, view)
+    if type(loop_id) ~= "string" or loop_id == "" or type(self._loop_cards) ~= "table" then
+        return false, nil
+    end
+    local card = self._loop_cards[loop_id]
+    if type(card) ~= "table" then
+        return false, nil
+    end
+    local expanded = card.expanded ~= true
+    local event = { loop_id = loop_id }
+    if type(view) ~= "table" then
+        view = card.view
+    end
+    local ok, applied = pcall(self._render_loop_card, self, event, view, expanded)
+    if not ok or type(applied) ~= "table" then
+        return false, nil
+    end
+    return true, expanded
 end
 
 ---@param error_message string
@@ -8419,6 +8581,7 @@ function History:clear()
     self._user_blocks = {}
     self._entries = {}
     self._loop_event_seen = {}
+    self._loop_cards = {}
     vim.api.nvim_buf_clear_namespace(self._buf, ns, 0, -1)
     vim.api.nvim_buf_clear_namespace(self._buf, align_ns, 0, -1)
     vim.api.nvim_buf_clear_namespace(self._buf, turn_ns, 0, -1)

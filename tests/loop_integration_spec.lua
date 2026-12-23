@@ -1594,7 +1594,7 @@ describe("loop integration", function()
             local cmd_snap = assert(Loop.status(current_session, cmd_loop.id))
             assert.are.equal("child-cmd", cmd_snap.round_session_id)
             assert.are.equal("running", cmd_snap.round_status)
-            assert.is_truthy(notices[#notices]:find("child-cmd", 1, true))
+            assert.is_truthy(notices[#notices]:find("Round #1 started", 1, true))
 
             current_session = make_context_session()
             vim.cmd("PiLoop start context=reuse 5m cmd reuse check")

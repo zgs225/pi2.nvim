@@ -82,6 +82,67 @@ describe("loop event cards", function()
     local saved_render, saved_align, saved_assistant_render
     local h
     local win
+    local View = require("pi.loop_view")
+
+    local function wall_ms()
+        local uv = vim.uv or vim.loop
+        local sec, usec = uv.gettimeofday()
+        return math.floor(sec * 1000 + usec / 1000)
+    end
+
+    ---@param overrides table?
+    ---@return pi.LoopView
+    local function view(overrides)
+        local now = wall_ms()
+        local input = {
+            live = true,
+            loop = {
+                id = "abcd1234",
+                title = "Loop alpha",
+                prompt = "/loop 5m run the checks",
+                context = "fresh",
+                state = "running",
+                iterations = 1,
+                max_iterations = 3,
+                round_status = "running",
+                last_started_at = now - 60000,
+                consecutive_failures = 0,
+            },
+            rounds = {},
+            now = now,
+        }
+        for k, v in pairs(overrides or {}) do
+            if k == "loop" then
+                for lk, lv in pairs(v) do
+                    input.loop[lk] = lv
+                end
+            else
+                input[k] = v
+            end
+        end
+        return View.build(input, { now = now })
+    end
+
+    local function all_groups()
+        local out = {} ---@type table<string, boolean>
+        for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(h:buf(), h:ns(), 0, -1, { details = true })) do
+            local hl = type(mark[4]) == "table" and mark[4].hl_group or nil
+            if type(hl) == "string" then
+                out[hl] = true
+            end
+        end
+        return out
+    end
+
+    local function count_of(needle)
+        local n = 0
+        for _, line in ipairs(lines_of(h)) do
+            if line:find(needle, 1, true) then
+                n = n + 1
+            end
+        end
+        return n
+    end
 
     before_each(function()
         saved_render = Config.options.render
@@ -110,37 +171,43 @@ describe("loop event cards", function()
         isolate_env.check(iso)
     end)
 
-    it("renders each severity with its new highlight group and no compaction hint", function()
-        local cases = {
-            { severity = "info", kind = "started", hl = "PiLoopEventStarted", message = "loop alpha started" },
-            {
-                severity = "ok",
-                kind = "round_finished",
-                hl = "PiLoopEventFinished",
-                message = "loop alpha round finished",
-            },
-            { severity = "warn", kind = "round_aborted", hl = "PiLoopEventAborted", message = "loop alpha aborted" },
-            { severity = "warn", kind = "stopped", hl = "PiLoopEventStopped", message = "loop alpha stopped" },
-            { severity = "error", kind = "round_failed", hl = "PiLoopEventFailed", message = "loop alpha failed" },
-        }
-        for _, c in ipairs(cases) do
-            h:add_loop_event({ at = 1, loop_id = "abcd1234", kind = c.kind, severity = c.severity, message = c.message })
-        end
+    it("renders one card per loop with the fixed card highlight groups", function()
+        h:add_loop_event({
+            at = 1,
+            loop_id = "abcd1234",
+            kind = "started",
+            severity = "info",
+            message = "Loop alpha started",
+        }, { view = view() })
+        h:add_loop_event({
+            at = 2,
+            loop_id = "abcd1234",
+            kind = "round_failed",
+            severity = "error",
+            message = "Loop alpha · Round #1 failed after 5s: boom",
+        }, {
+            view = view({
+                loop = { iterations = 1, round_status = "failed" },
+                rounds = {
+                    { loop_id = "abcd1234", iteration = 1, status = "failed", duration_ms = 5000, error = "boom" },
+                },
+            }),
+        })
         pump(120)
 
-        for _, c in ipairs(cases) do
-            local row = row_with(h, c.message)
-            assert.is_not_nil(row, "missing event row: " .. c.message)
-            local groups, rail = marks_at(h, row)
-            assert.is_true(has_group(groups, c.hl), "expected " .. c.hl .. " on " .. c.message)
-            if c.severity == "error" then
-                assert.is_true(rail, "error event should carry the error rail")
-            end
-        end
-        assert.is_falsy(all_groups(h).PiCompactionHint, "loop events must not reuse PiCompactionHint")
+        assert.are.equal(1, count_of("Loop alpha"), "one card, never a new line per event")
+        local groups = all_groups(h)
+        assert.is_true(groups.PiLoopCardTitle or false, "title group")
+        assert.is_true(groups.PiLoopCardMeta or false, "meta group")
+        assert.is_true(groups.PiLoopCardError or false, "error group")
+        assert.is_true(groups.PiLoopCardMuted or false, "muted hint group")
+        assert.is_falsy(groups.PiLoopEventStarted, "old flat event groups are gone")
+        assert.is_falsy(groups.PiCompactionHint, "loop cards must not reuse PiCompactionHint")
+        assert.is_nil(text_of(h):find("abcd1234", 1, true), "no bare loop id on the card")
+        assert.is_nil(text_of(h):find("/loop", 1, true), "full prompt is not repeated")
     end)
 
-    it("hard-wraps a long message to the history width with aligned continuation lines", function()
+    it("hard-wraps a long result summary to the history width with aligned continuation lines", function()
         win = vim.api.nvim_open_win(h:buf(), false, {
             relative = "editor",
             row = 0,
@@ -150,82 +217,103 @@ describe("loop event cards", function()
             style = "minimal",
         })
         h:set_win(win)
-        local message = string.rep("loop event detail ", 30):gsub("%s+$", "")
-        h:add_loop_event({ at = 1, loop_id = "abcd1234", kind = "started", severity = "info", message = message })
+        local detail = string.rep("headline words ", 20)
+        h:add_loop_event({
+            at = 1,
+            loop_id = "abcd1234",
+            kind = "round_finished",
+            severity = "ok",
+            message = "a long round finished",
+        }, {
+            view = view({
+                rounds = {
+                    {
+                        loop_id = "abcd1234",
+                        iteration = 1,
+                        status = "completed",
+                        duration_ms = 3000,
+                        headline = detail,
+                    },
+                },
+            }),
+        })
         pump()
 
         local lines = lines_of(h)
-        assert.is_true(#lines > 1, "long loop event should wrap to multiple rows")
-        local width = h:_history_width()
-        for _, line in ipairs(lines) do
-            assert.is_true(vim.fn.strdisplaywidth(line) <= width, "line exceeds history width: " .. line)
-        end
-        assert.is_truthy(lines[1]:find("↻ ", 1, true) == 1)
-        for i = 2, #lines do
-            assert.is_truthy(lines[i]:sub(1, 2) == "  ", "continuation line must stay indented")
+        assert.is_true(#lines > 2, "long summary should wrap to multiple rows")
+        local width = h:_history_width() - 2
+        for i, line in ipairs(lines) do
+            assert.is_true(vim.fn.strdisplaywidth(line) <= width, "line exceeds width: " .. line)
+            if i >= 2 then
+                assert.is_true(line:sub(1, 2) == "  ", "card rows stay indented (row " .. i .. ")")
+            end
         end
     end)
 
-    it("does not duplicate the same message and stays UI-only", function()
+    it("does not duplicate the same event and keeps one card per loop for equal prompts", function()
         h:add_user_message("hello there", nil)
         pump()
-        local before = #h._entries
         local event = {
             at = 1,
             loop_id = "abcd1234",
             kind = "started",
             severity = "info",
-            message = "unique loop event one",
+            message = "same loop event",
         }
-        h:add_loop_event(event)
-        h:add_loop_event(event)
+        h:add_loop_event(event, { view = view() })
+        h:add_loop_event(event, { view = view() })
+        local other = vim.deepcopy(event)
+        other.loop_id = "ef567890"
+        h:add_loop_event(other, {
+            view = view({ loop = { id = "ef567890", title = "Loop beta" } }),
+        })
         pump(120)
 
-        local occurrences = 0
-        for _, line in ipairs(lines_of(h)) do
-            if line:find(event.message, 1, true) then
-                occurrences = occurrences + 1
-            end
-        end
-        assert.are.equal(1, occurrences)
-        assert.are.equal(before, #h._entries)
+        assert.are.equal(1, count_of("Loop alpha"), "same loop event renders one card")
+        assert.are.equal(1, count_of("Loop beta"), "a second loop with the same prompt/message keeps its own card")
         for _, entry in ipairs(h._entries) do
-            assert.is_nil((entry.text or ""):find(event.message, 1, true))
-        end
-        local row = row_with(h, event.message)
-        assert.is_not_nil(row)
-        local target = h:copy_target_at(row)
-        if target then
-            assert.is_nil((target.text or ""):find(event.message, 1, true))
+            assert.is_nil((entry.text or ""):find("Loop alpha", 1, true))
         end
     end)
 
     it("clears the loading placeholder and welcome startup header on empty history", function()
         h:show_loading_placeholder({ { { "Hi! Ask me anything", "PiWelcome" } } })
         assert.is_false(h:has_conversation_content())
-        h:add_loop_event({ at = 1, loop_id = "abcd1234", kind = "started", severity = "info", message = "first event" })
+        h:add_loop_event({
+            at = 1,
+            loop_id = "abcd1234",
+            kind = "started",
+            severity = "info",
+            message = "first event",
+        }, { view = view() })
         pump()
         assert.is_true(h:has_conversation_content())
         assert.is_nil(h._placeholder_extmark)
         assert.is_nil(h._placeholder_mode)
         assert.is_nil(text_of(h):find("Hi! Ask me anything", 1, true))
-        assert.is_not_nil(row_with(h, "first event"))
+        assert.is_not_nil(row_with(h, "Loop alpha"))
 
         h:clear()
         h:show_loading_startup()
         assert.is_truthy(text_of(h):find("Hi! Ask me anything", 1, true))
-        h:add_loop_event({ at = 2, loop_id = "abcd1234", kind = "started", severity = "info", message = "second event" })
+        h:add_loop_event({
+            at = 2,
+            loop_id = "abcd1234",
+            kind = "started",
+            severity = "info",
+            message = "second event",
+        }, { view = view({ loop = { title = "Loop second" } }) })
         pump()
         assert.is_nil(text_of(h):find("Hi! Ask me anything", 1, true))
-        assert.are.same({ "↻ second event" }, lines_of(h))
+        assert.is_not_nil(row_with(h, "Loop second"))
     end)
 
     it("binds gL on the chat history buffer and opens the loop console", function()
-        local calls = 0
+        local calls = {}
         local saved_console = package.loaded["pi.ui.loop_console"]
         package.loaded["pi.ui.loop_console"] = {
-            open = function()
-                calls = calls + 1
+            open = function(target, opts)
+                calls[#calls + 1] = { target = target, opts = opts }
             end,
         }
         local chat = Chat.new(TAB, "side", {
@@ -250,7 +338,8 @@ describe("loop event cards", function()
 
             vim.api.nvim_feedkeys("gL", "x", false)
             pump(80)
-            assert.are.equal(1, calls)
+            assert.are.equal(1, #calls)
+            assert.is_nil(calls[1].opts, "off a card gL opens the console without a loop target")
         end)
         package.loaded["pi.ui.loop_console"] = saved_console
         pcall(vim.api.nvim_buf_delete, chat._history:buf(), { force = true })
