@@ -252,7 +252,10 @@ Start-loop hint) and the key hint use `PiLoopFormHint`, live validation errors u
 warnings use `PiWarning`, and a valid form shows a one-line `PiLoopFormSummary` of what will start.
 Validation runs the same option validator as the CLI while editing, so invalid combinations are
 visible before submitting; a rejected submit keeps the form open with the error, and a successful
-submit closes it.
+submit closes it. The float's width is decided when the form opens from all field hints and the
+summary, so moving between rows with `j`/`k` never changes the width or horizontal position; a
+long value or error can grow it up to `dialog.max_width`, and it only grows while the form stays
+open.
 
 | Key | Action |
 | --- | --- |

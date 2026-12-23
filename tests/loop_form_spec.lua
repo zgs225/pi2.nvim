@@ -698,4 +698,102 @@ describe("loop form float", function()
             Highlights.LOOP_FORM_WINHIGHLIGHT
         )
     end)
+
+    it("keeps the float width and column fixed while the selection moves", function()
+        assert.is_true(LoopForm.open({ session = {} }))
+        local win = vim.api.nvim_get_current_win()
+        local cfg = vim.api.nvim_win_get_config(win)
+        local width, col = cfg.width, cfg.col
+        local moves = vim.api.nvim_buf_line_count(0) - 1
+        for _ = 1, moves do
+            press("j")
+            local next_cfg = vim.api.nvim_win_get_config(win)
+            assert.equals(width, next_cfg.width)
+            assert.equals(col, next_cfg.col)
+            assert.equals(width, vim.api.nvim_win_get_width(0))
+        end
+        for _ = 1, moves do
+            press("k")
+            local next_cfg = vim.api.nvim_win_get_config(win)
+            assert.equals(width, next_cfg.width)
+            assert.equals(col, next_cfg.col)
+            assert.equals(width, vim.api.nvim_win_get_width(0))
+        end
+    end)
+
+    it("shows every hint in full at the default width", function()
+        assert.is_true(LoopForm.open({ session = {} }))
+        assert.is_nil(body():find("…", 1, true))
+        local moves = vim.api.nvim_buf_line_count(0) - 1
+        for _ = 1, moves do
+            press("j")
+            assert.is_nil(body():find("…", 1, true))
+        end
+        for _ = 1, moves do
+            press("k")
+            assert.is_nil(body():find("…", 1, true))
+        end
+    end)
+
+    it("clamps the width to dialog.max_width and keeps every row inside it", function()
+        Config.setup({ dialog = { max_width = 0.3 } })
+        local cap = math.max(20, math.floor(vim.o.columns * 0.3))
+        assert.is_true(LoopForm.open({ session = {} }))
+        local win = vim.api.nvim_get_current_win()
+        local cfg = vim.api.nvim_win_get_config(win)
+        assert.equals(cap, cfg.width)
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            assert.is_true(vim.fn.strdisplaywidth(line) <= cap, line)
+        end
+        local width, col = cfg.width, cfg.col
+        for _ = 1, vim.api.nvim_buf_line_count(0) - 1 do
+            press("j")
+            local next_cfg = vim.api.nvim_win_get_config(win)
+            assert.equals(width, next_cfg.width)
+            assert.equals(col, next_cfg.col)
+        end
+    end)
+
+    it("grows once for an error that needs more room and never shrinks back", function()
+        assert.is_true(LoopForm.open({ session = {} }))
+        local win = vim.api.nvim_get_current_win()
+        local w0 = vim.api.nvim_win_get_config(win).width
+
+        stub_loop({
+            validate_start_opts = function(opts)
+                calls.validated[#calls.validated + 1] = opts
+                return nil, string.rep("long error detail ", 6)
+            end,
+        })
+        press("j")
+        local grown = vim.api.nvim_win_get_config(win).width
+        assert.equals(math.max(20, math.floor(vim.o.columns * 0.8)), grown)
+        assert.is_true(grown >= w0)
+
+        stub_loop()
+        press("j")
+        assert.equals(grown, vim.api.nvim_win_get_config(win).width)
+
+        press("q")
+        assert.equals(0, #floats())
+        assert.is_true(LoopForm.open({ session = {} }))
+        assert.equals(w0, vim.api.nvim_win_get_config(vim.api.nvim_get_current_win()).width)
+    end)
+
+    it("re-measures the width on VimResized", function()
+        assert.is_true(LoopForm.open({ session = {} }))
+        local win = vim.api.nvim_get_current_win()
+        local w0 = vim.api.nvim_win_get_config(win).width
+        Config.setup({ dialog = { max_width = 0.4 } })
+        vim.cmd("doautocmd VimResized")
+        local expected = math.max(20, math.floor(vim.o.columns * 0.4))
+        local cfg = vim.api.nvim_win_get_config(win)
+        assert.equals(expected, cfg.width)
+        assert.equals(math.max(0, math.floor((vim.o.columns - expected) / 2)), cfg.col)
+        assert.is_true(w0 > 0)
+        press("j")
+        local after = vim.api.nvim_win_get_config(win)
+        assert.equals(expected, after.width)
+        assert.equals(cfg.col, after.col)
+    end)
 end)
