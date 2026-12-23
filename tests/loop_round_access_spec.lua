@@ -339,7 +339,7 @@ describe("loop round access safety", function()
         assert.are.equal(id, Viewer.viewed_child_id())
         local win = Viewer._win()
         local cfg = vim.api.nvim_win_get_config(win)
-        assert.are.equal(" Viewer Round ", cfg.title[1][1])
+        assert.are.equal(" read-only · Viewer Round · R1 ", cfg.title[1][1])
 
         pump(100)
         local buf = Viewer._history():buf()
@@ -427,7 +427,7 @@ describe("loop round access safety", function()
 
         local win = Viewer._win()
         local cfg = vim.api.nvim_win_get_config(win)
-        assert.are.equal(" Deploy watch · R4 ", cfg.title[1][1])
+        assert.are.equal(" read-only · Deploy watch · R4 ", cfg.title[1][1])
         local status = Viewer._status()
         assert.are.equal("claude-loop", status.model_id)
         assert.are.equal("anthropic", status.model_provider)
@@ -466,7 +466,7 @@ describe("loop round access safety", function()
         assert.is_true(Viewer.is_open())
         assert.are.equal("round-compat-2", Viewer.viewed_child_id())
         local cfg = vim.api.nvim_win_get_config(Viewer._win())
-        assert.are.equal(" loop loop-xyz · R2 ", cfg.title[1][1])
+        assert.are.equal(" read-only · loop loop-xyz · R2 ", cfg.title[1][1])
 
         pump(100)
         local buf = Viewer._history():buf()
@@ -497,7 +497,7 @@ describe("loop round access safety", function()
         Viewer.open_round(round)
         assert.is_true(Viewer.is_open())
         local cfg = vim.api.nvim_win_get_config(Viewer._win())
-        assert.are.equal(" Manifest Round ", cfg.title[1][1])
+        assert.are.equal(" read-only · Manifest Round · R8 ", cfg.title[1][1])
         pump(100)
         local buf = Viewer._history():buf()
         local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
@@ -505,6 +505,110 @@ describe("loop round access safety", function()
         assert.is_nil(text:find("round transcript text", 1, true))
         assert.is_nil(text:find("Descriptor Title", 1, true))
         Viewer.close()
+    end)
+
+    it("opens a projected LoopViewRound descriptor read-only with metadata and safe keys", function()
+        local file = tmp_root .. "/projected-round.jsonl"
+        write_transcript(file, "projected projected round answer")
+        assert.is_nil(Manifest.load(workspace)["round-proj-7"])
+
+        local round = {
+            loop_id = "loop-proj",
+            iteration = 7,
+            title = "Nightly check",
+            status = "completed",
+            status_label = "finished",
+            session_id = "round-proj-7",
+            session_file = file,
+            workspace = workspace,
+            model = "anthropic/claude-loop",
+            thinking_level = "high",
+            can_open = true,
+            duration_ms = 12000,
+        }
+
+        local switched, revived, spawned = 0, 0, 0
+        local infos = {}
+        Subsessions.switch_to = function()
+            switched = switched + 1
+        end
+        Subsessions.revive = function()
+            revived = revived + 1
+        end
+        Sessions.create_detached = function()
+            spawned = spawned + 1
+            return nil
+        end
+        Notify.info = function(msg)
+            infos[#infos + 1] = msg
+        end
+
+        Viewer.open_round(round)
+        assert.is_true(Viewer.is_open())
+        assert.are.equal("round-proj-7", Viewer.viewed_child_id())
+        local cfg = vim.api.nvim_win_get_config(Viewer._win())
+        assert.are.equal(" read-only · Nightly check · R7 ", cfg.title[1][1])
+        local status = Viewer._status()
+        assert.is_true(status.read_only)
+        assert.are.equal(7, status.round_iteration)
+        assert.are.equal("loop-proj", status.loop_id)
+        assert.are.equal("anthropic/claude-loop", status.model_id)
+        assert.are.equal("high", status.thinking_level)
+        local footer = ""
+        for _, chunk in ipairs(cfg.footer or {}) do
+            footer = footer .. chunk[1]
+        end
+        assert.is_truthy(footer:find("anthropic/claude-loop", 1, true), footer)
+        assert.is_truthy(footer:find("high", 1, true), footer)
+
+        pump(100)
+        local buf = Viewer._history():buf()
+        local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+        assert.is_truthy(text:find("projected projected round answer", 1, true))
+
+        press_cr(buf)
+        pump(20)
+        assert.are.equal(0, switched)
+        assert.are.equal(0, revived)
+        assert.are.equal(0, spawned)
+        assert.is_true(Viewer.is_open())
+        assert.is_truthy(infos[1]:find("read-only", 1, true))
+
+        -- A minimal descriptor with no config fields omits the footer rather
+        -- than rendering empty/double separators, and closing only closes.
+        local bare_file = tmp_root .. "/bare-round.jsonl"
+        write_transcript(bare_file, "bare round answer")
+        Viewer.close()
+        Viewer.open_round({
+            loop_id = "loop-bare",
+            iteration = 3,
+            title = "Bare task",
+            session_id = "round-bare-3",
+            session_file = bare_file,
+            workspace = workspace,
+        })
+        assert.is_true(Viewer.is_open())
+        local bare_cfg = vim.api.nvim_win_get_config(Viewer._win())
+        assert.are.equal(" read-only · Bare task · R3 ", bare_cfg.title[1][1])
+        assert.is_nil(bare_cfg.footer)
+        local bare_status = Viewer._status()
+        assert.is_nil(bare_status.model_id)
+        assert.is_nil(bare_status.thinking_level)
+        assert.is_true(bare_status.read_only)
+        local bare_buf = Viewer._history():buf()
+        local q_callback
+        for _, map in ipairs(vim.api.nvim_buf_get_keymap(bare_buf, "n")) do
+            if map.lhs == "q" then
+                q_callback = map.callback
+                break
+            end
+        end
+        assert.is_function(q_callback)
+        q_callback()
+        assert.is_false(Viewer.is_open())
+        assert.are.equal(0, switched)
+        assert.are.equal(0, revived)
+        assert.are.equal(0, spawned)
     end)
 
     it("opens opts.session_file when no manifest row exists", function()

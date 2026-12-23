@@ -422,6 +422,8 @@ describe("loop group rows in the sessions list", function()
                 iterations = 5,
                 round_status = "running",
                 created_at = 1,
+                round_session_id = "round-a-5",
+                round_session_file = "/tmp/round-a-5.jsonl",
             },
         }
         SessionList.on_session_info_changed(wrapped, "Parent task")
@@ -429,16 +431,30 @@ describe("loop group rows in the sessions list", function()
         assert.is_truthy(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("Parent task", 1, true))
         vim.api.nvim_win_set_cursor(0, { 2, 0 })
 
-        for _, key in ipairs({ "<CR>", "o", "a", "i" }) do
+        for _, key in ipairs({ "<CR>", "a", "i" }) do
             local handler = vim.fn.maparg(key, "n", false, true).callback
             assert.is_function(handler)
             local ok, err = pcall(handler)
             assert.is_true(ok, tostring(err))
         end
-        assert.are.equal(4, #console_calls)
+        assert.are.equal(3, #console_calls)
         for _, call in ipairs(console_calls) do
             assert.are.equal(wrapped, call.session)
             assert.are.equal("loop-a", call.opts.loop_id)
+        end
+        -- o / p preview the current/latest round read-only instead of leaving
+        -- the list; neither never touches sub-session switch/revive.
+        for _, key in ipairs({ "o", "p" }) do
+            local handler = vim.fn.maparg(key, "n", false, true).callback
+            assert.is_function(handler)
+            local ok, err = pcall(handler)
+            assert.is_true(ok, tostring(err))
+        end
+        assert.are.equal(2, #viewer_calls.open_round)
+        assert.are.equal(0, #viewer_calls.open)
+        for _, call in ipairs(viewer_calls.open_round) do
+            assert.are.equal("round-a-5", call.round.round_session_id)
+            assert.are.equal("/tmp/round-a-5.jsonl", call.round.round_session_file)
         end
         assert.are.equal(0, subsessions_calls.switch_to)
         assert.are.equal(0, subsessions_calls.revive)
@@ -537,6 +553,181 @@ describe("loop group rows in the sessions list", function()
         assert.are.equal(0, #viewer_calls.open_round)
         assert.is_truthy(#notify_calls.info > 0)
         assert.is_truthy(notify_calls.info[#notify_calls.info]:find("No round transcript", 1, true))
+    end)
+
+    it("renders projected R/M rows, summary priority, 42-column fit and no ghost running", function()
+        local tab = vim.api.nvim_get_current_tabpage()
+        wrapped.tab = tab
+        children_by_lineage["parent-1"] = {
+            manifest_entry({
+                _id = "round-1",
+                kind = "loop_round",
+                loop_id = "loop-a",
+                iteration = 2,
+                name = "loop_round",
+            }),
+        }
+        loop_state.active = {
+            {
+                id = "loop-a",
+                title = "Deploy watch",
+                state = "running",
+                iterations = 2,
+                max_iterations = 7,
+                round_status = "running",
+                created_at = 1,
+                round_session_id = "round-a-2",
+                round_session_file = "/tmp/round-a-2.jsonl",
+                workspace = workspace,
+                model = "anthropic/claude-loop",
+                thinking_level = "high",
+            },
+        }
+        local rows = build_rows()
+        local active = find_row(rows, function(row)
+            return row.loop_group
+        end)
+        assert.is_not_nil(active)
+        assert.are.equal(7, active.loop_max_iterations)
+        assert.are.equal("running", active.loop_round_status)
+        local line, chunks = SessionList.format_line(active, 0)
+        assert.is_truthy(line:find("Deploy watch", 1, true), line)
+        assert.is_truthy(line:find("R2/7 running", 1, true), line)
+        assert.is_nil(line:find("loop-a", 1, true), line)
+        local allowed = {
+            PiLoopCardTitle = true,
+            PiLoopCardMeta = true,
+            PiLoopCardResult = true,
+            PiLoopCardError = true,
+            PiLoopCardWarn = true,
+            PiLoopCardMuted = true,
+            PiLoopRoundRunning = true,
+            PiLoopRoundSuccess = true,
+            PiLoopRoundFailed = true,
+            PiLoopRoundAborted = true,
+            PiLoopRoundInterrupted = true,
+        }
+        for _, chunk in ipairs(chunks) do
+            assert.is_true(allowed[chunk[3]] == true, "unexpected highlight " .. tostring(chunk[3]))
+        end
+        local narrow, narrow_chunks = SessionList.format_line(active, 0, 42)
+        assert.is_true(vim.fn.strdisplaywidth(narrow) <= 42)
+        assert.is_truthy(narrow:find("Deploy watch", 1, true), narrow)
+        assert.is_table(narrow_chunks)
+
+        -- History-only closed loop with a stale `running` ledger round must be
+        -- projected as not running.
+        loop_state.active = {}
+        loop_state.history = {
+            loops = {
+                old = {
+                    id = "old",
+                    title = "Old task",
+                    max_iterations = 5,
+                    closed_at = 500,
+                    close_reason = "finished",
+                },
+            },
+            rounds = {
+                old = {
+                    {
+                        loop_id = "old",
+                        iteration = 3,
+                        status = "running",
+                        title = "Old task",
+                        headline = "All green",
+                        excerpt = "ignored excerpt",
+                        round_session_file = "/tmp/old-3.jsonl",
+                    },
+                },
+            },
+            events = {},
+        }
+        local closed_rows = build_rows()
+        local closed = find_row(closed_rows, function(row)
+            return row.loop_group and row.loop_id == "old"
+        end)
+        assert.is_not_nil(closed)
+        assert.is_true(closed.loop_closed)
+        assert.are.not_equal("busy", closed.status)
+        assert.are.not_equal("running", closed.loop_round_status)
+        local closed_line = SessionList.format_line(closed, 0)
+        assert.is_truthy(closed_line:find("Old task", 1, true), closed_line)
+        assert.is_truthy(closed_line:find("R3/5 finished", 1, true), closed_line)
+        assert.is_nil(closed_line:find("running", 1, true), closed_line)
+        -- Existing round summary wins (headline over excerpt) when present.
+        assert.is_truthy(closed_line:find("All green", 1, true), closed_line)
+        assert.is_nil(closed_line:find("ignored excerpt", 1, true), closed_line)
+    end)
+
+    it("previews a loop row through the projected current/latest round descriptor", function()
+        children_by_lineage["parent-1"] = {
+            manifest_entry({
+                _id = "round-1",
+                kind = "loop_round",
+                loop_id = "loop-a",
+                iteration = 6,
+                name = "loop_round",
+            }),
+        }
+        loop_state.active = {
+            {
+                id = "loop-a",
+                title = "Deploy watch",
+                state = "running",
+                iterations = 6,
+                max_iterations = 9,
+                round_status = "running",
+                created_at = 1,
+                workspace = workspace,
+                model = "anthropic/claude-loop",
+                thinking_level = "high",
+            },
+        }
+        package.loaded["pi.loop"].view = function()
+            return {
+                loop_id = "loop-a",
+                current_round = {
+                    loop_id = "loop-a",
+                    iteration = 6,
+                    title = "Deploy watch",
+                    status = "running",
+                    session_id = "round-a-6",
+                    session_file = "/tmp/round-a-6.jsonl",
+                    workspace = workspace,
+                    model = "anthropic/claude-loop",
+                    thinking_level = "high",
+                },
+                latest_round = {
+                    loop_id = "loop-a",
+                    iteration = 5,
+                    title = "Deploy watch",
+                    status = "completed",
+                    session_id = "round-a-5",
+                    session_file = "/tmp/round-a-5.jsonl",
+                },
+            }
+        end
+        SessionList.on_session_info_changed(wrapped, "Parent task")
+        SessionList.open()
+        vim.api.nvim_win_set_cursor(0, { 2, 0 })
+        local ok_o = pcall(vim.fn.maparg("o", "n", false, true).callback)
+        local ok_p = pcall(vim.fn.maparg("p", "n", false, true).callback)
+        assert.is_true(ok_o)
+        assert.is_true(ok_p)
+        assert.are.equal(2, #viewer_calls.open_round)
+        for _, call in ipairs(viewer_calls.open_round) do
+            assert.are.equal("loop-a", call.round.loop_id)
+            assert.are.equal(6, call.round.iteration)
+            assert.are.equal("Deploy watch", call.round.title)
+            assert.are.equal("round-a-6", call.round.session_id)
+            assert.are.equal("/tmp/round-a-6.jsonl", call.round.session_file)
+            assert.are.equal(workspace, call.round.workspace)
+            assert.are.equal("anthropic/claude-loop", call.round.model)
+            assert.are.equal("high", call.round.thinking_level)
+        end
+        assert.are.equal(0, subsessions_calls.switch_to)
+        assert.are.equal(0, subsessions_calls.revive)
     end)
 
     it("leaves sessions without loops unchanged and degrades when pi.loop is missing", function()

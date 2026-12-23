@@ -388,84 +388,191 @@ function builtin.queue(state)
     return tostring(state.queue_count), "PiPendingQueueLabel"
 end
 
---- Timed-loop summary: `↻ 2 active · running`, `↻ 2 active · 1 paused`,
---- or `⏸ 2 paused` when every loop is paused. Hidden without loops.
+--- Finite non-negative integer helper for statusline summary counts.
+---@param value any
+---@return integer
+local function loop_nonneg_int(value)
+    local n = tonumber(value)
+    if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+        return 0
+    end
+    return math.max(0, math.floor(n))
+end
+
+--- Monotonic clock in milliseconds (matching pi.loop's clock) for elapsed and
+--- next-round readings. Returns nil if the runtime clock is unavailable.
+---@return number?
+local function monotonic_now_ms()
+    local uv = vim.uv or vim.loop
+    if type(uv) ~= "table" or type(uv.hrtime) ~= "function" then
+        return nil
+    end
+    local ok, ns = pcall(uv.hrtime)
+    if not ok or type(ns) ~= "number" then
+        return nil
+    end
+    return ns / 1e6
+end
+
+--- Fixed clock format for a loop round's elapsed/remaining time:
+--- `mm:ss` under an hour, `h:mm:ss` from one hour on.
+---@param ms number?
+---@return string?
+local function loop_clock(ms)
+    local n = tonumber(ms)
+    if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+        return nil
+    end
+    local total = math.max(0, math.floor(n / 1000))
+    local seconds = total % 60
+    local minutes = math.floor(total / 60)
+    if minutes >= 60 then
+        return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds)
+    end
+    return string.format("%02d:%02d", minutes, seconds)
+end
+
+--- Human status word for a round/loop status, reusing the loop presenter when
+--- available and falling back to the raw normalized status.
+---@param status any
+---@return string
+local function loop_status_text(status)
+    local raw = type(status) == "string" and status ~= "" and status or "running"
+    local ok, Present = pcall(require, "pi.loop_present")
+    if ok and type(Present) == "table" and type(Present.status_label) == "function" then
+        local ok_label, label = pcall(Present.status_label, raw)
+        if ok_label and type(label) == "string" and label ~= "" then
+            return label
+        end
+    end
+    if raw == "completed" then
+        return "finished"
+    end
+    return raw
+end
+
+--- Fixed highlight group for a loop round outcome.
+---@param status any
+---@return string
+local function loop_round_hl(status)
+    if status == "completed" or status == "finished" then
+        return "PiLoopRoundSuccess"
+    end
+    if status == "failed" then
+        return "PiLoopRoundFailed"
+    end
+    if status == "aborted" then
+        return "PiLoopRoundAborted"
+    end
+    if status == "interrupted" then
+        return "PiLoopRoundInterrupted"
+    end
+    if status == "paused" then
+        return "PiLoopCardWarn"
+    end
+    if status == "waiting" then
+        return "PiLoopCardMeta"
+    end
+    return "PiLoopRoundRunning"
+end
+
+--- Timed-loop summary: one running fresh round shows its fixed task title,
+--- round N/M, status and elapsed time (`⏵ Deploy watch · R2/5 · running 03:12`);
+--- waiting loops show their next-round countdown; paused loops say `paused`;
+--- several active loops collapse into a compact count breakdown
+--- (`↻ 2 active · 1 running · 1 waiting`). Closed loops never contribute.
+--- Hidden without active loops. Only fixed `PiLoopCard*` / `PiLoopRound*`
+--- highlight groups are used.
 function builtin.loop(state)
     local summary = state.loop_summary
     if type(summary) ~= "table" then
         return nil
     end
-    local active_round = summary.active_round
-    if type(active_round) == "table" then
-        local glyph = tostring(Config.options.labels.loop_message or "")
-        local iteration = tonumber(active_round.iteration) or 0
-        local status = type(active_round.status) == "string" and active_round.status or "running"
-        local present
-        local ok_present, mod = pcall(require, "pi.loop_present")
-        if ok_present and type(mod) == "table" then
-            present = mod
+    ---@cast summary table<string, any>
+    local running = loop_nonneg_int(summary.running)
+    local waiting = loop_nonneg_int(summary.waiting)
+    local paused = loop_nonneg_int(summary.paused)
+    local counts_total = running + waiting + paused
+    local active_round = type(summary.active_round) == "table" and summary.active_round or nil
+    -- Closed loops never occupy the active summary (a ledger snapshot may
+    -- carry only closed records in `total`/`closed`).
+    if counts_total <= 0 and active_round == nil then
+        if summary.closed == true or summary.state == "closed" then
+            return nil
         end
-        if present and type(present.status_label) == "function" then
-            local ok_label, label = pcall(present.status_label, status)
-            if ok_label and type(label) == "string" then
-                status = label
-            end
-        end
-        local text = glyph .. " R" .. tostring(iteration) .. " " .. status
-        local started_at = tonumber(active_round.started_at)
-        if started_at then
-            local elapsed
-            local ok_now, now_ms = pcall(function()
-                local uv = vim.uv or vim.loop
-                return uv.hrtime() / 1e6
-            end)
-            if ok_now and type(now_ms) == "number" then
-                elapsed = math.max(0, now_ms - started_at)
-            end
-            if elapsed then
-                local duration
-                if present and type(present.format_duration) == "function" then
-                    local ok_fmt, formatted = pcall(present.format_duration, elapsed)
-                    if ok_fmt and type(formatted) == "string" then
-                        duration = formatted
-                    end
-                end
-                if not duration then
-                    if elapsed < 60000 then
-                        duration = string.format("%ds", math.floor(elapsed / 1000))
-                    elseif elapsed < 3600000 then
-                        duration = string.format("%dm", math.floor(elapsed / 60000))
-                    elseif elapsed < 86400000 then
-                        duration = string.format("%dh", math.floor(elapsed / 3600000))
-                    else
-                        duration = string.format("%dd", math.floor(elapsed / 86400000))
-                    end
-                end
-                text = text .. " · " .. duration
-            end
-        end
-        return text, "PiLoopStatus"
+        counts_total = loop_nonneg_int(summary.total)
     end
-    local total = tonumber(summary.total) or 0
-    if total <= 0 then
+    local active_total = counts_total
+    if active_total <= 0 and active_round == nil then
         return nil
     end
-    local running = tonumber(summary.running) or 0
-    local waiting = tonumber(summary.waiting) or 0
-    local paused = tonumber(summary.paused) or 0
+    local now = type(summary.now_ms) == "number" and summary.now_ms
+        or (type(summary.now) == "number" and summary.now or monotonic_now_ms())
+    if active_round then
+        local status = type(active_round.status) == "string" and active_round.status ~= "" and active_round.status
+            or "running"
+        local label = loop_status_text(status)
+        local iteration = loop_nonneg_int(active_round.iteration)
+        if active_round.iteration == nil then
+            iteration = loop_nonneg_int(summary.iteration)
+        end
+        local max_iterations = tonumber(active_round.max_iterations)
+            or tonumber(summary.max_iterations)
+            or tonumber(summary.max_rounds)
+        local round_text = "R" .. tostring(iteration)
+        if max_iterations and max_iterations > 0 then
+            round_text = round_text .. "/" .. tostring(math.floor(max_iterations))
+        end
+        local started_at = tonumber(active_round.started_at)
+        local elapsed = nil
+        if started_at and now then
+            elapsed = loop_clock(math.max(0, now - started_at))
+        end
+        local title = type(active_round.title) == "string"
+                and vim.trim(active_round.title) ~= ""
+                and vim.trim(active_round.title)
+            or (type(summary.title) == "string" and vim.trim(summary.title) ~= "" and vim.trim(summary.title) or nil)
+        local glyph = status == "paused" and "⏸" or "⏵"
+        local status_part = label .. (elapsed and (" " .. elapsed) or "")
+        local text
+        if title then
+            text = glyph .. " " .. title .. " · " .. round_text .. " · " .. status_part
+        elseif elapsed then
+            text = glyph .. " " .. round_text .. " · " .. status_part
+        else
+            text = glyph .. " " .. round_text .. " " .. status_part
+        end
+        return text, loop_round_hl(status)
+    end
+    local glyph = tostring(Config.options.labels.loop_message or "")
+    if paused > 0 and running == 0 and waiting == 0 then
+        return "⏸ " .. tostring(paused) .. " paused", "PiLoopCardWarn"
+    end
+    local next_due_at = tonumber(summary.next_due_at)
+    local remaining = (next_due_at and now) and (next_due_at - now) or nil
+    local next_text = remaining and ("next " .. (loop_clock(math.max(0, remaining)) or "00:00")) or nil
+    if active_total == 1 and waiting == 1 and running == 0 and paused == 0 then
+        local text = glyph .. " 1 active · waiting"
+        if next_text then
+            text = text .. " · " .. next_text
+        end
+        return text, "PiLoopCardMeta"
+    end
+    local parts = { tostring(active_total) .. " active" }
     if running > 0 then
-        local glyph = tostring(Config.options.labels.loop_message or "")
-        return glyph .. " " .. tostring(total) .. " active · running", "PiLoopStatus"
+        parts[#parts + 1] = tostring(running) .. " running"
     end
     if waiting > 0 then
-        local glyph = tostring(Config.options.labels.loop_message or "")
-        local text = glyph .. " " .. tostring(total) .. " active"
-        if paused > 0 then
-            text = text .. " · " .. tostring(paused) .. " paused"
-        end
-        return text, "PiLoopStatus"
+        parts[#parts + 1] = tostring(waiting) .. " waiting"
     end
-    return "⏸ " .. tostring(total) .. " paused", "PiLoopStatusPaused"
+    if paused > 0 then
+        parts[#parts + 1] = tostring(paused) .. " paused"
+    end
+    local text = glyph .. " " .. table.concat(parts, " · ")
+    if running > 0 then
+        return text, "PiLoopRoundRunning"
+    end
+    return text, "PiLoopCardMeta"
 end
 
 --- off / minimal / low / medium / high / xhigh / max
@@ -694,6 +801,8 @@ local function loop_summary_equal(a, b)
     if type(a) ~= "table" or type(b) ~= "table" then
         return false
     end
+    ---@cast a table<string, any>
+    ---@cast b table<string, any>
     local function active_round_equal(x, y)
         if x == y then
             return true
@@ -705,12 +814,15 @@ local function loop_summary_equal(a, b)
             and x.status == y.status
             and x.started_at == y.started_at
             and x.title == y.title
+            and x.max_iterations == y.max_iterations
     end
     return a.total == b.total
         and a.waiting == b.waiting
         and a.running == b.running
         and a.paused == b.paused
         and a.next_due_at == b.next_due_at
+        and a.max_iterations == b.max_iterations
+        and a.closed == b.closed
         and active_round_equal(a.active_round, b.active_round)
 end
 

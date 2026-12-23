@@ -86,9 +86,15 @@ local show_hidden_children = false
 ---@field loop_title? string display title of a loop group row
 ---@field loop_state? string loop state (`"running"`, `"waiting"`, `"paused"`, `"closed"`)
 ---@field loop_iterations? integer round/iteration count of a loop group row
+---@field loop_max_iterations? integer configured max rounds of a loop group row
 ---@field loop_round_status? string latest round status of a loop group row
 ---@field loop_round_session_id? string latest round session id (preview fallback)
 ---@field loop_round_session_file? string latest round transcript path (preview fallback)
+---@field loop_summary? string latest round headline/excerpt shown after the round state
+---@field loop_close_reason? string close reason of a closed loop group row
+---@field loop_workspace? string workspace of the loop/round (viewer metadata)
+---@field loop_model? any model of the loop/round (viewer metadata)
+---@field loop_thinking_level? string thinking level of the loop/round (viewer metadata)
 ---@field loop_closed? boolean loop group row for a closed loop
 ---@field loop_closed_at? integer closed timestamp of a closed loop group row
 
@@ -588,46 +594,95 @@ local function fit_row(line, chunks, width)
     return out, clamped
 end
 
---- Format a loop group row: `  └─ ↻ <title> · R<n> <state> · <n> 轮` (active)
---- or `  └─ ↻ <title> · finished · <n> 轮` (closed). Reuses the sub-session
---- indent, status-dot highlight, and width fitting of ordinary rows.
+--- Glyph, status word and fixed highlight of one loop group row, driven by the
+--- projected phase and round outcome. Closed loops never show `running`; a
+--- history-only loop is closed even if its last ledger record was left running
+--- (the projection reports it as `interrupted`).
 ---@param row pi.SessionsListRow
----@param tick integer
+---@return string glyph
+---@return string status_text
+---@return string hl
+local function loop_group_visual(row)
+    local closed = row.loop_closed == true
+    local state = type(row.loop_state) == "string" and row.loop_state or (closed and "closed" or "waiting")
+    local round_status = type(row.loop_round_status) == "string" and row.loop_round_status or nil
+    if closed or state == "closed" then
+        if round_status == "failed" or row.loop_close_reason == "failed" then
+            return "✗", "failed", "PiLoopRoundFailed"
+        end
+        return "✓", "finished", "PiLoopRoundSuccess"
+    end
+    if state == "paused" then
+        return "⏸", "paused", "PiLoopCardWarn"
+    end
+    if state == "running" then
+        if round_status == "failed" then
+            return "✗", "failed", "PiLoopRoundFailed"
+        end
+        if round_status == "aborted" then
+            return "⏹", "aborted", "PiLoopRoundAborted"
+        end
+        if round_status == "interrupted" then
+            return "⚠", "interrupted", "PiLoopRoundInterrupted"
+        end
+        if round_status == "completed" or round_status == "finished" then
+            return "⏵", "finished", "PiLoopRoundSuccess"
+        end
+        return "↻", "running", "PiLoopRoundRunning"
+    end
+    if state == "waiting" then
+        return "◷", "waiting", "PiLoopCardMeta"
+    end
+    return "·", sanitize_text(state), "PiLoopCardMuted"
+end
+
+--- Format a loop group row: `  └─ <glyph> <title> · R<n>[/<m>] <status>` plus
+--- the legacy `N 轮` suffix when no max is known and the latest round headline
+--- when the projection has one. One row per loop; the title is the fixed task
+--- title (never prompt/UUID/log), chunks use only the fixed PiLoopCard* /
+--- PiLoopRound* highlight groups, and `width` cuts to 42 columns readably.
+---@param row pi.SessionsListRow
+---@param _tick integer
 ---@return string line
 ---@return integer[][] chunks
-local function format_loop_group_line(row, tick)
+local function format_loop_group_line(row, _tick)
     local prefix = "  └─ "
-    local labels = Config.options.labels or {}
-    local glyph = sanitize_text(labels.loop_message or "↻")
-    if glyph == "" then
-        glyph = "↻"
-    end
+    local glyph, status_text, status_hl = loop_group_visual(row)
     local title = sanitize_text(row.loop_title or LOOP_GROUP_FALLBACK_TITLE)
     if title == "" or (row.loop_id and title == row.loop_id) then
         title = LOOP_GROUP_FALLBACK_TITLE
     end
     local iterations = loop_nonneg_int(row.loop_iterations)
-    local status_text
-    if row.loop_closed then
-        status_text = "finished"
-    else
-        local state = type(row.loop_state) == "string" and row.loop_state or "waiting"
-        local round_status = type(row.loop_round_status) == "string" and row.loop_round_status or nil
-        if state == "running" or round_status == "running" then
-            status_text = string.format("R%d running", iterations)
-        else
-            status_text = string.format("R%d %s", iterations, state)
-        end
+    local max_iterations = tonumber(row.loop_max_iterations)
+    local round_text = "R" .. tostring(iterations)
+    if max_iterations and max_iterations > 0 then
+        round_text = round_text .. "/" .. tostring(math.floor(max_iterations))
     end
-    local suffix = string.format(" · %s · %d 轮", status_text, iterations)
-    local line = prefix .. glyph .. " " .. title .. suffix
+    local round_suffix = ""
+    if not (max_iterations and max_iterations > 0) and iterations > 0 then
+        round_suffix = " · " .. tostring(iterations) .. " 轮"
+    end
+    local summary = row.loop_summary and sanitize_text(row.loop_summary) or ""
+    local meta_text = " · " .. round_text .. " " .. status_text .. round_suffix
+    local line = prefix .. glyph .. " " .. title .. meta_text
+    local meta_end = #line
+    if summary ~= "" then
+        line = line .. " · " .. summary
+    end
     local glyph_start = #prefix
     local title_start = glyph_start + #glyph + 1
+    local title_end = title_start + #title
+    local summary_hl = status_text == "failed" and "PiLoopCardError"
+        or (status_text == "paused" or status_text == "aborted" or status_text == "interrupted") and "PiLoopCardWarn"
+        or "PiLoopCardResult"
     local chunks = {
-        { glyph_start, glyph_start + #glyph, M.dot_hl(row, tick) },
-        { title_start, title_start + #title, "Normal" },
-        { title_start + #title, #line, "PiSessionsListDotDim" },
+        { glyph_start, glyph_start + #glyph, status_hl },
+        { title_start, title_end, "PiLoopCardTitle" },
+        { title_end, meta_end, "PiLoopCardMeta" },
     }
+    if summary ~= "" then
+        chunks[#chunks + 1] = { meta_end, #line, summary_hl }
+    end
     return line, chunks
 end
 
@@ -997,11 +1052,12 @@ end
 ---@param out pi.SessionsListRow[]
 ---@param session pi.Session
 ---@param tab? pi.TabId
----@param spec { loop_id: string, title: any, state?: string, iterations?: any, round_status?: string, round_session_id?: string, round_session_file?: string, closed?: boolean, closed_at?: any }
+---@param spec { loop_id: string, title: any, state?: string, iterations?: any, max_iterations?: any, round_status?: string, round_session_id?: string, round_session_file?: string, summary?: string, close_reason?: string, workspace?: string, model?: any, thinking_level?: string, closed?: boolean, closed_at?: any }
 local function append_loop_group_row(out, session, tab, spec)
     local closed = spec.closed == true
     local state = type(spec.state) == "string" and spec.state ~= "" and spec.state or (closed and "closed" or "waiting")
     local iterations = loop_nonneg_int(spec.iterations)
+    local max_iterations = tonumber(spec.max_iterations)
     local round_status = type(spec.round_status) == "string" and spec.round_status ~= "" and spec.round_status or nil
     local title = loop_group_title(spec.title, spec.loop_id)
     local status
@@ -1020,6 +1076,10 @@ local function append_loop_group_row(out, session, tab, spec)
             and spec.round_session_file ~= ""
             and spec.round_session_file
         or nil
+    local summary = type(spec.summary) == "string"
+            and vim.trim(spec.summary:gsub("[\r\n]+", " ")) ~= ""
+            and vim.trim(spec.summary:gsub("[\r\n]+", " "))
+        or nil
     out[#out + 1] = {
         kind = "loop_group",
         loop_group = true,
@@ -1029,7 +1089,7 @@ local function append_loop_group_row(out, session, tab, spec)
         attention = 0,
         ask = 0,
         done = false,
-        error = false,
+        error = closed and spec.close_reason == "failed" or false,
         name = title,
         title_generating = false,
         session = session,
@@ -1039,27 +1099,30 @@ local function append_loop_group_row(out, session, tab, spec)
         loop_title = title,
         loop_state = state,
         loop_iterations = iterations,
+        loop_max_iterations = max_iterations and max_iterations > 0 and math.floor(max_iterations) or nil,
         loop_round_status = round_status,
         loop_round_session_id = round_session_id,
         loop_round_session_file = round_session_file,
+        loop_summary = summary,
+        loop_close_reason = type(spec.close_reason) == "string" and spec.close_reason ~= "" and spec.close_reason
+            or nil,
+        loop_workspace = type(spec.workspace) == "string" and spec.workspace ~= "" and spec.workspace or nil,
+        loop_model = spec.model,
+        loop_thinking_level = type(spec.thinking_level) == "string"
+                and spec.thinking_level ~= ""
+                and spec.thinking_level
+            or nil,
         loop_closed = closed,
         loop_closed_at = closed and tonumber(spec.closed_at) or nil,
     }
 end
 
---- Build loop group rows for one parent session: active loops first (oldest
---- created first, stable by id), then the most recent closed loops from history
---- (closed_at descending, capped).
----@param session pi.Session
----@param tab? pi.TabId
----@return pi.SessionsListRow[]
-local function build_loop_group_rows(session, tab)
-    if type(session) ~= "table" then
-        return {}
-    end
-    local active, history = read_loop_state(session)
-    ---@type pi.SessionsListRow[]
-    local result = {}
+--- Fallback projection when pi.loop_view is unavailable: keep the old
+--- active-list/history ordering and shape without touching loop internals.
+---@param active table[]
+---@param history any
+---@return table[]
+local function fallback_loop_views(active, history)
     ---@type table<string, boolean>
     local seen = {}
     ---@type table[]
@@ -1080,21 +1143,26 @@ local function build_loop_group_rows(session, tab)
         end
         return tostring(a.id) < tostring(b.id)
     end)
+    local out = {}
     for _, snapshot in ipairs(active_list) do
-        append_loop_group_row(result, session, tab, {
+        local state = type(snapshot.state) == "string" and snapshot.state or "waiting"
+        out[#out + 1] = {
             loop_id = snapshot.id,
             title = snapshot.title,
-            state = snapshot.state,
-            iterations = snapshot.iterations,
-            round_status = snapshot.round_status,
-            round_session_id = snapshot.round_session_id,
-            round_session_file = snapshot.round_session_file,
-        })
+            phase = state == "running" and "running" or (state == "paused" and "paused" or "waiting"),
+            live = true,
+            closed = false,
+            iteration = tonumber(snapshot.iterations) or 0,
+            max_iterations = tonumber(snapshot.max_iterations),
+            workspace = snapshot.workspace,
+            model = snapshot.model,
+            thinking_level = snapshot.thinking_level,
+            rounds = {},
+        }
     end
-    ---@type { loop_id: string, title: any, iterations: integer, closed_at: number }[]
+    local history_rounds = type(history) == "table" and type(history.rounds) == "table" and history.rounds or {}
     local closed_list = {}
     if type(history) == "table" and type(history.loops) == "table" then
-        local history_rounds = type(history.rounds) == "table" and history.rounds or {}
         for key, meta in pairs(history.loops) do
             if type(meta) == "table" then
                 local loop_id = type(meta.id) == "string" and meta.id ~= "" and meta.id
@@ -1102,17 +1170,24 @@ local function build_loop_group_rows(session, tab)
                 if type(loop_id) == "string" and loop_id ~= "" and not seen[loop_id] then
                     seen[loop_id] = true
                     local rounds_list = history_rounds[loop_id]
-                    local iterations
-                    if type(meta.iterations) == "number" then
-                        iterations = loop_nonneg_int(meta.iterations)
-                    else
-                        iterations = loop_rounds_count(rounds_list)
-                    end
+                    local latest = type(rounds_list) == "table" and rounds_list[1] or nil
+                    local iterations = tonumber(meta.iterations)
+                        or (type(latest) == "table" and tonumber(latest.iteration))
+                        or loop_rounds_count(rounds_list)
                     closed_list[#closed_list + 1] = {
                         loop_id = loop_id,
                         title = meta.title,
-                        iterations = iterations,
+                        phase = "closed",
+                        live = false,
+                        closed = true,
+                        iteration = iterations or 0,
+                        max_iterations = tonumber(meta.max_iterations),
+                        close_reason = meta.close_reason,
                         closed_at = tonumber(meta.closed_at) or 0,
+                        workspace = meta.workspace,
+                        model = meta.model,
+                        thinking_level = meta.thinking_level,
+                        rounds = type(rounds_list) == "table" and rounds_list or {},
                     }
                 end
             end
@@ -1122,19 +1197,114 @@ local function build_loop_group_rows(session, tab)
         if a.closed_at ~= b.closed_at then
             return a.closed_at > b.closed_at
         end
-        return a.loop_id < b.loop_id
+        return tostring(a.loop_id) < tostring(b.loop_id)
     end)
-    local limit = math.min(#closed_list, MAX_CLOSED_LOOP_ROWS)
-    for i = 1, limit do
-        local item = closed_list[i]
-        append_loop_group_row(result, session, tab, {
-            loop_id = item.loop_id,
-            title = item.title,
-            state = "closed",
-            iterations = item.iterations,
-            closed = true,
-            closed_at = item.closed_at,
-        })
+    for _, view in ipairs(closed_list) do
+        out[#out + 1] = view
+    end
+    return out
+end
+
+--- Build loop group rows for one parent session from the read-only loop
+--- projection (`pi.loop_view.views`): active loops first, then the most recent
+--- closed loops from history (capped). One row per loop; history-only rounds
+--- never report `running` (the projection marks a stale running round as
+--- `interrupted`), and manifest `loop_round` children are never flattened.
+---@param session pi.Session
+---@param tab? pi.TabId
+---@return pi.SessionsListRow[]
+local function build_loop_group_rows(session, tab)
+    if type(session) ~= "table" then
+        return {}
+    end
+    local active, history = read_loop_state(session)
+    ---@type table<string, table>
+    local snapshots = {}
+    for _, snapshot in ipairs(active) do
+        if type(snapshot) == "table" and type(snapshot.id) == "string" and snapshot.id ~= "" then
+            if not snapshots[snapshot.id] then
+                snapshots[snapshot.id] = snapshot
+            end
+        end
+    end
+    local views
+    local ok_view, View = pcall(require, "pi.loop_view")
+    if ok_view and type(View) == "table" and type(View.views) == "function" then
+        local ok_views, projected = pcall(View.views, active, history)
+        if ok_views and type(projected) == "table" then
+            views = projected
+        end
+    end
+    if type(views) ~= "table" then
+        views = fallback_loop_views(active, history)
+    end
+    ---@type pi.SessionsListRow[]
+    local result = {}
+    local closed_count = 0
+    for _, view in ipairs(views) do
+        if type(view) == "table" and type(view.loop_id) == "string" and view.loop_id ~= "" then
+            local loop_id = view.loop_id
+            local snapshot = snapshots[loop_id]
+            local live = view.live == true
+            local phase = type(view.phase) == "string" and view.phase or "unknown"
+            local closed = (not live) or phase == "closed" or phase == "unknown"
+            if not closed or closed_count < MAX_CLOSED_LOOP_ROWS then
+                if closed then
+                    closed_count = closed_count + 1
+                end
+                local latest = view.current_round or view.latest_round
+                local iterations = loop_nonneg_int(view.iteration)
+                if iterations <= 0 and type(latest) == "table" then
+                    iterations = loop_nonneg_int(latest.iteration)
+                end
+                if iterations <= 0 and type(view.rounds) == "table" then
+                    iterations = loop_rounds_count(view.rounds)
+                end
+                if iterations <= 0 and snapshot then
+                    iterations = loop_nonneg_int(snapshot.iterations)
+                end
+                local round_status = type(latest) == "table" and type(latest.status) == "string" and latest.status
+                    or (type(snapshot) == "table" and type(snapshot.round_status) == "string" and snapshot.round_status)
+                    or nil
+                local round_session_id = type(latest) == "table"
+                        and (type(latest.session_id) == "string" and latest.session_id ~= "" and latest.session_id or (type(
+                            latest.round_session_id
+                        ) == "string" and latest.round_session_id ~= "" and latest.round_session_id))
+                    or (type(snapshot) == "table" and type(snapshot.round_session_id) == "string" and snapshot.round_session_id ~= "" and snapshot.round_session_id)
+                    or nil
+                local round_session_file = type(latest) == "table"
+                        and (type(latest.session_file) == "string" and latest.session_file ~= "" and latest.session_file or (type(
+                            latest.round_session_file
+                        ) == "string" and latest.round_session_file ~= "" and latest.round_session_file))
+                    or (type(snapshot) == "table" and type(snapshot.round_session_file) == "string" and snapshot.round_session_file ~= "" and snapshot.round_session_file)
+                    or nil
+                local summary = type(latest) == "table"
+                        and (type(latest.headline) == "string" and latest.headline ~= "" and latest.headline or (type(
+                            latest.excerpt
+                        ) == "string" and latest.excerpt ~= "" and latest.excerpt or nil))
+                    or nil
+                local title = type(view.title) == "string" and view.title ~= "" and view.title
+                    or (type(snapshot) == "table" and snapshot.title)
+                    or nil
+                append_loop_group_row(result, session, tab, {
+                    loop_id = loop_id,
+                    title = title,
+                    state = closed and "closed" or phase,
+                    iterations = iterations,
+                    max_iterations = view.max_iterations or (snapshot and snapshot.max_iterations),
+                    round_status = round_status,
+                    round_session_id = round_session_id,
+                    round_session_file = round_session_file,
+                    summary = summary,
+                    close_reason = view.close_reason,
+                    workspace = view.workspace or (snapshot and snapshot.workspace),
+                    model = view.model or (snapshot and snapshot.model),
+                    thinking_level = view.thinking_level or (snapshot and snapshot.thinking_level),
+                    closed = closed,
+                    closed_at = view.closed_at or (closed and type(snapshot) == "table" and snapshot.closed_at or nil),
+                })
+            end
+        end
     end
     return result
 end
@@ -1908,7 +2078,7 @@ local HELP_ENTRIES = {
     { "C", "Clone this session (:PiClone)" },
     { "t", "Navigate this session's tree (:PiTree)" },
     { "p", "Preview session (read-only viewer)" },
-    { "p on loop row", "Preview the loop's latest round (read-only)" },
+    { "o, p on loop row", "Preview the loop's current/latest round (read-only)" },
     { "<CR> on loop row", "Open Loop Console" },
     { "x", "Close sub-session, session tab, or worktree group" },
     { "n", "New session in this checkout (new tab)" },
@@ -2518,7 +2688,7 @@ local function loop_round_has_transcript(round)
         return false
     end
     local file = round.round_session_file or round.session_file
-    local id = round.round_session_id or round.id
+    local id = round.round_session_id or round.session_id or round.id
     return (type(file) == "string" and file ~= "") or (type(id) == "string" and id ~= "")
 end
 
@@ -2534,9 +2704,12 @@ local function loop_text_field(candidate, fallback)
     return nil
 end
 
---- Preview a loop row's latest/active round in the read-only viewer. Prefers
---- `Loop.rounds(session, loop_id)[1]` and falls back to the loop snapshot's
---- current-round fields; reports info when no transcript is available yet.
+--- Preview a loop row's current/latest round in the read-only viewer.
+--- Prefers the read-only loop projection (`Loop.view(session, loop_id)` ->
+--- `current_round` / `latest_round`, a normalized round descriptor that also
+--- survives manifest `keep_rounds` trimming), and falls back to
+--- `Loop.rounds` / the loop snapshot when the projection is unavailable.
+--- Reports info when no transcript is available yet.
 ---@param row pi.SessionsListRow
 ---@param session pi.Session?
 ---@return nil
@@ -2551,8 +2724,19 @@ local function preview_loop_round(row, session)
     local round = nil
     local snapshot = nil
     local ok_loop, Loop = pcall(require, "pi.loop")
-    if ok_loop and type(Loop) == "table" then
-        if target and type(Loop.rounds) == "function" then
+    if ok_loop and type(Loop) == "table" and target then
+        if type(Loop.view) == "function" then
+            local ok_view, view = pcall(Loop.view, target, loop_id)
+            if ok_view and type(view) == "table" then
+                for _, candidate in ipairs({ view.current_round, view.latest_round }) do
+                    if loop_round_has_transcript(candidate) then
+                        round = candidate
+                        break
+                    end
+                end
+            end
+        end
+        if not round and type(Loop.rounds) == "function" then
             local ok_rounds, rounds = pcall(Loop.rounds, target, loop_id)
             if ok_rounds and type(rounds) == "table" then
                 for _, candidate in ipairs(rounds) do
@@ -2563,7 +2747,7 @@ local function preview_loop_round(row, session)
                 end
             end
         end
-        if not round and target and type(Loop.list) == "function" then
+        if not round and type(Loop.list) == "function" then
             local ok_list, list = pcall(Loop.list, target)
             if ok_list and type(list) == "table" then
                 for _, item in ipairs(list) do
@@ -2581,9 +2765,15 @@ local function preview_loop_round(row, session)
             loop_id = loop_id,
             title = loop_text_field(snapshot.title, row.loop_title),
             iteration = snapshot.iterations or row.loop_iterations,
+            max_iterations = tonumber(row.loop_max_iterations),
+            status = loop_text_field(snapshot.round_status, row.loop_round_status),
             round_session_id = loop_text_field(snapshot.round_session_id, row.loop_round_session_id),
             round_session_file = loop_text_field(snapshot.round_session_file, row.loop_round_session_file),
-            status = loop_text_field(snapshot.round_status, row.loop_round_status),
+            session_id = loop_text_field(snapshot.round_session_id, row.loop_round_session_id),
+            session_file = loop_text_field(snapshot.round_session_file, row.loop_round_session_file),
+            workspace = loop_text_field(snapshot.workspace, row.loop_workspace),
+            model = snapshot.model or row.loop_model,
+            thinking_level = loop_text_field(snapshot.thinking_level, row.loop_thinking_level),
         }
         if loop_round_has_transcript(descriptor) then
             round = descriptor
@@ -2598,8 +2788,32 @@ local function preview_loop_round(row, session)
         Notify.warn("Preview unavailable: the sub-session viewer is not loaded")
         return
     end
-    local cwd = (session and session.cwd) or (target and target.cwd) or nil
-    Viewer.open_round(round, { cwd = cwd })
+    -- Normalize the projection descriptor with the row's scope hints without
+    -- overwriting fields the projection already provides.
+    local descriptor = {}
+    for key, value in pairs(round) do
+        descriptor[key] = value
+    end
+    if type(descriptor.loop_id) ~= "string" or descriptor.loop_id == "" then
+        descriptor.loop_id = loop_id
+    end
+    if descriptor.title == nil and row.loop_title ~= nil then
+        descriptor.title = row.loop_title
+    end
+    if descriptor.iteration == nil and row.loop_iterations ~= nil then
+        descriptor.iteration = row.loop_iterations
+    end
+    if descriptor.workspace == nil and row.loop_workspace ~= nil then
+        descriptor.workspace = row.loop_workspace
+    end
+    if descriptor.model == nil and row.loop_model ~= nil then
+        descriptor.model = row.loop_model
+    end
+    if descriptor.thinking_level == nil and row.loop_thinking_level ~= nil then
+        descriptor.thinking_level = row.loop_thinking_level
+    end
+    local cwd = (session and session.cwd) or (target and target.cwd) or row.loop_workspace
+    Viewer.open_round(descriptor, { cwd = cwd })
 end
 
 --- Preview the session under the cursor in the read-only sub-session viewer.
@@ -2627,6 +2841,22 @@ local function preview_under_cursor()
         cwd = workspace,
         worktree = row_worktree_label(row),
     })
+end
+
+--- `o`: open the row under the cursor. A loop group row previews its
+--- current/latest round read-only (the same path as `p`); ordinary rows keep
+--- the original open/jump behavior and `<CR>` keeps opening the Loop Console.
+---@return nil
+local function open_under_cursor()
+    local row, session = row_session_under_cursor()
+    if not row then
+        return
+    end
+    if row.loop_group then
+        preview_loop_round(row, session)
+        return
+    end
+    jump_under_cursor()
 end
 
 --- Checkout path a row belongs to: the worktree group the row is listed under
@@ -3154,9 +3384,7 @@ local function ensure_buf()
     vim.keymap.set("n", "<CR>", function()
         jump_under_cursor()
     end, vim.tbl_extend("force", map_opts, { desc = "Open this session" }))
-    vim.keymap.set("n", "o", function()
-        jump_under_cursor()
-    end, vim.tbl_extend("force", map_opts, { desc = "Open this session" }))
+    vim.keymap.set("n", "o", open_under_cursor, vim.tbl_extend("force", map_opts, { desc = "Open this session" }))
     vim.keymap.set("n", "a", function()
         jump_under_cursor(true)
     end, vim.tbl_extend("force", map_opts, { desc = "Open this session and append to its prompt" }))

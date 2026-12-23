@@ -29,18 +29,74 @@ local function sanitize_text(text)
     return (Ansi.strip(text):gsub("[\r\n]+", " "))
 end
 
+--- Resolve the transcript path of a loop-round descriptor. Accepts both the
+--- `pi.LoopHistoryRound` names (`round_session_id` / `round_session_file`) and
+--- the projected `pi.LoopViewRound` names (`session_id` / `session_file`).
+---@param round any
+---@return string?
+local function round_transcript_path(round)
+    if type(round) ~= "table" then
+        return nil
+    end
+    for _, key in ipairs({ "round_session_file", "session_file" }) do
+        local value = round[key]
+        if type(value) == "string" and value ~= "" then
+            return value
+        end
+    end
+    return nil
+end
+
+--- Resolve the session id of a loop-round descriptor (compatibility and
+--- projection names).
+---@param round any
+---@return string?
+local function round_session_id(round)
+    if type(round) ~= "table" then
+        return nil
+    end
+    for _, key in ipairs({ "round_session_id", "session_id", "id" }) do
+        local value = round[key]
+        if type(value) == "string" and value ~= "" then
+            return value
+        end
+    end
+    return nil
+end
+
+--- Display text of a loop round's iteration (`R4`), or nil when unknown.
+---@param value any
+---@return string?
+local function round_iteration_text(value)
+    if type(value) == "number" and value == value and value > 0 then
+        return "R" .. tostring(math.floor(value))
+    end
+    if type(value) == "string" and vim.trim(value) ~= "" then
+        local trimmed = vim.trim(value)
+        if trimmed:match("^R") then
+            return trimmed
+        end
+        return "R" .. trimmed
+    end
+    return nil
+end
+
 ---@class pi.SubsessionViewerRound
 ---@field loop_id? string Loop that owns the round
 ---@field iteration? integer|string Round iteration number (`R<iteration>` in the title)
 ---@field title? string Display title of the loop round
 ---@field status? string Last known round status (informational)
+---@field status_label? string Display label of the round status (informational)
 ---@field round_session_id? string Session id of the round transcript
+---@field session_id? string Projected round descriptor session id (pi.LoopViewRound)
 ---@field round_session_file? string Transcript path of the round
----@field session_file? string Compatibility alias for the transcript path
+---@field session_file? string Compatibility alias / projected round transcript path
 ---@field id? string Compatibility alias for the round session id
 ---@field workspace? string Workspace the round ran in
 ---@field model? pi.ModelRef|string Config shown in the footer when the manifest row is gone
 ---@field thinking_level? string Thinking config shown in the footer when the manifest row is gone
+---@field can_open? boolean Projected openability flag (informational; file/id drive opening)
+---@field max_iterations? integer Configured max rounds of the loop (informational)
 
 ---@class pi.SubsessionViewerOpts
 ---@field on_close? fun()
@@ -63,6 +119,9 @@ end
 ---@field model_reasoning boolean?
 ---@field thinking_level string?
 ---@field context_tokens integer?
+---@field read_only? boolean True while the viewer shows a read-only loop round
+---@field round_iteration? integer Round iteration of the displayed loop round
+---@field loop_id? string Loop id of the displayed loop round
 ---@field worktree_name? string Linked worktree the viewed session ran in; renders as the `󰙅 name` footer badge
 ---@field branch_name? string Branch of the checkout the viewed session ran in (a detached `HEAD` renders its short sha); the `󰘬 name` title badge
 
@@ -1240,6 +1299,9 @@ function M.close()
         model_reasoning = nil,
         thinking_level = nil,
         context_tokens = nil,
+        read_only = nil,
+        round_iteration = nil,
+        loop_id = nil,
         worktree_name = nil,
     }
 
@@ -1555,9 +1617,17 @@ function M.open(child_id, opts)
     end
     local entry, entry_cwd = Manifest.locate(child_id, workspace)
     workspace = entry_cwd or workspace
+    local is_loop_round = round ~= nil or Manifest.is_loop_round(entry)
+    local iteration_value = round and round.iteration or nil
+    if iteration_value == nil and type(entry) == "table" then
+        iteration_value = entry.iteration
+    end
+    local iteration_tag = round_iteration_text(iteration_value)
 
     -- Name precedence: opts.name > manifest entry name > JSONL session_info >
-    -- loop-round descriptor (`<title> · R<iteration>`) > raw id.
+    -- loop-round descriptor (`<title> · R<iteration>`) > raw id. A loop round
+    -- title is always prefixed with `read-only` and carries its round number
+    -- and task title (from the descriptor or manifest row).
     ---@type string?
     local entry_name
     if entry and type(entry.name) == "string" and entry.name ~= "" then
@@ -1576,9 +1646,16 @@ function M.open(child_id, opts)
             local loop_id = type(round.loop_id) == "string" and round.loop_id ~= "" and round.loop_id or "?"
             title = "loop " .. loop_id
         end
-        round_name = title .. " · R" .. tostring(round.iteration)
+        round_name = title .. " · " .. (iteration_tag or ("R" .. tostring(round.iteration)))
     end
-    local name = opts_name or entry_name or round_name or child_id
+    local base_name = opts_name or entry_name or round_name or child_id
+    local name = base_name
+    if is_loop_round then
+        if iteration_tag and not name:find("· " .. iteration_tag, 1, true) then
+            name = name .. " · " .. iteration_tag
+        end
+        name = "read-only · " .. name
+    end
 
     viewer_status = {
         model_id = nil,
@@ -1589,6 +1666,13 @@ function M.open(child_id, opts)
         model_reasoning = nil,
         thinking_level = nil,
         context_tokens = nil,
+        read_only = is_loop_round or nil,
+        round_iteration = is_loop_round and tonumber(iteration_value) or nil,
+        loop_id = is_loop_round
+                and ((round and type(round.loop_id) == "string" and round.loop_id ~= "" and round.loop_id) or (type(
+                    entry
+                ) == "table" and type(entry.loop_id) == "string" and entry.loop_id ~= "" and entry.loop_id))
+            or nil,
         worktree_name = nil,
     }
 
@@ -1634,12 +1718,9 @@ function M.open(child_id, opts)
     if not session and round then
         -- A round descriptor may name the live session while the viewer was
         -- opened by a compatibility id or its transcript path.
-        local round_session_id = round.round_session_id
-        if type(round_session_id) ~= "string" or round_session_id == "" then
-            round_session_id = round.id
-        end
-        if type(round_session_id) == "string" and round_session_id ~= "" then
-            session = Sessions.get_by_id(round_session_id)
+        local round_live_id = round_session_id(round)
+        if type(round_live_id) == "string" and round_live_id ~= "" then
+            session = Sessions.get_by_id(round_live_id)
         end
     end
     local is_live = session ~= nil and session.rpc ~= nil and session.rpc:is_running()
@@ -1677,14 +1758,7 @@ function M.open(child_id, opts)
         -- the id lookup — searched in the assigned checkout before the legacy
         -- parent/live workspace.
         local entry_file = type(entry) == "table" and entry.session_file or nil
-        local round_file
-        if round then
-            if type(round.round_session_file) == "string" and round.round_session_file ~= "" then
-                round_file = round.round_session_file
-            elseif type(round.session_file) == "string" and round.session_file ~= "" then
-                round_file = round.session_file
-            end
-        end
+        local round_file = round_transcript_path(round)
         local path = readable_path(entry_file)
             or readable_path(round_file)
             or readable_path(opts_session_file)
@@ -1711,19 +1785,29 @@ function M.open(child_id, opts)
         -- Task records first: the replayed `wait_task` blocks read their
         -- command from the registry, so the fold has to land before replay.
         fold_task_entries(entries, viewed_session_id)
-        session_cwd = (jsonl_status and jsonl_status.cwd) or session_cwd or recorded_worktree_cwd(entry)
+        local round_workspace = round
+                and type(round.workspace) == "string"
+                and round.workspace ~= ""
+                and round.workspace
+            or nil
+        session_cwd = (jsonl_status and jsonl_status.cwd)
+            or session_cwd
+            or recorded_worktree_cwd(entry)
+            or round_workspace
         -- The JSONL fallback only applies while no name is known yet.
         if session_name and session_name ~= "" and not opts_name and not entry_name then
             name = session_name
         end
         if jsonl_status then
-            if jsonl_status.model_id then
+            -- Descriptor/config fields win over the transcript's recorded
+            -- values; the JSONL only fills fields still missing (never blanks).
+            if jsonl_status.model_id and not viewer_status.model_id then
                 viewer_status.model_id = jsonl_status.model_id
             end
-            if jsonl_status.model_provider then
+            if jsonl_status.model_provider and not viewer_status.model_provider then
                 viewer_status.model_provider = jsonl_status.model_provider
             end
-            if jsonl_status.thinking_level then
+            if jsonl_status.thinking_level and not viewer_status.thinking_level then
                 viewer_status.thinking_level = jsonl_status.thinking_level
             end
             if jsonl_status.context_tokens then
@@ -1809,7 +1893,7 @@ function M.open(child_id, opts)
     viewer_history = history
     viewer_child_id = child_id
     viewer_is_child = type(entry) == "table" and entry.parent_id ~= nil
-    viewer_is_loop_round = round ~= nil or Manifest.is_loop_round(entry)
+    viewer_is_loop_round = is_loop_round
     viewer_session_name = name
     viewer_loading = false
     viewer_event_queue = nil
@@ -2110,10 +2194,10 @@ function M.open_round(round, opts)
         return
     end
     opts = opts or {}
-    local round_id = round.round_session_id or round.id or round.session_file or round.round_session_file or ""
+    local round_id = round_session_id(round) or round_transcript_path(round) or ""
     local merged = vim.tbl_extend("force", opts, {
         round = round,
-        cwd = opts.cwd or round.workspace,
+        cwd = opts.cwd or (type(round.workspace) == "string" and round.workspace ~= "" and round.workspace or nil),
         name = opts.name or nil,
     })
     return M.open(round_id, merged)
