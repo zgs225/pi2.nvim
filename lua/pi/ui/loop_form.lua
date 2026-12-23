@@ -45,6 +45,8 @@ local ns = vim.api.nvim_create_namespace("pi-loop-form")
 ---@field values pi.LoopFormValues
 ---@field start_error string|nil Error of the last `start` attempt (not a validation error)
 ---@field closing boolean Cleanup already ran (also set by `_reset`)
+---@field width integer|nil Grow-only measured float width while the form is open
+---@field resize_group integer|nil `VimResized` augroup id for this form
 
 --- Label column width: wide enough for `Until marker:` plus a space.
 local LABEL_WIDTH = 18
@@ -136,6 +138,7 @@ end
 
 local KEY_HINT = "j/k move · <CR> edit/select · s start · q cancel"
 local START_LABEL = "Start loop"
+local START_HINT = "start the loop with the values above"
 
 --- Strip control characters (newlines included) so a multi-line prompt or a
 --- multi-line error message cannot break the single-row layout.
@@ -268,6 +271,16 @@ local function placeholder(key)
         return "(default: loop.md → builtin)"
     end
     return ""
+end
+
+--- What a field row shows: its sanitized value, or the placeholder that names
+--- the backing default when it is empty.
+---@param state pi.LoopFormState
+---@param key string
+---@return string
+local function field_shown(state, key)
+    local raw = state.values[key]
+    return (type(raw) == "string" and vim.trim(raw) ~= "") and sanitize(raw) or placeholder(key)
 end
 
 --- Shared float geometry (`dialog.border` / max width / max height).
@@ -441,6 +454,77 @@ local function summary_lines(state, normalized)
     return { table.concat(schedule_parts, " · "), table.concat(policy_parts, " · ") }
 end
 
+--- The selected row's hint line and the remaining chrome rows (error, or
+--- warnings + summary, then the key hint), in render order.
+---@param state pi.LoopFormState
+---@param normalized table|nil
+---@param err string|nil
+---@return string hint_text
+---@return { text: string, group: string }[] chrome
+local function chrome_items(state, normalized, err)
+    local field = FIELDS_BY_KEY[state.field]
+    local hint = state.field == "start" and START_HINT or (field and field.hint) or ""
+    local hint_text = "  " .. sanitize(hint)
+    local chrome = {} ---@type { text: string, group: string }[]
+    if err ~= nil then
+        chrome[#chrome + 1] = { text = "Error: " .. sanitize(err), group = "PiLoopFormError" }
+    else
+        local warnings = {}
+        for _, warning in ipairs((normalized and normalized.warnings) or {}) do
+            warnings[#warnings + 1] = sanitize(warning)
+        end
+        if #warnings > 0 then
+            chrome[#chrome + 1] = { text = "Warning: " .. table.concat(warnings, " · "), group = "PiWarning" }
+        end
+        if normalized ~= nil then
+            for _, line in ipairs(summary_lines(state, normalized)) do
+                chrome[#chrome + 1] = { text = line, group = "PiLoopFormSummary" }
+            end
+        end
+    end
+    chrome[#chrome + 1] = { text = KEY_HINT, group = "PiLoopFormHint" }
+    return hint_text, chrome
+end
+
+--- The selection-independent width basis: every field hint (including the
+--- hidden schedule rows), the start hint, the chrome rows and the visible
+--- values decide the width, so moving between rows with j/k can never resize
+--- or re-center the float.
+---@param state pi.LoopFormState
+---@param geo { border: any, editor_w: integer, editor_h: integer, cap_w: integer, cap_h: integer }
+---@param chrome { text: string, group: string }[]
+---@return integer
+local function measure_width(state, geo, chrome)
+    local width = MIN_WIDTH
+    -- j/k must never resize the float: every hint is measured even for
+    -- invisible schedule rows.
+    for _, field in ipairs(FIELDS) do
+        local hint_width = 2 + vim.fn.strdisplaywidth(sanitize(field.hint))
+        if hint_width > width then
+            width = hint_width
+        end
+    end
+    local start_hint_width = 2 + vim.fn.strdisplaywidth(START_HINT)
+    if start_hint_width > width then
+        width = start_hint_width
+    end
+    for _, item in ipairs(chrome) do
+        local line_width = vim.fn.strdisplaywidth(item.text)
+        if line_width > width then
+            width = line_width
+        end
+    end
+    for _, candidate in ipairs(FIELDS) do
+        if field_visible(state, candidate) then
+            local line_width = LABEL_WIDTH + vim.fn.strdisplaywidth(field_shown(state, candidate.key))
+            if line_width > width then
+                width = line_width
+            end
+        end
+    end
+    return math.max(20, math.min(width, geo.cap_w))
+end
+
 --- Redraw the form and keep the selection/cursor in sync with the state.
 ---@param state pi.LoopFormState
 ---@return nil
@@ -461,51 +545,9 @@ local function render(state)
     end
 
     local geo = geometry()
-    local field = FIELDS_BY_KEY[state.field]
-    local hint = state.field == "start" and "start the loop with the values above" or (field and field.hint or "")
-
-    local chrome = {
-        { text = "  " .. sanitize(hint), group = "PiLoopFormHint" },
-    }
-    if err ~= nil then
-        chrome[#chrome + 1] = { text = "Error: " .. sanitize(err), group = "PiLoopFormError" }
-    else
-        local warnings = {}
-        for _, warning in ipairs((normalized and normalized.warnings) or {}) do
-            warnings[#warnings + 1] = sanitize(warning)
-        end
-        if #warnings > 0 then
-            chrome[#chrome + 1] = { text = "Warning: " .. table.concat(warnings, " · "), group = "PiWarning" }
-        end
-        if normalized ~= nil then
-            for _, line in ipairs(summary_lines(state, normalized)) do
-                chrome[#chrome + 1] = { text = line, group = "PiLoopFormSummary" }
-            end
-        end
-    end
-    chrome[#chrome + 1] = { text = KEY_HINT, group = "PiLoopFormHint" }
-
-    -- Width: the widest fixed line decides, then values are cut to what is left
-    -- of it — a long prompt can never widen the float past `dialog.max_width`.
-    local width = MIN_WIDTH
-    for _, item in ipairs(chrome) do
-        local line_width = vim.fn.strdisplaywidth(item.text)
-        if line_width > width then
-            width = line_width
-        end
-    end
-    for _, candidate in ipairs(FIELDS) do
-        if field_visible(state, candidate) then
-            local raw = state.values[candidate.key]
-            local shown = (type(raw) == "string" and vim.trim(raw) ~= "") and sanitize(raw)
-                or placeholder(candidate.key)
-            local line_width = LABEL_WIDTH + vim.fn.strdisplaywidth(shown)
-            if line_width > width then
-                width = line_width
-            end
-        end
-    end
-    width = math.max(20, math.min(width, geo.cap_w))
+    local hint_text, chrome = chrome_items(state, normalized, err)
+    local width = math.max(state.width or 0, measure_width(state, geo, chrome))
+    state.width = width
     local value_width = math.max(4, width - LABEL_WIDTH)
 
     local lines = {} ---@type string[]
@@ -524,9 +566,7 @@ local function render(state)
 
     for _, candidate in ipairs(FIELDS) do
         if field_visible(state, candidate) then
-            local raw = state.values[candidate.key]
-            local shown = (type(raw) == "string" and vim.trim(raw) ~= "") and sanitize(raw)
-                or placeholder(candidate.key)
+            local shown = field_shown(state, candidate.key)
             local line = pad(candidate.label .. ":", LABEL_WIDTH) .. truncate(shown, value_width)
             local row = #lines
             add(line, "PiLoopFormLabel", 0, LABEL_WIDTH)
@@ -542,6 +582,9 @@ local function render(state)
     if state.field == "start" then
         selected_row = start_row
     end
+
+    local hint_line = truncate(hint_text, width)
+    add(hint_line, "PiLoopFormHint", 0, #hint_line)
 
     for _, item in ipairs(chrome) do
         local text = truncate(item.text, width)
@@ -628,6 +671,10 @@ local function close(state, restore_insert)
     state.closing = true
     if active[state.tab] == state then
         active[state.tab] = nil
+    end
+    if state.resize_group ~= nil then
+        pcall(vim.api.nvim_del_augroup_by_id, state.resize_group)
+        state.resize_group = nil
     end
     local buf, win = state.buf, state.win
     pcall(function()
@@ -823,7 +870,6 @@ function M.open(opts)
     vim.bo[buf].modifiable = false
     vim.bo[buf].undolevels = -1
 
-    local width = math.min(MIN_WIDTH, geo.cap_w)
     local height = math.max(1, math.min(12, geo.cap_h - 2))
 
     -- Insert mode belongs to the editor, not to the float: a deferred
@@ -839,31 +885,11 @@ function M.open(opts)
     end
     vim.cmd("stopinsert")
 
-    local win = vim.api.nvim_open_win(buf, true, {
-        relative = "editor",
-        row = math.max(0, math.floor((geo.editor_h - height) / 2)),
-        col = math.max(0, math.floor((geo.editor_w - width) / 2)),
-        width = width,
-        height = height,
-        style = "minimal",
-        border = geo.border,
-        title = " Loop Builder ",
-        title_pos = "center",
-    })
-    vim.wo[win].winhighlight = Highlights.LOOP_FORM_WINHIGHLIGHT
-    vim.wo[win].signcolumn = "no"
-    vim.wo[win].cursorline = false
-    vim.wo[win].wrap = false
-    vim.wo[win].number = false
-    vim.wo[win].list = false
-    vim.wo[win].foldcolumn = "0"
-    vim.wo[win].spell = false
-
     ---@type pi.LoopFormState
     local state = {
         tab = tab,
         buf = buf,
-        win = win,
+        win = 0,
         session = session,
         on_started = opts.on_started,
         origin_win = origin_win,
@@ -884,7 +910,38 @@ function M.open(opts)
         },
         start_error = nil,
         closing = false,
+        width = nil,
+        resize_group = nil,
     }
+
+    -- Decide the width from the same basis `render` uses before the float is
+    -- shown, so the first render cannot resize or re-center it.
+    local _, normalized, err = preview(state)
+    local _, chrome = chrome_items(state, normalized, err)
+    local width = measure_width(state, geo, chrome)
+    state.width = width
+
+    local win = vim.api.nvim_open_win(buf, true, {
+        relative = "editor",
+        row = math.max(0, math.floor((geo.editor_h - height) / 2)),
+        col = math.max(0, math.floor((geo.editor_w - width) / 2)),
+        width = width,
+        height = height,
+        style = "minimal",
+        border = geo.border,
+        title = " Loop Builder ",
+        title_pos = "center",
+    })
+    state.win = win
+    vim.wo[win].winhighlight = Highlights.LOOP_FORM_WINHIGHLIGHT
+    vim.wo[win].signcolumn = "no"
+    vim.wo[win].cursorline = false
+    vim.wo[win].wrap = false
+    vim.wo[win].number = false
+    vim.wo[win].list = false
+    vim.wo[win].foldcolumn = "0"
+    vim.wo[win].spell = false
+
     active[tab] = state
 
     vim.api.nvim_create_autocmd("InsertEnter", {
@@ -957,10 +1014,23 @@ function M.open(opts)
         end,
     })
 
-    local ok, err = pcall(render, state)
+    local resize_group = vim.api.nvim_create_augroup("pi-loop-form-" .. buf, { clear = true })
+    state.resize_group = resize_group
+    vim.api.nvim_create_autocmd("VimResized", {
+        group = resize_group,
+        callback = function()
+            if state.closing or not vim.api.nvim_win_is_valid(state.win) then
+                return
+            end
+            state.width = nil
+            render(state)
+        end,
+    })
+
+    local ok, render_err = pcall(render, state)
     if not ok then
         close(state, true)
-        error(err, 0)
+        error(render_err, 0)
     end
     return true, nil
 end
@@ -975,6 +1045,10 @@ function M._reset()
     active = {}
     for _, state in ipairs(states) do
         state.closing = true
+        if state.resize_group ~= nil then
+            pcall(vim.api.nvim_del_augroup_by_id, state.resize_group)
+            state.resize_group = nil
+        end
         pcall(function()
             if vim.api.nvim_win_is_valid(state.win) then
                 vim.api.nvim_win_close(state.win, true)

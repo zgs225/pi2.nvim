@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23
+
+- **FIXED:** the Loop Builder form float (`lua/pi/ui/loop_form.lua`) no longer changes its width or horizontal position when the selection moves with `j`/`k`: its width is measured once when the form opens from every field hint and the summary (selection-independent), grows only when a longer value or error needs more room up to `dialog.max_width`, and re-measures from scratch on `VimResized`. Covered by `tests/loop_form_spec.lua`; docs updated (`doc/ui.md`).
+
 ## 2026-12-22
 
 - **FIXED:** Loops panel rows for `context=fresh` loops no longer lose the loop id and task prompt at normal panel widths (e.g. the default 0.2-width 42-column panel). `format_line` now degrades in tiers — the rich row keeps metadata only when a prompt fragment fits, otherwise it drops all metadata and keeps `id · prompt`, then drops the id and keeps the prompt, and uses the compact status-dot/countdown line only when even a meaningful prompt fragment cannot fit. This prevents the fresh-only `context=fresh`/`round=`/`round_id=` fields from forcing the row into compact mode. Covered by `tests/loop_panel_spec.lua` (widths 42/60/80/100/160 and compact 16) and `tests/loop_fresh_e2e.lua` (real 42-column panel row); docs updated (`doc/ui.md`, `doc/usage.md`).
