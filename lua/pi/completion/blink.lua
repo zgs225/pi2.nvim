@@ -5,6 +5,7 @@ local Matcher = require("pi.completion")
 local FilesCache = require("pi.cache.files")
 local Icons = require("pi.icons")
 local LoopArgs = require("pi.completion.loop_args")
+local GoalArgs = require("pi.completion.goal_args")
 local Kinds = vim.lsp.protocol.CompletionItemKind
 
 --- Popup label and label detail for a file item: the glyph (only when
@@ -103,9 +104,14 @@ function source:get_completions(ctx, callback)
     local line = ctx.line
     local col = ctx.cursor[2]
 
-    -- /loop argument completion first (line 1 only), so `/loop\t` reaches it
+    -- /loop and /goal argument completion first (line 1 only), so
+    -- `/loop\t` and `/goal\t` reach it
     if ctx.cursor[1] == 1 then
+        ---@type pi.LoopArgCompletion|pi.GoalArgCompletion|nil
         local completion = LoopArgs.complete(line:sub(1, col))
+        if not completion then
+            completion = GoalArgs.complete(line:sub(1, col))
+        end
         if completion then
             local row = ctx.cursor[1] - 1
             local items = {}

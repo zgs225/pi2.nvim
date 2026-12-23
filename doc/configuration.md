@@ -69,6 +69,7 @@ require("pi").setup({
         steer_message = "󰾘",
         follow_up_message = "󱇼",
         loop_message = "↻",
+        goal_message = "◎",
         vision_pending = "󰈈",
         thinking = "󰟶",
         compaction = "󰏗",
@@ -115,7 +116,7 @@ require("pi").setup({
         -- Entries are built-in component names, literal separators,
         -- or custom component functions.
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "goal", "  ", "loop", "  ", "compaction" },
             -- Centered group; has placement priority over left/right.
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
@@ -553,6 +554,41 @@ require("pi").setup({
         },
     },
 
+    -- Session goals (/goal, :PiGoal): one persistent objective per session,
+    -- judged by an independent evaluator with optional verify gate and
+    -- guardrails. Injects extensions/goal.ts into parent RPC processes when
+    -- enabled. Options reach already-spawned processes via the runtime JSON
+    -- file PI_NVIM_GOAL_FILE and are re-read live. See doc/goal.md.
+    goal = {
+        enabled = true, -- inject bundled extensions/goal.ts into parent RPC processes
+        default_turns = 100, -- default turn budget when --turns / opts.turns is omitted (0 = unlimited)
+        max_tokens = 0, -- goal-wide turn-token budget (input + output + cache); 0 = unlimited
+        max_cost = 0, -- goal-wide turn-cost budget in USD (may be fractional); 0 = unlimited
+        max_wall_ms = 0, -- goal-wide ACTIVE wall-time budget in ms (paused time is not counted); 0 = unlimited
+        no_progress_limit = 3, -- pause when this many consecutive continue verdicts report progress=false (0 disables)
+        evaluator = {
+            model = nil, -- evaluator model as "provider/modelId"; nil = the current session's model
+            thinking_level = "low", -- thinking level for the independent evaluator
+        },
+        evaluator_max_chars = 20000, -- bound on the evaluator's goal brief + turn transcript excerpt
+        evaluator_timeout_ms = 120000, -- deadline for one evaluator reply; a timeout counts as a failed evaluation
+        verify_timeout_ms = 120000, -- timeout for the verify command run through sh -c in the session cwd
+        verify_max_output_bytes = 8192, -- capture cap for verify output fed back on failure
+        stop_policy = {
+            command = "", -- optional sh -c hook that can override the evaluator's verdict ("" = off)
+            timeout_ms = 30000,
+        },
+        resume_policy = "recovered", -- an active goal found on a loaded branch: "recovered" pauses it, "auto" continues
+        panel = {
+            position = "right", -- side column: "left" | "right"
+            width = 0.2, -- column width when it owns the column: share of editor width (< 1) or columns (>= 1)
+            height = 0.4, -- panel height: share of its column (< 1) or lines (>= 1)
+            order = 2, -- stacking order inside the side column (lower = higher up)
+            auto_open = true, -- open without stealing focus when the active session has an active goal
+            open_with_chat = false, -- also open together with the chat
+        },
+    },
+
     -- Compaction observability and the bundled pi2-compaction extension.
     -- See doc/usage.md#compaction-timeline and doc/extensions.md.
     compaction = {
@@ -624,15 +660,17 @@ require("pi").setup({
     -- Auto session titles. When enabled (default), the bundled pi extension
     -- (extensions/title.ts) gives an unnamed session a display name in two
     -- phases: right after the first turn of a run it asks a model for a short
-    -- draft title from the cleaned user message, and once the run settles it
-    -- refines that title from the tail of the conversation (the last messages
-    -- plus the files/commands the agent touched). The name is persisted via
-    -- pi.setSessionName() and then appears in :PiSessions / :PiResume — while
-    -- it is being generated, the session's row in :PiSessions animates a
-    -- spinner. Generation is fire-and-forget (never blocks the agent loop) and
-    -- user-set names (:PiSessionName / `r`) are never overwritten, including
-    -- when a rename lands while a title request is in flight. Failures are
-    -- recorded on the session rather than swallowed.
+    -- draft title from the cleaned user message (or, when the session has no
+    -- user message at all, from the objective recorded by the session's
+    -- earliest pi2_goal_state entry that carries one, done-when included), and
+    -- once the run settles it refines that title from the tail of the
+    -- conversation (the last messages plus the files/commands the agent
+    -- touched). The name is persisted via pi.setSessionName() and then appears
+    -- in :PiSessions / :PiResume — while it is being generated, the session's
+    -- row animates a spinner. Generation is fire-and-forget (never blocks the
+    -- agent loop) and user-set names (:PiSessionName / `r`) are never
+    -- overwritten, including when a rename lands while a title request is in
+    -- flight. Failures are recorded on the session rather than swallowed.
     -- See doc/sessions.md#auto-session-titles; the config is re-read live, so
     -- setup() changes apply without restarting a session.
     title = {
@@ -907,6 +945,12 @@ What you see: layout, the side panels, the statusline, how the history is drawn,
 | `loop.panel.order` | `1` | Stacking order inside the side column (lower = higher up). |
 | `loop.panel.auto_open` | `true` | Open the Loops panel when the current tab's session gets a loop; an auto-opened panel closes when the last loop is removed unless focused. |
 | `loop.panel.open_with_chat` | `false` | Also open the Loops panel together with the chat. |
+| `goal.panel.position` | `"right"` | Side column of the Goal panel: `"left"` or `"right"`. |
+| `goal.panel.width` | `0.2` | Column width when the Goal panel owns the column: share of the editor width (`< 1`) or columns (`>= 1`). |
+| `goal.panel.height` | `0.4` | Panel height: share of its column (`< 1`) or lines (`>= 1`). |
+| `goal.panel.order` | `2` | Stacking order inside the side column (lower = higher up). |
+| `goal.panel.auto_open` | `true` | Open the Goal panel when the current tab's session has an active goal, without stealing focus. |
+| `goal.panel.open_with_chat` | `false` | Also open the Goal panel together with the chat (opens without stealing focus and does not clear the closed-goal suppression). |
 | `loop.persist` | `true` | Persist loops per session file and restore them when that session is reopened (including after a restart); `false` disables all loop disk persistence (no reads or writes). |
 | `loop.persist_dir` | `nil` | Directory for per-session loop state; `nil` uses `stdpath("data")/pi/loops`. |
 | `diff_review.width` | `0.8` | `:PiDiff` panel width: share (`< 1`) or columns (`>= 1`). |
@@ -946,13 +990,14 @@ The side layout is **three columns**: the chat column, a left column and a right
 | `timestamp_format` | `"%b %-d, %H:%M"` | `os.date` format for message timestamps — locale month, day and time, no year (`"%b %#d, %H:%M"` on Windows). The session file carries full timestamps. |
 | `labels.<name>` | icons, see the example | Inline icons in the history. `labels.tool` is the fallback for tools without a built-in per-tool icon. |
 | `labels.loop_message` | `"↻"` | Glyph in front of loop-submitted user messages and in the statusline `loop` component. |
+| `labels.goal_message` | `"◎"` | Glyph in front of goal-turn messages in the history (UI-only `◎ Goal · turn <n>/<max>` tag, or `◎ Goal · turn <n>` without a budget) and in the statusline `goal` component. |
 | `render.engine` | `"render-markdown"` | Markdown renderer: `"render-markdown"` (render-markdown.nvim) or `"builtin"` (treesitter + custom drawing). |
 
 ### Statusline
 
 | Option | Default | What it does |
 |---|---|---|
-| `statusline.layout.left` | `context`, `attention`, `queue`, `loop`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. The built-in components are `tokens`, `cache`, `cost`, `context`, `compaction`, `attention`, `loop`, `model`, `thinking`, `spinner` and `queue`; `loop` shows the session's loop summary (see [Usage → Loops](usage.md#loops)). |
+| `statusline.layout.left` | `context`, `attention`, `queue`, `goal`, `loop`, `compaction` | Left group. Entries are built-in component names, literal separators, or your own `fun(ctx): string`. The built-in components are `tokens`, `cache`, `cost`, `context`, `compaction`, `attention`, `loop`, `goal`, `model`, `thinking`, `spinner` and `queue`; `goal` shows the session's goal state (see [Usage → Goal](usage.md#goal)) and `loop` the loop summary (see [Usage → Loops](usage.md#loops)). |
 | `statusline.layout.center` | `spinner` | Centered group; it gets placement priority over left and right. |
 | `statusline.layout.right` | `model`, ` · `, `thinking` | Right group. The shipped layout renders model and thinking joined by a compact ` · ` separator (e.g. `deepseek-flash@cpa · max`). |
 | `statusline.components.<name>.icon` | per component, see the example | Prefix icon; `false` hides it (`model` and `thinking` default to `false`). |
@@ -1063,6 +1108,21 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `loop.cron.jitter_ms` | `0` | Maximum random delay added to cron occurrences in milliseconds; `0` disables jitter. |
 | `loop.self_paced.min_interval_ms` | `60000` | Minimum delay in milliseconds for `pace=auto` loops (default 1 minute); marker and fallback delays are clamped to at least this value. |
 | `loop.self_paced.max_interval_ms` | `3600000` | Maximum delay in milliseconds for `pace=auto` loops (default 1 hour); marker and fallback delays are clamped to at most this value. |
+| `goal.enabled` | `true` | Inject the bundled goal extension (`extensions/goal.ts`) into parent RPC processes. `false` disables the goal extension; the health check reports it as disabled. |
+| `goal.default_turns` | `100` | Default turn budget when `/goal … --turns` is omitted (`0` = unlimited). |
+| `goal.max_tokens` | `0` | Goal-wide budget on the accumulated tokens of the goal's own turns (input + output + cache read + cache write); hitting it pauses with `budget_exhausted` and `budget_hit = "tokens"` (`0` = unlimited). |
+| `goal.max_cost` | `0` | Goal-wide budget in USD on the accumulated cost of the goal's own turns; may be fractional (`0` = unlimited; pauses with `budget_hit = "cost"`). |
+| `goal.max_wall_ms` | `0` | Goal-wide budget in milliseconds on the accumulated **active** wall time — time spent while the goal is not paused or terminal, so a goal left paused overnight does not spend it (`0` = unlimited; pauses with `budget_hit = "wall"`). |
+| `goal.no_progress_limit` | `3` | Pause with `no_progress` after this many consecutive `continue` verdicts with `progress = false` (`0` disables the guardrail). |
+| `goal.evaluator.model` | `nil` | Evaluator model as `provider/modelId`; `nil` uses the current session's model. An unavailable configured model falls back to the session model with a warning. |
+| `goal.evaluator.thinking_level` | `"low"` | Thinking level for the independent evaluator call. |
+| `goal.evaluator_max_chars` | `20000` | Character cap on the evaluator prompt's goal brief + turn excerpt (assistant text and tool summary plus recent verdicts). |
+| `goal.evaluator_timeout_ms` | `120000` | Deadline in milliseconds for one evaluator reply. On expiry the request is aborted and the attempt counts as a failed evaluation (retried once; two consecutive turn failures pause with `evaluator_error`). |
+| `goal.verify_timeout_ms` | `120000` | Timeout in milliseconds for the `verify` command (`sh -c`, session cwd). |
+| `goal.verify_max_output_bytes` | `8192` | Captured verify output bytes kept for feedback (the tail). A feedback budget, not a kill threshold: the command is not terminated for printing more. |
+| `goal.stop_policy.command` | `""` | Optional `sh -c` command that can override the evaluator's verdict. It receives a JSON brief on stdin (`goal`, `verdict`, `plan_path`) and must print `{"verdict":"done|continue|blocked","reason?","evidence?","progress?"}`; a non-zero exit, timeout, empty or unparsable stdout is ignored (the evaluator's verdict stands) with one warning. A `continue` from the policy skips the verify gate. `""` (default) disables it. |
+| `goal.stop_policy.timeout_ms` | `30000` | Kill deadline in milliseconds for one stop-policy run. |
+| `goal.resume_policy` | `"recovered"` | What happens to an `active` goal found on a loaded branch (`/tree`, fork, clone, reopen): `"recovered"` pauses it with `paused(recovered)` and needs an explicit `/goal resume`; `"auto"` keeps it active and starts the next goal turn as soon as the session is idle. |
 | `todo.enabled` | `true` | Inject the todo extension, giving the Agent the `todo_write` tool. |
 | `todo.remind_after_turns` | `3` | Turns without a `todo_write` call before the stale-list reminder fires (`0` disables it). |
 | `todo.max_items` | `20` | Item cap per list; exceeding it rejects the call. |
@@ -1092,7 +1152,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `compaction.extension.prune.high_water` | `0.7` | Context fill at which pruning starts. |
 | `compaction.extension.prune.min_turns` | `8` | Never prune inside the last N turns. |
 | `compaction.extension.owner.detect` | `true` | Notice a third-party compaction extension taking over and say so once. |
-| `title.enabled` | `true` | Give an unnamed session a display name. |
+| `title.enabled` | `true` | Give an unnamed session a display name (from the user message, or from the objective recorded by the session's earliest `pi2_goal_state` entry that carries one, when the session has no user message). |
 | `title.max_chars` | `40` | Codepoint ceiling for a generated title; a backstop behind `max_width`. |
 | `title.max_width` | `32` | Display-column ceiling: a CJK title gets ~16 characters, a Latin one all 32. |
 | `title.lang` | `nil` | `nil` follows the conversation's language; or pin e.g. `"zh-CN"`. |
@@ -1131,6 +1191,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 A few of these need more than a table row:
 
 - `loop` controls timed loops (see [Usage → Loops](usage.md#loops)): `default_interval_ms` is the interval used when `/loop` omits one (default 10 minutes), `max_consecutive_failures` pauses a loop after that many failed turns, `context` selects the per-round context mode (`"reuse"` default, or `"fresh"` to run each round in a clean dedicated `loop_round` child session — see [Usage → Context modes](usage.md#context-modes)), and `keep_rounds` (default `5`) keeps the most recent N fresh-round manifest rows per loop while all round JSONL session files remain on disk. Both are read from live configuration when a loop starts a round and validated then; invalid values fall back to the defaults (`"reuse"`, `5`), and an explicit `context=fresh|reuse` in the command or API overrides `loop.context`. `loop.cron` configures cron/at schedules: `default_tz` is the IANA time zone used when `tz=` is omitted (`nil` uses the local time zone) and `jitter_ms` (default `0`, off) adds a random delay of up to that many milliseconds to cron occurrences. `cron=`/`at=` cannot be combined with an interval or a leading duration (or with each other), and `tz=` requires `cron=` or `at=`. `loop.self_paced` configures `pace=auto` loops: `min_interval_ms` (default `60000`) and `max_interval_ms` (default `3600000`) bound the next-round delay chosen by the model's HTML marker; a missing, invalid or duplicate/non-trailing marker falls back to the loop's base `interval_ms` (defaulting to `loop.default_interval_ms` when no interval was given), clamped to the same `[min_interval_ms, max_interval_ms]` bounds, while a valid marker outside the bounds is clamped to them (both warn, deduplicated per loop state). The bounds are read from live configuration at settle time and validated then — invalid bounds such as `min_interval_ms > max_interval_ms` fall back to the defaults (`60000`/`3600000`); changing the config applies to the next settled round without restarting loops. `loop.panel` positions the Loops panel (`position`, `width`, `height`, `order` — default right column, 0.2 width, 0.35 height, order 1) and decides when it opens: `auto_open` opens it when the current tab's session gains a loop (closing an auto-opened panel when the last loop is removed unless focused), and `open_with_chat` (default false) opens it with the chat. The statusline `loop` component uses `labels.loop_message` (default `↻`) and is included in the default left layout after `queue`. Loops are session-scoped and persisted per session by default: each session's loop list is stored as a JSON file under `persist_dir` (default `stdpath("data")/pi/loops`) and restored when that session is reopened, including after a restart; `persist = false` disables all loop disk persistence. Persisted cron/at records keep their schedule fields (`cron`, optional `tz` and the next wall time) so the schedule survives a restart and missed occurrences are not replayed. Restored records are revalidated: paused loops stay paused, a saved running loop returns waiting, an overdue interval loop runs at most one catch-up round once the session is idle, future due times keep their remaining delay, and expired or `max_iterations`-reached loops are dropped. Closing a session/tab, stopping its RPC process or quitting preserves the record; stopping the last loop or replacing the conversation deletes it.
+- `goal` controls session goals (see [Goal](goal.md)): `enabled` bundles `extensions/goal.ts` into parent RPC processes; `default_turns` is the budget when `--turns` is omitted; `max_tokens`, `max_cost` and `max_wall_ms` are goal-wide budgets on the goal's own turn spend (`0` = unlimited, `max_cost` may be fractional, wall time counts only the time the goal is active); `no_progress_limit` sets the consecutive no-progress guardrail (`0` disables); `evaluator.model` pins a `provider/modelId` (nil = session model, unavailable falls back with a warning) and `evaluator.thinking_level` defaults to `low`; `evaluator_max_chars` bounds the evaluator prompt excerpt and `evaluator_timeout_ms` bounds one evaluator reply; `verify_timeout_ms` and `verify_max_output_bytes` bound the verify command and the output kept for feedback; `stop_policy.command` / `stop_policy.timeout_ms` add an optional shell hook that can override the evaluator's verdict, and `resume_policy` chooses whether an `active` goal found on a loaded branch is paused (`"recovered"`, default) or resumed automatically (`"auto"`). `goal.panel` positions the Goal panel (`position`, `width`, `height`, `order`, `auto_open`, `open_with_chat`). All goal options — including `enabled` — reach already-running processes through the runtime JSON file `PI_NVIM_GOAL_FILE`, re-read live on each use, so a live `setup()` change applies without respawning the session; an unreadable or corrupt runtime file reuses the last good config and otherwise fails closed (`enabled = false`, warned once), so a broken options file never resumes the loop on stale defaults. `enabled` additionally gates whether a newly spawned parent RPC process gets the extension injected, so re-enabling after disabling takes a fresh session. Invalid values fall back to the defaults.
 - `completion.compact_paths` disambiguates level by level: two `init.lua` candidates become `pi/init.lua` and `ui/init.lua`, and only the pair that still collides grows another parent segment. `completion.prompt_labels` disambiguates against the mentions **of that prompt**, never the project file list, and the label is skipped while the cursor is inside the mention — so the mention you are editing always shows its real path. Neither key ever changes what is sent: the message, a yank of it and the transcript all carry the real path.
 - `ask` configures the [ask tool](ask.md): the model blocks on up to `max_questions` questions with at most `max_options` options each. `ask.enabled` applies live — the extension re-reads the published options on every tool call, so `false` takes effect on the next turn and a questionnaire already on screen stays answerable; sub-sessions never get the tool. `ask.keys` is read when the float opens.
 - `subagent.tools` narrows the tools a **child** sub-session may call, and is deliberately absent from the defaults: `nil` *is* the default — every child inherits every tool. Set it to a list of tool names (`{ "read", "grep", "find", "ls" }`) and each child spawned from then on runs with `pi --tools read,grep,find,ls`. That list **replaces** the child's whole tool selection rather than adding to it, so it must name every tool the child needs, and an empty array is rejected (`tools must list at least one tool; omit it to inherit every tool`) instead of meaning "no tools". MCP is the one exception to "the list is the whole switch": pi keeps MCP tools registered whatever the list says, but their default `codemode` exposure leaves them reachable only from `codemode` or `tool_search`, which the allowlist itself can filter away. A child whose list names neither is spawned with `--no-mcp`, so it connects no server and pi does not warn that its MCP tools are unreachable; name `codemode` / `tool_search` (`mcp__…`, patterns and `+`/`-` entries count too) to keep MCP in that child. A single `dispatch_subagents` spawn can override the setting per item, and the resolved allowlist is persisted per child — see [Sessions → Constraining a child's tools](sessions.md#constraining-a-childs-tools).

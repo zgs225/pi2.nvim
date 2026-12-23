@@ -307,6 +307,40 @@ export function stripUserPreamble(text: string, budget: number): string {
 	return clipChars(out, budget);
 }
 
+/**
+ * First-attempt basis for a session with no user message: the objective of the
+ * earliest `/goal` state entry.
+ *
+ * Why: a `/goal` run is driven entirely by `custom_message` turn prompts and
+ * `pi2_goal_state` entries — it has no `role:"user"` message at all, so the
+ * user-text scan yields "" and the session would stay unnamed forever. The
+ * objective (plus `done_when` when present) is the user's request in that shape,
+ * so it feeds the same T1 prompt. Malformed entries are skipped, never thrown on.
+ */
+export function goalObjectiveBasis(
+	entries: readonly { type?: unknown; customType?: unknown; data?: unknown }[],
+): string {
+	if (!Array.isArray(entries)) return "";
+	for (const entry of entries) {
+		if (entry === null || typeof entry !== "object") continue;
+		if (entry.type !== "custom" || entry.customType !== "pi2_goal_state") continue;
+		const data = entry.data;
+		if (data === null || typeof data !== "object" || Array.isArray(data)) continue;
+		const record = data as { v?: unknown; goal?: unknown };
+		if (record.v !== 1) continue;
+		const goal = record.goal;
+		if (goal === null || typeof goal !== "object" || Array.isArray(goal)) continue;
+		const goalRecord = goal as { objective?: unknown; done_when?: unknown };
+		if (typeof goalRecord.objective !== "string") continue;
+		const objective = goalRecord.objective.replace(/\s+/g, " ").trim();
+		if (objective === "") continue;
+		const doneWhen =
+			typeof goalRecord.done_when === "string" ? goalRecord.done_when.replace(/\s+/g, " ").trim() : "";
+		return doneWhen === "" ? objective : `${objective} (done when: ${doneWhen})`;
+	}
+	return "";
+}
+
 /** Flatten a shell command into one title-friendly line. */
 function flattenCommand(command: string, limit: number): string {
 	const flat = command.replace(/\s+/g, " ").trim();

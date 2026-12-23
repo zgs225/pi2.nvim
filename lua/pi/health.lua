@@ -564,6 +564,49 @@ M.check = function()
         end
     end
 
+    -- ── Bundled goal extension ─────────────────────────────────────────
+    local goal_cfg = Config.options.goal or {}
+    if goal_cfg.enabled == false then
+        vim.health.ok("bundled goal extension disabled (`goal.enabled = false`)")
+    else
+        local goal_path = Cli.goal_extension_path()
+        if vim.uv.fs_stat(goal_path) then
+            vim.health.ok("bundled goal extension found (`" .. goal_path .. "`)")
+        else
+            vim.health.warn("bundled goal extension not found at " .. goal_path, {
+                "Reinstall pi2.nvim or set `goal = { enabled = false }` to disable session goals",
+                "Without it `/goal` and :PiGoal are unavailable",
+            })
+        end
+
+        local goal_min = Compat.goal_min_supported
+        if not pi_version then
+            vim.health.warn("Could not verify pi version against the goal requirement (pi >= " .. goal_min .. ")", {
+                "Fix the pi version detection above, or set `goal = { enabled = false }` to disable session goals",
+            })
+        else
+            local cmp_goal = Compat.compare_versions(pi_version, goal_min)
+            if cmp_goal == nil then
+                vim.health.warn(
+                    "Could not compare pi version `" .. pi_version .. "` against the goal minimum `" .. goal_min .. "`"
+                )
+            elseif cmp_goal < 0 then
+                vim.health.warn(
+                    "pi version `" .. pi_version .. "` is older than the goal minimum `" .. goal_min .. "`",
+                    {
+                        "Upgrade pi to " .. goal_min .. "+ so the goal extension loads",
+                        "With an older pi the extension fails to load and `/goal` is unavailable — no crash",
+                        "Set `goal = { enabled = false }` to silence this check",
+                    }
+                )
+            else
+                vim.health.ok(
+                    "pi version `" .. pi_version .. "` satisfies the goal requirement (pi >= " .. goal_min .. ")"
+                )
+            end
+        end
+    end
+
     -- ── Three-column layout ───────────────────────────────────────────
     -- The layout resolves itself from config at open time, so the only thing
     -- worth reporting here is a configuration the user cannot see fail:

@@ -124,6 +124,7 @@
 ---@field thinking string
 ---@field compaction string
 ---@field loop_message string
+---@field goal_message string
 ---@field attachment string
 ---@field attachments string
 ---@field error string
@@ -141,6 +142,7 @@
 ---| "thinking"
 ---| "queue"
 ---| "loop"
+---| "goal"
 ---| "spinner"
 
 ---@class pi.StatusLineLayout
@@ -312,6 +314,38 @@
 ---@field panel pi.LoopPanelConfig
 ---@field cron pi.LoopCronConfig Cron/at schedule options
 ---@field self_paced pi.LoopSelfPacedConfig Delay bounds for `pace=auto` loops
+
+---@class pi.GoalEvaluatorConfig
+---@field model? string|nil Model reference for the independent goal evaluator (nil uses the session model)
+---@field thinking_level? string Thinking level for the goal evaluator (default "low")
+
+---@class pi.GoalPanelConfig The Goal panel opened by `:PiGoal` (or automatically on goal start)
+---@field position "left"|"right" Side column (left/right) the panel lives in (default "right")
+---@field width number Column width when the panel opens a side column on its own: columns (>=1) or a fraction of the editor width (<1, default 0.2)
+---@field height number Stacked panel height: fraction of the shared column when < 1 (default 0.4), absolute lines when >= 1
+---@field order number Stacking order inside the shared side column, lower sorts first (default 2)
+---@field auto_open boolean Open the panel when a goal starts in the current tab's session (default true)
+---@field open_with_chat boolean Open the panel together with the chat and keep it through layout switches (default false)
+
+---@class pi.GoalConfig Session-scoped goal (`/goal`, `:PiGoal`)
+---@field enabled? boolean Inject the bundled goal extension into parent RPC processes (default true)
+---@field default_turns? integer Turns a goal may run when `--turns` is omitted (default 100; there is no hard upper bound, and `0` means no turn budget)
+---@field max_tokens? integer Goal-wide budget on accumulated turn tokens (input + output + cache read + cache write); `0` = unlimited (default 0)
+---@field max_cost? number Goal-wide budget in USD on accumulated turn cost; may be fractional, `0` = unlimited (default 0)
+---@field max_wall_ms? integer Goal-wide budget on accumulated ACTIVE wall time in milliseconds (time spent while the goal is not paused or terminal); `0` = unlimited (default 0)
+---@field no_progress_limit? integer Consecutive no-progress evaluator verdicts before the goal pauses (default 3; `0` disables the guard)
+---@field evaluator? pi.GoalEvaluatorConfig Independent evaluator model/thinking settings
+---@field evaluator_max_chars? integer Maximum transcript characters sent to the evaluator (default 20000)
+---@field evaluator_timeout_ms? integer Timeout for one evaluator reply in milliseconds (default 120000); a timeout counts as a failed evaluation
+---@field verify_timeout_ms? integer Timeout for the verification command in milliseconds (default 120000)
+---@field verify_max_output_bytes? integer Maximum captured verification output bytes (default 8192)
+---@field stop_policy? pi.GoalStopPolicyConfig Pluggable verdict override for goals
+---@field resume_policy? "recovered"|"auto" What to do with an `active` goal found on a loaded branch: `recovered` pauses it (default), `auto` keeps it running
+---@field panel? pi.GoalPanelConfig Goal panel geometry and auto-open policy
+
+---@class pi.GoalStopPolicyConfig Pluggable goal verdict override: a `sh -c` command reading JSON on stdin
+---@field command? string Shell command printing one JSON verdict; `""` disables the policy (default "")
+---@field timeout_ms? integer Kill deadline for one policy run in milliseconds (default 30000)
 
 ---@class pi.CompactionCleanerConfig Bounded, deterministic file lists for pi's default compaction (no LLM)
 ---@field enabled? boolean Bound the file lists before pi summarises (default true)
@@ -575,6 +609,7 @@
 ---@field sessions_list pi.SessionsListConfig
 ---@field tasks_panel pi.TasksPanelConfig
 ---@field loop pi.LoopConfig Session-scoped timed loops (`/loop`, `:PiLoop`)
+---@field goal pi.GoalConfig Session-scoped persistent goal (`/goal`, `:PiGoal`): a stated objective with an independent evaluator, auto-continuing until verified done; turns default to 100 with no hard upper bound, `turns = 0` means no budget, and a recovered goal resumes paused
 ---@field background_tasks pi.BackgroundTasksConfig Completion-wake policy for the bundled background-bash extension (see doc/extensions.md#the-completion-wake-gate)
 ---@field compaction? pi.CompactionConfig Compaction observability (the :PiCompactions timeline, the statusline countdown) and the bundled pi2-compaction extension
 ---@field diff_review pi.DiffReviewConfig
@@ -676,6 +711,7 @@ local defaults = {
         thinking = "󰟶",
         compaction = "󰏗",
         loop_message = "↻",
+        goal_message = "◎",
         attachment = "",
         attachments = "",
         error = "",
@@ -700,7 +736,7 @@ local defaults = {
     },
     statusline = {
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "goal", "  ", "loop", "  ", "compaction" },
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
         },
@@ -901,6 +937,35 @@ local defaults = {
             width = 0.2,
             height = 0.35,
             order = 1,
+            auto_open = true,
+            open_with_chat = false,
+        },
+    },
+    goal = {
+        enabled = true,
+        default_turns = 100,
+        max_tokens = 0,
+        max_cost = 0,
+        max_wall_ms = 0,
+        no_progress_limit = 3,
+        evaluator = {
+            model = nil,
+            thinking_level = "low",
+        },
+        evaluator_max_chars = 20000,
+        evaluator_timeout_ms = 120000,
+        verify_timeout_ms = 120000,
+        verify_max_output_bytes = 8192,
+        stop_policy = {
+            command = "",
+            timeout_ms = 30000,
+        },
+        resume_policy = "recovered",
+        panel = {
+            position = "right",
+            width = 0.2,
+            height = 0.4,
+            order = 2,
             auto_open = true,
             open_with_chat = false,
         },
@@ -1157,6 +1222,10 @@ function M.setup(opts)
     -- before_agent_start event, so live setup() calls apply without respawning
     -- the RPC process (same rationale as todo/title/bg-tasks).
     require("pi.ask").publish(M.options.ask)
+
+    -- The bundled goal extension re-reads its options from a runtime file on
+    -- every relevant event; same live-reload rationale as todo/ask.
+    require("pi.goal").publish(M.options.goal)
 end
 
 --- Resolve a config value that may be a function, merging the result with

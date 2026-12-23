@@ -1209,6 +1209,20 @@ local function is_idle(session)
     return true
 end
 
+--- Whether the loaded goal module reports an active goal for `session`.
+--- Only inspects `package.loaded`: the loop scheduler must never force-load
+--- the goal module on a startup or idle path.
+---@param session any
+---@return boolean
+local function goal_is_active(session)
+    local Goal = package.loaded["pi.goal"]
+    if type(Goal) ~= "table" or type(Goal.is_active) ~= "function" then
+        return false
+    end
+    local ok, active = pcall(Goal.is_active, session)
+    return ok and active == true
+end
+
 --- Whether the user's config allows automatic session titles (default: on).
 ---
 --- Read at call time like every other config value, so a live `setup()` call
@@ -2954,6 +2968,13 @@ process_session = function(state, session, now)
         state.process_pending = true
         return
     end
+    -- A session goal owns the conversation while active: defer timed loops
+    -- without consuming or rescheduling their due times. The timer re-arms at
+    -- the idle fallback interval, and `M.on_goal_state_change` wakes the
+    -- scheduler immediately once the goal stops being active.
+    if goal_is_active(session) then
+        return
+    end
     state.processing = true
     state.process_pending = false
     revalidate_cron_loops(state, now)
@@ -4294,6 +4315,26 @@ function M.on_session_idle(session)
     end
     flush_pending_loop_title(session)
     if state.active_run then
+        return
+    end
+    local now = current_ms()
+    process_session(state, session, now)
+    commit(state, session, now)
+end
+
+--- Re-evaluate deferred loops after a session goal changes state. When the
+--- goal is still active this is a no-op; once it is not active, any due loops
+--- are processed immediately instead of waiting for the fallback timer.
+---@param session pi.Session
+function M.on_goal_state_change(session)
+    if session == nil then
+        return
+    end
+    local state = get_state(session)
+    if not state or state._invalid or state.active_run then
+        return
+    end
+    if goal_is_active(session) then
         return
     end
     local now = current_ms()

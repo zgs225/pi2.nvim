@@ -295,6 +295,13 @@ function M.ask_extension_path()
     return plugin_root() .. "/extensions/ask.ts"
 end
 
+--- Absolute path to the bundled pi extension backing the session goal
+--- (`/goal`, evaluator, auto-continue).
+---@return string
+function M.goal_extension_path()
+    return plugin_root() .. "/extensions/goal.ts"
+end
+
 --- Absolute path to the bundled pi extension reporting the backend model
 --- scope (pi --models / enabledModels) for :PiSelectModel fallback.
 ---@return string
@@ -540,6 +547,20 @@ function M.command(opts)
         if vim.fn.filereadable(todo_ext) == 1 then
             cmd[#cmd + 1] = "--extension"
             cmd[#cmd + 1] = todo_ext
+        end
+    end
+    -- Inject the goal extension into parent processes only (like ask: a child
+    -- session cannot own the user's goal). Its options travel via a runtime
+    -- file re-read by the extension, so live setup() calls apply without
+    -- respawning the RPC process.
+    if opts.subagent ~= false then
+        local goal = Config.options.goal or {}
+        if goal.enabled ~= false then
+            local goal_ext = M.goal_extension_path()
+            if vim.fn.filereadable(goal_ext) == 1 then
+                cmd[#cmd + 1] = "--extension"
+                cmd[#cmd + 1] = goal_ext
+            end
         end
     end
     -- Inject the ask extension into parent processes only: a sub-session can

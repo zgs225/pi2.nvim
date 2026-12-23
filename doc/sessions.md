@@ -205,6 +205,12 @@ The difference in one line: **fork** rewinds to an earlier turn and lets you re-
 
 Both operations are refused while the agent is streaming, and both can be **cancelled by extensions** via the `session_before_fork` hook: when an extension refuses the operation (the response carries `cancelled`), nothing happens — no new session, no error.
 
+## Goal state across branches
+
+A session's active [goal](goal.md) is persisted **inside its JSONL branch** as custom entries (`pi2_goal_state` for each transition and `pi2_goal_digest` for compact snapshots), excluded from the LLM context. On startup and on branch changes the backend folds the entries on the current branch via `ctx.sessionManager.getBranch()` and sends the frontend a digest summary, so the Goal panel and statusline stay in sync without the frontend scanning session history or calling `get_entries` (keeping startup within budget).
+
+Because state is branch-scoped, `/tree` navigation, `:PiFork` and `:PiClone` inherit the goal state of the branch they load; work on an abandoned branch does not pollute the restored branch. An `active` goal found on a loaded or switched branch is paused as `paused(recovered)` rather than silently continuing across the restart/branch change — run `/goal resume` to continue. Non-terminal paused goals stay paused; `achieved` and `blocked` are preserved (an achieved goal is terminal). Automatic goal continuation prompts are persisted as custom messages (`pi2_goal_turn`, `display = true`) and therefore replay with the branch; the history shows a UI-only `◎ Goal · turn <n>/<max>` label (`◎ Goal · turn <n>` without a budget) for them. Read-only child sessions and fresh loop rounds do not own goals. See [Goal → Persistence and branches](goal.md#persistence-and-branches).
+
 ## Sessions overview (:PiSessions)
 
 When you run several sessions across tabs, `:PiSessions` gives you a single dashboard of everything that is live. It lists **active tab sessions** in tabline order, with **indented child rows** underneath each parent for its **active or unread** sub-sessions. Closed (`dormant`), settled agent workers, and acknowledged completions are hidden from this list to keep it clean — recall them with `:PiSubSwitch` (all manifest children, including dormant). The Agent's `list_subagents` tool still sees every child for reuse via `dispatch_subagents({ target, message })` (dormant children are revived).
@@ -262,10 +268,12 @@ The viewer's footer statusline (context, model, thinking level, plus the todo su
 
 pi itself does not name sessions: `session_info.name` is only written when someone calls `setSessionName`. With `title` enabled (on by default), pi2.nvim injects a small extension (`extensions/title.ts`) into every RPC process that closes this gap in **two phases**:
 
-1. **Draft** — right after the **first turn** of a run, from the user message alone.
+1. **Draft** — right after the **first turn** of a run, from the user message alone (or from the goal objective when the session has no user message — see below).
 2. **Refine** — once per session, when the run settles, from the **tail** of the conversation.
 
 The name flows through the normal `session_info_changed` path — `:PiSessions` / `:PiResume` pick it up with no extra plumbing.
+
+A session can have **no user message at all**: a [`/goal`](goal.md)-driven session's turns arrive as `pi2_goal_turn` custom messages, and the request lives in its goal instead. For that shape the draft basis is the objective carried by the session's **earliest `pi2_goal_state` entry that has one**, with ` (done when: …)` appended when the goal records a done-when condition (see [Goal → Persistence and branches](goal.md#persistence-and-branches)); it is the user's request in that shape, so the two phases work unchanged — the draft names the goal, and the refinement still settles it when the run settles. Without the fallback such a session stayed unnamed, because the user-text scan finds nothing to name.
 
 Why two phases: the first turn is a poor naming moment on its own. Measured over 3 925 real sessions, **28.5%** of first assistant turns carry no text at all (pure tool calls) and **99%** of the rest open with narration (`I'll start by…`), while the sentence that actually summarizes the work first appears much later. Titling by the head locks in the opening framing; titling by the tail names what the session became. So the draft is built from the cleaned **request**, and the refinement from the **outcome**.
 

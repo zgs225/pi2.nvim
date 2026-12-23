@@ -52,6 +52,7 @@ What π² does bind on its own:
 - The [background tasks](#background-tasks-panel-pitasks) panel keys inside the list.
 - The [compactions timeline](#compactions-panel-picompactions) keys inside the list.
 - The [Loops panel](#loops-panel-piloop) keys inside the list.
+- The [Goal panel](#goal-panel-pigoal) keys inside the list, and the [Goal form](#goal-form-goal-edit-pigoal-edit) keys inside the form.
 - The [Loop builder](#loop-builder-loop-piloop-form) keys inside the form.
 
 ## Background tasks panel (`:PiTasks`)
@@ -104,6 +105,36 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 | `?` | Toggle the help overlay |
 
 The read-only preview float (filetype `pi-loops-preview`) carries buffer-local `p` and `q` mappings that close it.
+
+## Goal panel (`:PiGoal`)
+
+`:PiGoal` with no arguments toggles the Goal panel for the current tab's session (see
+[Usage → Goal](usage.md#goal) and [UI → Goal](ui.md#goal-pigoal)). All mappings are **buffer-local**
+on the shared panel buffer (filetype `pi-goal`):
+
+| Key | Action |
+| --- | --- |
+| `<Space>` | Pause / resume the current goal |
+| `e` | Open the Goal form (`/goal edit`) |
+| `x` | Clear the goal (confirms first) |
+| `q` | Close the panel |
+| `<Esc>` | Close the panel |
+| `?` | Toggle a help overlay listing these keys |
+
+A dim `PiPanelTitle` hint line under the title reads `? help · q close`.
+
+## Goal form (`/goal edit`, `:PiGoal edit`)
+
+`/goal edit`, `:PiGoal edit`, and `e` in the Goal panel open the Goal form (see
+[Goal → Form](goal.md#form-goal-edit) and [Interface → Goal](ui.md#goal-pigoal)). All mappings are
+**buffer-local** on the read-only form float (filetype `pi-goal-form`) and normal mode only:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the rows, without wrapping |
+| `<CR>` | Edit the selected field in an input dialog (multiline for Objective), or submit on the **Save goal** row |
+| `s` | Submit the form |
+| `q`, `<Esc>` | Cancel and close the form with no change to the goal |
 
 ## Loop builder (`/loop`, `:PiLoop form`)
 
@@ -177,6 +208,8 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
 | `pi-loops` | The [Loops panel](#loops-panel-piloop) list (`:PiLoop`) |
 | `pi-loops-preview` | The read-only loop details preview float (`p` in the Loops panel) |
+| `pi-goal` | The [Goal panel](#goal-panel-pigoal) (`:PiGoal`) |
+| `pi-goal-form` | The [Goal form](#goal-form-goal-edit-pigoal-edit) float (`/goal edit`, `:PiGoal edit`, `e` in the Goal panel) |
 | `pi-loop-form` | The interactive [Loop builder](#loop-builder-loop-piloop-form) form float (bare `/loop`, `:PiLoop form`, `n` in the Loops panel) |
 | `pi-diff-review` | The `:PiDiff` session diff review file list (left area of the panel) |
 

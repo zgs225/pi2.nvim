@@ -7,6 +7,7 @@
 ---@field bg_tasks_min_supported string minimum pi version for the bundled background bash tasks extension (extensions/bg-tasks.ts)
 ---@field compaction_min_supported string minimum pi version for the bundled compaction extension (extensions/compaction.ts)
 ---@field progress_updates_min_supported string minimum pi version for the bundled progress-update extension (extensions/progress-updates.ts)
+---@field goal_min_supported string minimum pi version for the bundled goal extension (extensions/goal.ts)
 local M = {
     -- Keep these in sync with release validation notes.
     min_supported = "0.65.2",
@@ -55,6 +56,10 @@ local M = {
     -- never fires (no crash) and long runs stay one collapsed group until the
     -- final answer; L1 still applies when `systemPromptOptions` exists.
     progress_updates_min_supported = "0.87.0",
+    -- The goal extension uses agent_settled, modelRegistry.complete,
+    -- appendUsage and the context hook; verified on pi 1.10.0. Below the floor
+    -- the extension fails to load and /goal is unavailable — no crash.
+    goal_min_supported = "1.10.0",
 }
 
 ---@param version string

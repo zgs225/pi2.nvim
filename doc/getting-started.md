@@ -123,7 +123,7 @@ A healthy install reports OK for all of these (the exact lines come from `lua/pi
 - `layout.side.full_tab` holds a supported value, and the chat column is wide enough at your current
   editor width (`Chat column <n> columns wide at <m> editor columns`).
 - The bundled extensions π² injects (`tree`, auto-title, model-scope bridge, background bash tasks,
-  compaction, ask) are present, and the pi version satisfies each one's floor.
+  compaction, ask, goal) are present, and the pi version satisfies each one's floor.
 
 Optional-plugin lines (`img-clip.nvim`, `blink.cmp`) are informational. An abridged healthy report:
 
