@@ -1423,6 +1423,15 @@ end
 --- label: registers the entry and the turn's response anchor at `row`, which
 --- is the segment's first content row. A no-op unless a segment is pending
 --- (only grouped mode sets that flag), so classic output is untouched.
+---
+--- The entry's anchor is LEFT-gravity on purpose. `row` is usually the buffer's
+--- last row at this point — the trailing breathing blank the message's first
+--- text delta grows into (`_render_stream_text` computes `landing` from the
+--- pre-append line count) — and the streamed text is written into that same
+--- row. With `right_gravity` the mark would be dragged to the END of the whole
+--- message, so the message's own rows would fall inside the previous entry's
+--- range: for a turn whose earlier assistant message was tool-only that previous
+--- entry has no text, and `gy` on the message reported "nothing to copy".
 ---@param row integer 0-indexed candidate content row
 function History:_open_agent_segment(row)
     if not self._pending_agent_segment then
@@ -1430,7 +1439,7 @@ function History:_open_agent_segment(row)
     end
     self._pending_agent_segment = false
     row = math.min(math.max(0, row), math.max(0, vim.api.nvim_buf_line_count(self._buf) - 1))
-    self:_register_entry("assistant", row)
+    self:_register_entry("assistant", row, nil, { left_gravity = true })
     local response_extmark_id = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
     if not self._current_turn_first_agent_response_extmark_id then
         self._current_turn_first_agent_response_extmark_id = response_extmark_id
@@ -4524,11 +4533,14 @@ function History:_realign_hidden_runs()
     end
 end
 
---- The anchor namespaces a user block owns, with the gravity each must keep.
+--- The anchor namespaces a user block owns.
 --- `_realign_user_blocks` rewrites the whole block, and `nvim_buf_set_lines`
 --- collapses the extmarks inside a replaced range (to its end when
 --- `right_gravity` is on), which would move a turn anchor off its label row and
 --- break `[[` / `]]` and `yy`. They are captured and written back explicitly.
+--- `right_gravity` is the fallback for a mark whose gravity cannot be read; the
+--- captured value wins, because a grouped segment entry is left-gravity (see
+--- `_open_agent_segment`) and must keep it to stay on its content row.
 local BLOCK_ANCHORS = {
     { ns = turn_ns, right_gravity = true },
     { ns = entry_ns, right_gravity = true },
@@ -4549,12 +4561,20 @@ local function capture_block_anchors(buf, from_row, to_row)
     for _, spec in ipairs(BLOCK_ANCHORS) do
         local marks = vim.api.nvim_buf_get_extmarks(buf, spec.ns, { from_row, 0 }, { to_row - 1, -1 }, {})
         for _, mark in ipairs(marks) do
+            -- `nvim_buf_get_extmarks` does not report gravity; read it per mark so
+            -- a left-gravity entry survives the rewrite.
+            local right_gravity = spec.right_gravity
+            local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, buf, spec.ns, mark[1], { details = true })
+            local details = ok and pos and pos[3] or nil
+            if type(details) == "table" and details.right_gravity ~= nil then
+                right_gravity = details.right_gravity == true
+            end
             out[#out + 1] = {
                 ns = spec.ns,
                 id = mark[1],
                 row = mark[2] - from_row,
                 col = mark[3],
-                right_gravity = spec.right_gravity,
+                right_gravity = right_gravity,
             }
         end
     end
@@ -8563,12 +8583,16 @@ end
 ---@param kind "user"|"assistant"
 ---@param label_row integer 0-indexed row of the message's label
 ---@param text? string raw message text (assistant text arrives at the next boundary)
-function History:_register_entry(kind, label_row, text)
+---@param opts? { left_gravity?: boolean } a grouped label-less segment anchors the
+---        row its content grows into, so its mark must stay on that row (see
+---        `_open_agent_segment`); every other entry anchors a row that is already
+---        final and keeps the default right gravity
+function History:_register_entry(kind, label_row, text, opts)
     if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
         return
     end
     local anchor = vim.api.nvim_buf_set_extmark(self._buf, entry_ns, label_row, 0, {
-        right_gravity = true,
+        right_gravity = not (opts and opts.left_gravity),
     })
     self._entries[#self._entries + 1] = { kind = kind, anchor = anchor, text = text }
 end
@@ -8610,10 +8634,12 @@ function History:_resolved_entries()
         return resolved
     end
     local kept = {}
+    local order = 0
     for _, entry in ipairs(self._entries) do
         local row = extmark_row(self._buf, entry_ns, entry.anchor)
         if row then
-            resolved[#resolved + 1] = { entry = entry, start_row = row }
+            order = order + 1
+            resolved[#resolved + 1] = { entry = entry, start_row = row, order = order }
             kept[#kept + 1] = entry
         end
     end
@@ -8621,8 +8647,36 @@ function History:_resolved_entries()
         self._entries = kept
     end
     table.sort(resolved, function(a, b)
-        return a.start_row < b.start_row
+        if a.start_row ~= b.start_row then
+            return a.start_row < b.start_row
+        end
+        -- Equal rows have no meaningful order of their own; insertion order is
+        -- the deterministic stand-in (`table.sort` is not stable, and the row
+        -- ownership below depends on the order).
+        return a.order < b.order
     end)
+    -- Two entries can still share a start row (an empty grouped segment opened
+    -- on the row a later message's text grew into, or a re-anchor that collapsed
+    -- a mark onto its neighbour). `end_row = next.start_row - 1` would give the
+    -- first of the pair an empty range, so the LAST one owns the rows by luck —
+    -- and if that one is the textless entry the whole block copies as nothing.
+    -- Keep one entry per start row, preferring the one that carries text.
+    local unique = {}
+    for _, item in ipairs(resolved) do
+        local prev = unique[#unique]
+        if prev and prev.start_row == item.start_row then
+            local prev_text = prev.entry.text or ""
+            local item_text = item.entry.text or ""
+            -- Prefer text over no text; between two text-bearing (or two empty)
+            -- siblings the newer message owns the rows.
+            if item_text ~= "" or prev_text == "" then
+                unique[#unique] = item
+            end
+        else
+            unique[#unique + 1] = item
+        end
+    end
+    resolved = unique
     local last = vim.api.nvim_buf_line_count(self._buf) - 1
     for i, item in ipairs(resolved) do
         -- A message owns everything up to the next label: its prose, the tool /
