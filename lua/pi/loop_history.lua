@@ -485,27 +485,27 @@ local ROUND_START_FIELDS = {
 local function load_content(path)
     local ok_open, fd, open_err, open_name = pcall(uv.fs_open, path, "r", 438)
     if not ok_open then
-        return nil, "error"
+        return nil, "error", false
     end
     if not fd then
         if is_enoent(open_name, open_err) then
-            return nil, "missing"
+            return nil, "missing", false
         end
-        return nil, "error"
+        return nil, "error", false
     end
     local ok_stat, st = pcall(uv.fs_fstat, fd)
     if not ok_stat or type(st) ~= "table" then
         safe_close(fd)
-        return nil, "error"
+        return nil, "error", false
     end
     if st.type ~= nil and st.type ~= "file" then
         safe_close(fd)
-        return nil, "error"
+        return nil, "error", false
     end
     local size = st.size
     if not is_finite_number(size) or size < 0 then
         safe_close(fd)
-        return nil, "error"
+        return nil, "error", false
     end
     if size == 0 then
         safe_close(fd)
@@ -537,7 +537,7 @@ local function load_content(path)
     end
     safe_close(fd)
     if read_failed then
-        return nil, "error"
+        return nil, "error", false
     end
     local content = table.concat(chunks)
     if truncated then

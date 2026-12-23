@@ -72,7 +72,8 @@ local help_buf = nil
 ---@type boolean
 local syncing = false
 
-local FOOTER = "q close/back · <CR> detail/round · o open round · R refresh · p pause/resume · e run now · x stop · n new loop · ? help"
+local FOOTER =
+    "q close/back · <CR> detail/round · o open round · R refresh · p pause/resume · e run now · x stop · n new loop · ? help"
 
 local HELP_LINES = {
     "q, <Esc>   close (or return from the detail on narrow layouts)",
@@ -520,7 +521,7 @@ end
 -- List model ------------------------------------------------------------------
 
 ---@param views pi.LoopView[]
----@return { kind: "section", label: string }[] list items
+---@return ({ kind: "section", label: string } | { kind: "task", view: pi.LoopView })[] list items
 local function list_items(views)
     local running, waiting, closed = {}, {}, {}
     for _, view in ipairs(views) do
@@ -670,8 +671,7 @@ local function detail_lines(view, now, width, round_iteration)
     for i = 1, capped do
         local round = rounds[i]
         local glyph, hl, label = round_glyph(round, now)
-        local is_selected = not round_iteration
-            and (round.status == "running" or i == 1)
+        local is_selected = not round_iteration and (round.status == "running" or i == 1)
             or (round_iteration ~= nil and tonumber(round.iteration) == round_iteration)
         if is_selected and not selected_round then
             selected_round = round
@@ -821,7 +821,10 @@ local function build_render(target_session, width)
     local render = { lines = {}, chunks = {}, targets = {}, rows = {} }
     local now = now_ms()
     local views = fetch_views(target_session)
-    local session_title = target_session.title or target_session.name or target_session.id or "session"
+    local session_title = rawget(target_session, "title")
+        or rawget(target_session, "name")
+        or target_session.id
+        or "session"
     local cwd = type(target_session.cwd) == "string" and target_session.cwd or ""
 
     push_text(render, "Loop Console · " .. sanitize_text(session_title), "PiLoopConsoleTitle")
@@ -842,11 +845,7 @@ local function build_render(target_session, width)
     if truncated then
         push_text(
             render,
-            string.format(
-                "history truncated · %d round(s), %d event(s) dropped",
-                dropped_rounds,
-                dropped_events
-            ),
+            string.format("history truncated · %d round(s), %d event(s) dropped", dropped_rounds, dropped_events),
             "PiLoopConsoleMuted",
             width
         )
@@ -933,7 +932,7 @@ local function build_render(target_session, width)
         end
     end
 
-    push_text(render, "", width)
+    push_text(render, "", nil, width)
     push_text(render, FOOTER, "PiLoopConsoleMuted", width)
     return render
 end
@@ -1040,7 +1039,11 @@ local function render_now(preserve_cursor)
                     priority = 10,
                 })
             end
-            if lines[lnum] and targets[lnum] and targets[lnum].view and targets[lnum].view.loop_id == selected_loop_id
+            if
+                lines[lnum]
+                and targets[lnum]
+                and targets[lnum].view
+                and targets[lnum].view.loop_id == selected_loop_id
                 and not targets[lnum].round
             then
                 -- Selection bar on the whole row for the selected loop.
@@ -1098,7 +1101,8 @@ local function selected_view_for_action()
     return selected_view_now()
 end
 
----@param loop_id string
+---@param round table?
+---@param view pi.LoopView?
 ---@return boolean
 local function open_round_viewer(round, view)
     if type(round) ~= "table" then

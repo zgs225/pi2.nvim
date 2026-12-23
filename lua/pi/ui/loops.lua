@@ -807,6 +807,7 @@ local function open_current_round()
         notify("info", "No loop on this line")
         return
     end
+    ---@type table|nil
     local round = view.current_round or view.latest_round
     if type(round) ~= "table" then
         -- No round in the ledger (or a journal-less loop): fall back to the
@@ -817,8 +818,7 @@ local function open_current_round()
             for _, snapshot in ipairs(ok and type(list) == "table" and list or {}) do
                 if type(snapshot) == "table" and snapshot.id == view.loop_id then
                     local has_id = type(snapshot.round_session_id) == "string" and snapshot.round_session_id ~= ""
-                    local has_file = type(snapshot.round_session_file) == "string"
-                        and snapshot.round_session_file ~= ""
+                    local has_file = type(snapshot.round_session_file) == "string" and snapshot.round_session_file ~= ""
                     if has_id or has_file then
                         round = {
                             iteration = snapshot.iterations,
@@ -832,9 +832,15 @@ local function open_current_round()
             end
         end
     end
-    local session_id = type(round) == "table" and (round.session_id or round.round_session_id) or nil
-    local session_file = type(round) == "table" and (round.session_file or round.round_session_file) or nil
-    if (type(session_id) ~= "string" or session_id == "") and (type(session_file) ~= "string" or session_file == "") then
+    if type(round) ~= "table" then
+        notify("info", "No round to open for loop " .. tostring(view.loop_id))
+        return
+    end
+    local session_id = round.session_id
+    local session_file = round.session_file
+    if
+        (type(session_id) ~= "string" or session_id == "") and (type(session_file) ~= "string" or session_file == "")
+    then
         notify("info", "No round to open for loop " .. tostring(view.loop_id))
         return
     end

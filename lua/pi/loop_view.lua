@@ -261,7 +261,7 @@ end
 
 --- Project one ledger round (or a snapshot-derived descriptor) to a view round.
 ---@param round table
----@param opts? { index?: integer, title?: string, live?: boolean, active_iteration?: integer }
+---@param opts? { index?: integer, title?: string, live?: boolean, active_iteration?: integer, workspace?: string, model?: string, thinking_level?: string }
 ---@return pi.LoopViewRound
 function M.round(round, opts)
     if type(round) ~= "table" then
@@ -324,7 +324,7 @@ end
 -- Task view
 -- ---------------------------------------------------------------------------
 
----@param history table?
+---@param truncated table?
 ---@return pi.LoopViewCounts
 local function copy_counts(truncated)
     local counts = {
@@ -410,7 +410,7 @@ function M.build(input, opts)
     -- A live running round the ledger has not recorded yet (queued write, or the
     -- journal is off) is projected from the snapshot, marked synthetic.
     local current_round = nil
-    if is_active then
+    if is_active and snapshot then
         current_round = nil
         for _, candidate in ipairs(rounds) do
             if candidate.iteration == active_iteration then
@@ -419,19 +419,19 @@ function M.build(input, opts)
             end
         end
         if not current_round then
-            local snapshot_status = snapshot.round_status
+            local snapshot_status = rawget(snapshot, "round_status")
             if snapshot_status == "running" or snapshot_status == nil then
                 current_round = M.round({
                     loop_id = loop_id,
                     iteration = active_iteration,
                     status = "running",
                     title = title,
-                    started_at = snapshot.last_started_at,
-                    session_id = snapshot.round_session_id,
-                    session_file = snapshot.round_session_file,
-                    workspace = snapshot.workspace,
-                    model = snapshot.model,
-                    thinking_level = snapshot.thinking_level,
+                    started_at = rawget(snapshot, "last_started_at"),
+                    session_id = rawget(snapshot, "round_session_id"),
+                    session_file = rawget(snapshot, "round_session_file"),
+                    workspace = rawget(snapshot, "workspace"),
+                    model = rawget(snapshot, "model"),
+                    thinking_level = rawget(snapshot, "thinking_level"),
                     synthetic = true,
                 }, {
                     index = 1,

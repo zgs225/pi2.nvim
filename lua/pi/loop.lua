@@ -2498,7 +2498,12 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
     local loop = {
         id = id,
         title = type(raw.title) == "string" and vim.trim(raw.title) ~= "" and vim.trim(raw.title) or nil,
-        title_source = (type(raw.title_source) == "string" and (raw.title_source == "prompt" or raw.title_source == "user" or raw.title_source == "auto")) and raw.title_source or nil,
+        title_source = (
+            type(raw.title_source) == "string"
+            and (raw.title_source == "prompt" or raw.title_source == "user" or raw.title_source == "auto")
+        )
+                and raw.title_source
+            or nil,
         prompt = raw.prompt,
         prompt_source = prompt_source,
         prompt_path = prompt_path,
@@ -3009,7 +3014,13 @@ local function fail_start(state, loop, reason, now)
         })
         local kind = round_session_id and "round_failed" or "start_failed"
         local message = round_session_id
-                and string.format("%s · Round #%d failed after %s: %s", title, round_iteration, short_duration(duration_ms or 0), text)
+                and string.format(
+                    "%s · Round #%d failed after %s: %s",
+                    title,
+                    round_iteration,
+                    short_duration(duration_ms or 0),
+                    text
+                )
             or string.format("%s · failed to start: %s", title, text)
         emit_loop_event(session, state, loop, kind, "error", message, {
             iteration = round_iteration,
@@ -3181,7 +3192,11 @@ start_loop = function(state, session, loop, kind, now)
             local round_session_id = (type(info.session_id) == "string" and info.session_id ~= "" and info.session_id)
                 or (current and current.round_session_id)
                 or ar.round_session_id
-            local round_session_file = (type(info.session_file) == "string" and info.session_file ~= "" and info.session_file)
+            local round_session_file = (
+                type(info.session_file) == "string"
+                and info.session_file ~= ""
+                and info.session_file
+            )
                 or (current and current.round_session_file)
                 or nil
             if current then
@@ -3228,7 +3243,8 @@ start_loop = function(state, session, loop, kind, now)
             elseif status == "failed" then
                 kind = current and "round_failed" or "failed_after_stop"
                 severity = "error"
-                local err = type(info.error_message) == "string" and vim.trim(info.error_message:gsub("[\r\n]+", " ")) or ""
+                local err = type(info.error_message) == "string" and vim.trim(info.error_message:gsub("[\r\n]+", " "))
+                    or ""
                 message = string.format(
                     "%s · Round #%d failed after %s%s%s",
                     title,
@@ -3290,10 +3306,18 @@ start_loop = function(state, session, loop, kind, now)
                     state = "finished",
                     title = title,
                 })
-                emit_loop_event(session, state, event_loop, close_kind, close_severity, string.format("%s finished (%s)", title, reason), {
-                    iteration = round_iteration,
-                    title = title,
-                })
+                emit_loop_event(
+                    session,
+                    state,
+                    event_loop,
+                    close_kind,
+                    close_severity,
+                    string.format("%s finished (%s)", title, reason),
+                    {
+                        iteration = round_iteration,
+                        title = title,
+                    }
+                )
             end
             after_run_transition(state, session, now2)
         end
@@ -3311,10 +3335,20 @@ start_loop = function(state, session, loop, kind, now)
             local current = state.loops[loop_id]
             local round_iteration = tonumber(ar.iteration) or iteration
             local title = type(ar.title) == "string" and ar.title ~= "" and ar.title or loop_title(current or loop)
-            local round_session_id = (type(child) == "table" and type(child.id) == "string" and child.id ~= "" and child.id)
+            local round_session_id = (
+                type(child) == "table"
+                and type(child.id) == "string"
+                and child.id ~= ""
+                and child.id
+            )
                 or (current and current.round_session_id)
                 or ar.round_session_id
-            local round_session_file = (type(child) == "table" and type(child.session_file) == "string" and child.session_file ~= "" and child.session_file)
+            local round_session_file = (
+                type(child) == "table"
+                and type(child.session_file) == "string"
+                and child.session_file ~= ""
+                and child.session_file
+            )
                 or (current and current.round_session_file)
                 or nil
             if current and type(child) == "table" then
@@ -3361,11 +3395,19 @@ start_loop = function(state, session, loop, kind, now)
                     state.running_loop_id = nil
                     state.dirty = true
                 end
-                emit_loop_event(session, state, event_loop, current and "round_aborted" or "aborted_after_stop", "warn", message, {
-                    iteration = round_iteration,
-                    session_id = round_session_id,
-                    title = title,
-                })
+                emit_loop_event(
+                    session,
+                    state,
+                    event_loop,
+                    current and "round_aborted" or "aborted_after_stop",
+                    "warn",
+                    message,
+                    {
+                        iteration = round_iteration,
+                        session_id = round_session_id,
+                        title = title,
+                    }
+                )
                 after_run_transition(state, session, now2)
                 return
             end
@@ -4648,7 +4690,7 @@ function M.view(session, id)
         meta = meta,
         rounds = history.rounds[loop_id],
         events = history.events[loop_id],
-        truncated = history.truncated,
+        truncated = rawget(history, "truncated"),
         now = wall_now_ms(),
     })
 end
@@ -4838,9 +4880,17 @@ function M.run_now(session, id)
         return nil, "loop has reached max iterations"
     end
     if loop.context == "fresh" then
-        emit_loop_event(session, state, loop, "run_now", "info", string.format("%s · Round #%d run requested", loop_title(loop), loop.iterations + 1), {
-            iteration = loop.iterations + 1,
-        })
+        emit_loop_event(
+            session,
+            state,
+            loop,
+            "run_now",
+            "info",
+            string.format("%s · Round #%d run requested", loop_title(loop), loop.iterations + 1),
+            {
+                iteration = loop.iterations + 1,
+            }
+        )
     end
     if not state.active_run and is_idle(session) then
         start_loop(state, session, loop, "extra", now)
@@ -4946,13 +4996,16 @@ function M.summary(session)
     end
     if not active_round and state.active_run and state.active_run.context == "fresh" then
         local ar = state.active_run
-        local ar_loop = state.loops[ar.loop_id]
-        active_round = {
-            iteration = tonumber(ar.iteration) or (ar_loop and ar_loop.iterations) or 0,
-            status = (ar_loop and ar_loop.round_status) or "running",
-            started_at = ar_loop and ar_loop.last_started_at or nil,
-            title = ar.title or (ar_loop and loop_title(ar_loop)) or nil,
-        }
+        if ar then
+            local ar_id = type(ar.loop_id) == "string" and ar.loop_id or nil
+            local ar_loop = ar_id and state.loops and state.loops[ar_id] or nil
+            active_round = {
+                iteration = tonumber(ar.iteration) or (ar_loop and ar_loop.iterations) or 0,
+                status = (ar_loop and ar_loop.round_status) or "running",
+                started_at = ar_loop and ar_loop.last_started_at or nil,
+                title = ar.title or (ar_loop and loop_title(ar_loop)) or nil,
+            }
+        end
     end
     if total == 0 and not active_round then
         return nil
