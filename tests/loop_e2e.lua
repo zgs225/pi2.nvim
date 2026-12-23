@@ -251,12 +251,25 @@ local ok_body, err = pcall(function()
         waiting.next_due_at == clock + 300000,
         ("got=%s want=%s"):format(tostring(waiting.next_due_at), tostring(clock + 300000))
     )
+    local function wide_panel_line()
+        for _, row in ipairs(Loops._rows(tab)) do
+            if row.view and row.view.loop_id == id then
+                return Loops.format_line(row.view, 0, 120, clock)
+            end
+        end
+        return ""
+    end
     check(
-        "panel row uses the injected loop clock (next in 5m)",
+        "panel renders the waiting loop at narrow width",
         wait_until(function()
-            return panel_text():find("next in 5m", 1, true) ~= nil
+            return panel_text():find("waiting", 1, true) ~= nil and wide_panel_line() ~= ""
         end),
         "panel=" .. panel_text()
+    )
+    check(
+        "panel row uses the injected loop clock (next in 5m)",
+        wide_panel_line():find("next in 5m", 1, true) ~= nil,
+        "line=" .. wide_panel_line()
     )
     check(
         "panel row does not report the waiting loop as due now",
@@ -271,9 +284,17 @@ local ok_body, err = pcall(function()
     check(
         "panel countdown follows the injected clock after advance",
         wait_until(function()
-            return panel_text():find("next in 4m", 1, true) ~= nil
+            local rows = Loops._rows(tab)
+            local line = ""
+            for _, row in ipairs(rows) do
+                if row.view and row.view.loop_id == id then
+                    line = Loops.format_line(row.view, 0, 120, clock)
+                    break
+                end
+            end
+            return line:find("next in 4m", 1, true) ~= nil
         end),
-        "panel=" .. panel_text()
+        "line=" .. wide_panel_line()
     )
 
     -- Advance the injected clock to the due time and start round 2.
@@ -457,7 +478,7 @@ local ok_body, err = pcall(function()
                         return false
                     end
                     for _, row in ipairs(Loops._rows(tab)) do
-                        if row.loop and row.loop.id == default_loop.id then
+                        if row.view and row.view.loop_id == default_loop.id then
                             panel_row = row
                             return true
                         end
@@ -466,41 +487,40 @@ local ok_body, err = pcall(function()
                 end)
             )
             check(
-                "panel row carries source=project in the loop snapshot",
-                panel_row ~= nil and panel_row.loop.prompt_source == "project",
-                "row=" .. tostring(panel_row and panel_row.loop.prompt_source)
+                "panel row view carries the project prompt",
+                panel_row ~= nil and panel_row.view.prompt == "project prompt one",
+                "row=" .. tostring(panel_row and panel_row.view and panel_row.view.prompt)
             )
-            local formatted = panel_row and Loops.format_line(panel_row, 0, 120, clock) or ""
+            local formatted = panel_row and Loops.format_line(panel_row.view, 0, 120, clock) or ""
             check(
-                "panel row formats source=project at regular width",
-                formatted:find("source=project", 1, true) ~= nil,
+                "panel row formats the project task title at regular width",
+                formatted:find("project prompt", 1, true) ~= nil,
                 "line=" .. formatted
             )
             local panel_win = Loops.win(tab)
             if panel_win then
                 vim.api.nvim_set_current_win(panel_win)
                 vim.api.nvim_win_set_cursor(panel_win, { Loops._header_lines() + 1, 0 })
-                local key = vim.api.nvim_replace_termcodes("p", true, false, true)
+                local key = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
                 vim.api.nvim_feedkeys(key, "x", false)
-                local preview_buf
+                local console_buf
                 for _, win in ipairs(vim.api.nvim_list_wins()) do
                     if vim.api.nvim_win_is_valid(win) then
                         local b = vim.api.nvim_win_get_buf(win)
-                        if vim.bo[b].filetype == "pi-loops-preview" then
-                            preview_buf = b
+                        if vim.bo[b].filetype == "pi-loop-console" then
+                            console_buf = b
                         end
                     end
                 end
-                check("preview opens for default loop", preview_buf ~= nil)
-                if preview_buf then
-                    local preview_text = buffer_text(preview_buf)
+                check("Loop Console opens for default loop", console_buf ~= nil)
+                if console_buf then
+                    local console_text = buffer_text(console_buf)
                     check(
-                        "preview reflects source and prompt path",
-                        preview_text:find("source: project", 1, true) ~= nil
-                            and preview_text:find("prompt path: " .. project_file, 1, true) ~= nil,
-                        preview_text
+                        "Loop Console shows the project prompt",
+                        console_text:find("project prompt one", 1, true) ~= nil,
+                        console_text
                     )
-                    vim.api.nvim_feedkeys(key, "x", false)
+                    pcall(require("pi.ui.loop_console").close)
                 end
             end
 

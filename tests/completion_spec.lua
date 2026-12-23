@@ -478,7 +478,7 @@ describe(":PiLoop command completion", function()
 
     it("keeps subcommand completion working", function()
         assert.same(
-            { "start", "form", "list", "status", "pause", "resume", "run", "stop" },
+            { "start", "form", "list", "status", "pause", "resume", "run", "stop", "console" },
             vim.fn.getcompletion("PiLoop ", "cmdline")
         )
         assert.same({ "start", "status", "stop" }, vim.fn.getcompletion("PiLoop st", "cmdline"))
