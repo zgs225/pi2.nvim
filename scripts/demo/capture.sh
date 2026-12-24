@@ -2,8 +2,10 @@
 # Re-record the pi2.nvim marketing assets on a PRIVATE virtual X display.
 #
 # It runs a REAL WezTerm + Neovim on Xvfb, drives them with real xdotool
-# keypresses, captures six stills and one screen recording, encodes
-# assets/demo.mp4 + assets/demo.gif, and tears everything down again.
+# keypresses, captures the stills selected by PI_DEMO_SHOTS (all nine by
+# default: chat, tools, diff-review, model-picker, subsessions, sessions,
+# goal, loop-builder, ask) and one screen recording, encodes assets/demo.mp4
+# + assets/demo.gif, and tears everything down again.
 #
 # Nothing is ever shown on the user's :0 and no window/focus on :0 is touched:
 # every command in this script runs against the Xvfb display this script starts.
@@ -21,10 +23,18 @@
 # Usage:  bash scripts/demo/capture.sh
 # Env:    PI_DEMO_RUN=/tmp/pi_demo   run directory (default)
 #         PI_DEMO_MODEL=...          model for the demo turn (default: engine default)
+#         PI_DEMO_SHOTS=chat,tools   comma-separated stills to capture (default: all)
+#                                    The setup each selected still needs still
+#                                    runs (the demo turn, sub-session, ...);
+#                                    with a subset the video is skipped unless
+#                                    PI_DEMO_SKIP_VIDEO=0 is set explicitly.
+#         PI_DEMO_SKIP_VIDEO=1       skip recording/encoding demo.mp4 and demo.gif
+#                                    (implied by a PI_DEMO_SHOTS subset)
 #
 # Re-running is safe: the script kills a previous instance it can identify
 # (WezTerm on its own display, nvim/pi holding its own socket), resets the
-# scratch project and the isolated agent sessions, and replaces the assets.
+# scratch project and the isolated agent sessions, and replaces the assets
+# (only the selected stills when PI_DEMO_SHOTS is a subset).
 set -euo pipefail
 
 # The chat timestamps use os.date("%b ...") and must read "Dec 1", never "12月":
@@ -57,6 +67,54 @@ mkdir -p "$RUN" "$SHOTS" "$ASSETS"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { log "FATAL: $*"; exit 1; }
+
+# ---------------------------------------------------------------- selection
+ALL_SHOTS="chat tools diff-review model-picker subsessions sessions goal loop-builder ask"
+if [ -n "${PI_DEMO_SHOTS:-}" ]; then
+    SELECTED="$(printf '%s' "$PI_DEMO_SHOTS" | tr ',' ' ')"
+else
+    SELECTED="$ALL_SHOTS"
+fi
+for _s in $SELECTED; do
+    case " $ALL_SHOTS " in
+        *" $_s "*) ;;
+        *) die "unknown PI_DEMO_SHOTS entry '$_s' (known: $ALL_SHOTS)" ;;
+    esac
+done
+WANT_SHOTS=" $SELECTED "
+want_shot() {
+    case "$WANT_SHOTS" in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Video is on by default. Setting PI_DEMO_SHOTS to a subset implies stills-only;
+# PI_DEMO_SKIP_VIDEO=0 overrides that, =1 always disables it.
+WANT_VIDEO=1
+if [ "${PI_DEMO_SKIP_VIDEO:-0}" = "1" ]; then
+    WANT_VIDEO=0
+fi
+if [ -n "${PI_DEMO_SHOTS:-}" ] && [ "${PI_DEMO_SKIP_VIDEO:-}" != "0" ]; then
+    WANT_VIDEO=0
+fi
+NEED_TURN=0
+if [ "$WANT_VIDEO" = 1 ] || want_shot chat || want_shot tools || want_shot diff-review \
+    || want_shot model-picker || want_shot subsessions || want_shot sessions; then
+    NEED_TURN=1
+fi
+NEED_HINTS=0
+if [ "$WANT_VIDEO" = 1 ] || want_shot diff-review; then
+    NEED_HINTS=1
+fi
+NEED_PICKER=0
+if [ "$WANT_VIDEO" = 1 ] || want_shot model-picker; then
+    NEED_PICKER=1
+fi
+NEED_SUB=0
+if want_shot subsessions || want_shot sessions; then
+    NEED_SUB=1
+fi
 
 # ---------------------------------------------------------------- screenshots
 # The X server display is chosen before any X client starts.
@@ -183,6 +241,18 @@ wait_lua() {
     done
 }
 
+wait_notify_cleared() {
+    wait_lua "notification cleared" 20 <<'LUA'
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local c = vim.api.nvim_win_get_config(w)
+    if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "notify" then
+        RESULT = false return
+    end
+end
+RESULT = true
+LUA
+}
+
 has_chat() {
     q '(function() for _,b in ipairs(vim.api.nvim_list_bufs()) do if vim.bo[b].filetype == "pi-chat-prompt" then return true end end return false end)()'
 }
@@ -287,7 +357,7 @@ shot() {
 }
 
 # ---------------------------------------------------------------- preflight
-for tool in Xvfb wezterm nvim xdotool maim identify ffmpeg ffprobe pi; do
+for tool in Xvfb wezterm nvim xdotool maim identify ffmpeg ffprobe pi python3; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 for f in settings.json models.json; do
@@ -315,6 +385,25 @@ done
 ln -sfn "$HOME/.pi/agent/npm" "$AGENT/npm"
 ln -sfn "$HOME/.pi/agent/themes" "$AGENT/themes"
 cp "$ROOT/contrib/permission/index.ts" "$AGENT/extensions/diff-permission.ts"
+# The demo permission extension intercepts edit/write for the diff-review shot.
+# The bundled goal extension tells the model to maintain its own metadata plan
+# file (.pi/goal.md); let that one harness file through without a review so a
+# real goal turn settles cleanly without a plan-file diff tab on top of it
+# (a real permission policy would exempt its agent's metadata the same way).
+python3 - "$AGENT/extensions/diff-permission.ts" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+needle = "if (!path) return undefined\n"
+replacement = (
+    needle
+    + "\n        // Demo: the goal harness plan file is metadata, not a user edit.\n"
+    + "        if (/(^|\\/)\\.pi\\/goal\\.md$/.test(path)) return undefined\n"
+)
+if needle not in s:
+    sys.exit("diff-permission.ts: insertion point not found (update scripts/demo/capture.sh)")
+open(p, "w").write(s.replace(needle, replacement, 1))
+PY
 
 log "resetting scratch project"
 rm -rf "$PROJ"
@@ -411,13 +500,17 @@ LUA
 sleep 0.3
 
 # ---------------------------------------------------------------- recording
-log "starting x11grab recording (${W}x${H} @15fps)"
-T_REC=$(date +%s.%N)
-ffmpeg -y -loglevel error -f x11grab -draw_mouse 0 -video_size "${W}x${H}" -framerate 15 \
-    -i "${DISPLAY}.0+0,0" -t 90 -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
-    "$RUN/demo-raw.mp4" >"$RUN/ffmpeg.log" 2>&1 &
-FFMPEG_PID=$!
-sleep 0.6
+if [ "$WANT_VIDEO" = 1 ]; then
+    log "starting x11grab recording (${W}x${H} @15fps)"
+    T_REC=$(date +%s.%N)
+    ffmpeg -y -loglevel error -f x11grab -draw_mouse 0 -video_size "${W}x${H}" -framerate 15 \
+        -i "${DISPLAY}.0+0,0" -t 240 -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
+        "$RUN/demo-raw.mp4" >"$RUN/ffmpeg.log" 2>&1 &
+    FFMPEG_PID=$!
+    sleep 0.6
+else
+    log "video recording skipped (PI_DEMO_SKIP_VIDEO / still-only shot selection)"
+fi
 
 # ---------------------------------------------------------------- open the chat
 log "pressing <leader>ap (real key)"
@@ -470,6 +563,7 @@ LUA
 then :; else die "pi backend never rendered the startup block"; fi
 
 # ---------------------------------------------------------------- the demo turn
+if [ "$NEED_TURN" = 1 ]; then
 REQUEST="Add a short docstring comment above the greet function in greet.lua, using the edit tool. Think step by step before editing, then reply in one short sentence without pasting the file."
 log "typing the request"
 focus_prompt
@@ -497,6 +591,7 @@ for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 end
 LUA
 sleep 0.3
+if [ "$NEED_HINTS" = 1 ]; then
 diff_hints_open() {
     [ "$(q '(function() for _,w in ipairs(vim.api.nvim_list_wins()) do local c=vim.api.nvim_win_get_config(w) if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-dialog" then return true end end return false end)()')" = "true" ]
 }
@@ -510,21 +605,49 @@ diff_hints_ready() {
     [ "$(q '(function() for _,w in ipairs(vim.api.nvim_list_wins()) do local c=vim.api.nvim_win_get_config(w) local b=vim.api.nvim_win_get_buf(w) if c.relative ~= "" and vim.bo[b].filetype == "pi-dialog" then local t=table.concat(vim.api.nvim_buf_get_lines(b,0,-1,false),"\n") if t:find("Accept",1,true) and t:find("Reject",1,true) then return true end end end return false end)()')" = "true" ]
 }
 diff_hints_ready || die "the diff keymap dialog does not list Accept/Reject"
-# Cursor on the last line, at its end, so the block cursor covers no label.
-send G
-sleep 0.2
-send dollar
-sleep 0.3
-diff_hints_open || die "the diff keymap dialog closed before the screenshot"
-diff_hints_ready || die "the diff keymap hints disappeared before the screenshot"
-log "  diff hints: default dialog open with Accept (<Leader>da) / Reject (<Leader>dr)"
-shot diff-review
+if want_shot diff-review; then
+    # Cursor on the last line, at its end, so the block cursor covers no label.
+    send G
+    sleep 0.2
+    send dollar
+    sleep 0.3
+    diff_hints_open || die "the diff keymap dialog closed before the screenshot"
+    diff_hints_ready || die "the diff keymap hints disappeared before the screenshot"
+    log "  diff hints: default dialog open with Accept (<Leader>da) / Reject (<Leader>dr)"
+    shot diff-review
+fi
 log "closing the keymap dialog and accepting with <leader>da"
 send Escape
 sleep 0.5
+else
+log "accepting with <leader>da"
+fi
 send comma d a
 wait_lua "review tab closed" 30 <<'LUA'
 RESULT = #vim.api.nvim_list_tabpages() == 1
+LUA
+# The permission extension answers a reviewed edit by blocking the tool with
+# an "accepted" reason and flips the persisted message back to non-error in
+# message_end; the live event stream already rendered that call as failed.
+# Reattach the view right away (the same get_messages replay used on view
+# switches; a live rebuild revives the in-flight run) so the chat shows the
+# accepted edit as successful for the rest of the turn.
+sleep 0.6
+log "rebuilding the chat view from the accepted transcript"
+runlua <<'LUA'
+local Sessions = require("pi.sessions.manager")
+local s = Sessions.get()
+_G.__pi_demo_reattached = false
+if s then
+    Sessions.reattach_view(s, function(ok)
+        _G.__pi_demo_reattached = ok == true
+    end, { focus = false })
+else
+    _G.__pi_demo_reattached = true
+end
+LUA
+wait_lua "chat view rebuilt from the transcript" 30 <<'LUA'
+RESULT = _G.__pi_demo_reattached == true
 LUA
 wait_lua "the turn settles" 180 <<'LUA'
 local s = require("pi.sessions.manager").get()
@@ -533,6 +656,7 @@ LUA
 sleep 1.2
 log "turn finished in $(( $(date +%s) - TURN_START ))s"
 
+if [ "$NEED_PICKER" = 1 ]; then
 log "opening the model picker with <leader>am"
 normal
 send comma a m
@@ -553,7 +677,7 @@ RESULT = vim.bo[0].filetype == "TelescopePrompt"
 LUA
 fi
 sleep 1.0
-shot model-picker
+if want_shot model-picker; then shot model-picker; fi
 log "closing the model picker with <Esc>"
 for i in 1 2 3 4; do
     [ "$(q 'vim.bo[0].filetype')" != "TelescopePrompt" ] && break
@@ -564,8 +688,11 @@ if [ "$(q 'vim.bo[0].filetype')" = "TelescopePrompt" ]; then
     die "the model picker did not close with <Esc>"
 fi
 sleep 0.6
+fi # NEED_PICKER
+fi # NEED_TURN
 
 # ---------------------------------------------------------------- video encode
+if [ "$WANT_VIDEO" = 1 ]; then
 log "stopping the recording"
 kill -INT "$FFMPEG_PID" 2>/dev/null || true
 wait "$FFMPEG_PID" 2>/dev/null || true
@@ -628,7 +755,11 @@ if [ "$GIF_SIZE" -gt 10485760 ]; then
     GIF_SIZE=$(stat -c%s "$ASSETS/demo.gif")
 fi
 log "  demo.gif: ${GIF_SIZE}B"
+else
+log "video encoding skipped (no PI_DEMO video requested)"
+fi # WANT_VIDEO
 
+if want_shot chat; then
 # The shipped config hides an empty todo panel (todo.panel.hide_when_empty =
 # true). Open it explicitly with :PiTodo: a manually opened panel keeps its
 # empty state, so the three-column screenshot still shows todo above tasks.
@@ -660,8 +791,36 @@ end
 LUA
 sleep 0.5
 shot chat
+fi
 
-log "expanding the thinking block and the edit tool block"
+if want_shot tools; then
+# Default assistant_render = "grouped": the turn's thinking + tool calls are
+# folded into one summary row (`▸ N steps · …`). Expand the run, then expand
+# its thinking block so the shot shows the full thought and the edit diff.
+log "expanding the grouped run and its thinking block"
+runlua <<'LUA'
+local h, win
+for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[b].filetype == "pi-chat-history" then h = b end
+end
+for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_buf(w) == h then win = w end
+end
+if not h or not win then return end
+local lines = vim.api.nvim_buf_get_lines(h, 0, -1, false)
+local target
+for i, l in ipairs(lines) do
+    if (l:find("▸", 1, true) or l:find("▾", 1, true)) and l:find(" step", 1, true) then
+        target = i
+        break
+    end
+end
+if target then
+    vim.api.nvim_win_set_cursor(win, { target, 0 })
+    require("pi.sessions.manager").get().chat._history:toggle_run_block()
+end
+LUA
+sleep 0.5
 runlua <<'LUA'
 local h, win
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -674,17 +833,9 @@ if not h or not win then return end
 local chat = require("pi.sessions.manager").get().chat
 local lines = vim.api.nvim_buf_get_lines(h, 0, -1, false)
 for i, l in ipairs(lines) do
-    if l:find("Thought for", 1, true) or l:find("Thinking", 1, true) then
+    if l:find("Thought", 1, true) or l:find("Thinking", 1, true) then
         vim.api.nvim_win_set_cursor(win, { i, 0 })
         chat._history:toggle_thinking_block()
-        break
-    end
-end
-lines = vim.api.nvim_buf_get_lines(h, 0, -1, false)
-for i, l in ipairs(lines) do
-    if l:find("edit", 1, true) and (l:find("▸", 1, true) or l:find("▾", 1, true)) then
-        vim.api.nvim_win_set_cursor(win, { i, 0 })
-        chat._history:toggle_tool_block()
         break
     end
 end
@@ -705,7 +856,9 @@ end
 LUA
 sleep 0.5
 shot tools
+fi
 
+if [ "$NEED_SUB" = 1 ]; then
 # ---------------------------------------------------------------- background task
 log "starting a real background task (!& sleep 300) for the tasks panel"
 # Call the same handler the prompt's `!&` path calls. The prompt itself can be
@@ -763,7 +916,7 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
 end
 RESULT = false
 LUA
-type_text 'First run the bash command sleep 60. Then read greet.lua and write a 300-word explanation of the module.'
+type_text 'Read greet.lua and explain the module in a 300-word structured answer. Do not edit any files.'
 sleep 0.4
 send Return
 wait_lua "sub-session name dialog opens" 20 <<'LUA'
@@ -782,14 +935,38 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
     local c = vim.api.nvim_win_get_config(w)
     local b = vim.api.nvim_win_get_buf(w)
     if c.relative ~= "" and vim.bo[b].filetype == "pi-dialog" then
-        vim.api.nvim_buf_set_lines(b, 0, -1, false, { "Sleep and explain" })
-        vim.api.nvim_win_set_cursor(w, { 1, #"Sleep and explain" })
+        vim.api.nvim_buf_set_lines(b, 0, -1, false, { "Explain greet module" })
+        vim.api.nvim_win_set_cursor(w, { 1, #"Explain greet module" })
     end
 end
 LUA
 sleep 0.4
 send Return
 sleep 2.0
+# Keep the parent idle after the child's report settles: suppress just the
+# completion-report prompt injection for this child so the demo shows the
+# completed child row in :PiSessions and stays ready for the later stills
+# (the report delivery itself is covered by the test suite).
+runlua <<'LUA'
+local Sessions = require("pi.sessions.manager")
+local parent = Sessions.get()
+if parent and parent.rpc and not _G.__pi_demo_report_hooked then
+    local orig_send = parent.rpc.send
+    parent.rpc.send = function(self, cmd, cb, ...)
+        if
+            type(cmd) == "table"
+            and cmd.type == "prompt"
+            and type(cmd.message) == "string"
+            and cmd.message:find('[Sub-session "Explain greet module" completed', 1, true)
+        then
+            if cb then cb({ success = false, error = "completion report suppressed for demo" }) end
+            return true
+        end
+        return orig_send(self, cmd, cb, ...)
+    end
+    _G.__pi_demo_report_hooked = true
+end
+LUA
 wait_lua "sub-session appears in :PiSessions" 25 <<'LUA'
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.bo[b].filetype == "pi-sessions" then
@@ -801,6 +978,7 @@ end
 RESULT = false
 LUA
 
+if want_shot subsessions; then
 log "opening the read-only sub-session viewer (:PiSubView)"
 runlua <<'LUA'
 vim.cmd("PiSubView")
@@ -817,36 +995,41 @@ end
 RESULT = false
 LUA
 wait_lua "viewer streams the child" 60 <<'LUA'
-local n = 0
+local b
 for _, w in ipairs(vim.api.nvim_list_wins()) do
     local c = vim.api.nvim_win_get_config(w)
-    local b = vim.api.nvim_win_get_buf(w)
-    if c.relative ~= "" and vim.bo[b].filetype == "pi-chat-history" then
-        for _, l in ipairs(vim.api.nvim_buf_get_lines(b, 0, -1, false)) do
-            if l ~= "" then n = n + 1 end
-        end
+    if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-chat-history" then
+        b = vim.api.nvim_win_get_buf(w)
     end
 end
-RESULT = n > 6
+RESULT = false
+if not b then return end
+local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+local n, parts = 0, {}
+for _, l in ipairs(lines) do
+    if l ~= "" then n = n + 1 end
+    parts[#parts + 1] = l
+end
+local text = table.concat(parts, "\n")
+if text ~= _G.__pi_demo_viewer_last then
+    _G.__pi_demo_viewer_last = text
+    _G.__pi_demo_viewer_since = vim.uv.now()
+end
+local stable = _G.__pi_demo_viewer_since and (vim.uv.now() - _G.__pi_demo_viewer_since >= 2500)
+RESULT = stable and n >= 8 and text:find("M.greet", 1, true) ~= nil
 LUA
 # Let the "Sub-session started" notification float time out; it would otherwise
 # cover the viewer's lower-left corner.
-wait_lua "notification cleared" 20 <<'LUA'
-for _, w in ipairs(vim.api.nvim_list_wins()) do
-    local c = vim.api.nvim_win_get_config(w)
-    if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "notify" then
-        RESULT = false return
-    end
-end
-RESULT = true
-LUA
+wait_notify_cleared
 sleep 0.5
 shot subsessions
 
 log "closing the sub-session viewer"
 send Escape
 sleep 0.8
+fi # want_shot subsessions
 
+if want_shot sessions; then
 # ---------------------------------------------------------------- sessions list
 log "opening a second session in a new tab (:PiNewTab)"
 runlua <<'LUA'
@@ -912,7 +1095,7 @@ end
 RESULT = false
 LUA
 wait_lua "sessions float shows the tree" 30 <<'LUA'
-local rows, fold = 0, false
+local rows, fold, child = 0, false, false
 for _, w in ipairs(vim.api.nvim_list_wins()) do
     local c = vim.api.nvim_win_get_config(w)
     local b = vim.api.nvim_win_get_buf(w)
@@ -920,13 +1103,302 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
         for _, l in ipairs(vim.api.nvim_buf_get_lines(b, 0, -1, false)) do
             if l ~= "" then rows = rows + 1 end
             if l:find("▾", 1, true) or l:find("▸", 1, true) then fold = true end
+            if l:find("Explain greet module", 1, true) then child = true end
         end
     end
 end
-RESULT = rows >= 2 and fold
+RESULT = rows >= 2 and fold and child
 LUA
+wait_notify_cleared
 sleep 0.5
 shot sessions
+fi # want_shot sessions
+fi # NEED_SUB
 
-log "all six stills and both videos captured"
+# ---------------------------------------------------------------- recent features
+if want_shot loop-builder || want_shot ask || want_shot goal; then
+    if [ "$(q 'vim.api.nvim_get_current_tabpage()')" != "$TAB1" ]; then
+        runlua <<'LUA'
+vim.cmd("tabnext")
+LUA
+        sleep 0.5
+    fi
+    # Close the :PiSessions float left open by the sessions shot (its float
+    # window is not owned by the side-panel registry, so close it explicitly).
+    runlua <<'LUA'
+local Sessions = require("pi.ui.sessions")
+Sessions.close()
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local c = vim.api.nvim_win_get_config(w)
+    local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+    if c.relative ~= "" and (ft == "pi-sessions" or ft == "pi-task-output") then
+        pcall(vim.api.nvim_win_close, w, true)
+    end
+end
+LUA
+    sleep 0.5
+
+    if want_shot loop-builder; then
+        log "opening the Loop Builder (:PiLoop form)"
+        runlua <<'LUA'
+vim.cmd("PiLoop form")
+LUA
+        wait_lua "Loop Builder float opens" 20 <<'LUA'
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local c = vim.api.nvim_win_get_config(w)
+    if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-loop-form" then
+        RESULT = true return
+    end
+end
+RESULT = false
+LUA
+        wait_lua "Loop Builder has focus" 5 <<'LUA'
+RESULT = vim.bo[0].filetype == "pi-loop-form"
+LUA
+        sleep 0.4
+        # Fill a realistic example with the form's own keys: Interval 15m,
+        # Max rounds 5, Prompt "check the test suite and summarize failures".
+        send j
+        send Return
+        sleep 0.4
+        send ctrl+u
+        type_text "15m"
+        send Return
+        sleep 0.7
+        wait_lua "Loop Builder regains focus after interval" 5 <<'LUA'
+RESULT = vim.bo[0].filetype == "pi-loop-form"
+LUA
+        send j j j
+        send Return
+        sleep 0.4
+        type_text "5"
+        send Return
+        sleep 0.7
+        wait_lua "Loop Builder regains focus after max" 5 <<'LUA'
+RESULT = vim.bo[0].filetype == "pi-loop-form"
+LUA
+        send j j j
+        send Return
+        sleep 0.4
+        type_text "check the test suite and summarize failures"
+        send Return
+        sleep 0.7
+        wait_lua "Loop Builder regains focus after prompt" 5 <<'LUA'
+RESULT = vim.bo[0].filetype == "pi-loop-form"
+LUA
+        # Highlight the action row so the hint line shows what s/<CR> will do.
+        send j
+        sleep 0.4
+        shot loop-builder
+        log "closing the Loop Builder with <Esc>"
+        send Escape
+        wait_lua "Loop Builder closes" 10 <<'LUA'
+RESULT = true
+for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.bo[b].filetype == "pi-loop-form" then
+        RESULT = false break
+    end
+end
+LUA
+        sleep 0.4
+    fi
+
+    if want_shot ask; then
+        log "opening the ask float (real pi.ui.ask questionnaire)"
+        # Same `__pi_ask__` wire payload the bundled ask extension sends via
+        # ctx.ui.select; opened directly so no model turn is spent on it.
+        runlua <<'LUA'
+local Ask = require("pi.ui.ask")
+local payload = vim.json.encode({
+    v = 1,
+    questions = {
+        {
+            id = "scope",
+            header = "Scope",
+            question = "Which part of greet.lua should the docstring cover?",
+            options = {
+                { label = "Function only", description = "Document M.greet's parameters and return value" },
+                { label = "Whole module", description = "Add a module-level comment above local M" },
+            },
+        },
+        {
+            id = "tests",
+            header = "Tests",
+            question = "Should I add a test for the greeting format?",
+            options = {
+                { label = "Yes, add one", description = "Create tests/greet_spec.lua" },
+                { label = "No, skip tests", description = "Keep the change to greet.lua" },
+            },
+        },
+        {
+            id = "style",
+            header = "Style",
+            question = "Which LuaDoc tag style do you prefer?",
+            options = {
+                { label = "LuaLS", description = "---@param and ---@return annotations" },
+                { label = "Plain prose", description = "Short --- comments with backticks" },
+            },
+        },
+    },
+})
+local req, err = Ask.decode(payload)
+if req then
+    Ask.open(req, { on_done = function() end })
+end
+LUA
+        wait_lua "ask float opens" 20 <<'LUA'
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local c = vim.api.nvim_win_get_config(w)
+    if c.relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-ask" then
+        RESULT = true return
+    end
+end
+RESULT = false
+LUA
+        sleep 0.5
+        # Answer question 1 so the chip row shows a completed question and the
+        # second question is current.
+        send 1
+        wait_lua "ask advances to question 2" 5 <<'LUA'
+local found = false
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local c = vim.api.nvim_win_get_config(w)
+    local b = vim.api.nvim_win_get_buf(w)
+    if c.relative ~= "" and vim.bo[b].filetype == "pi-ask" then
+        for _, l in ipairs(vim.api.nvim_buf_get_lines(b, 0, -1, false)) do
+            if l:find("Should I add a test", 1, true) then found = true end
+        end
+    end
+end
+RESULT = found
+LUA
+        sleep 0.4
+        shot ask
+        log "cancelling the ask float with <Esc>"
+        send Escape
+        wait_lua "ask float closes" 10 <<'LUA'
+RESULT = true
+for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.bo[b].filetype == "pi-ask" then
+        RESULT = false break
+    end
+end
+LUA
+        sleep 0.4
+    fi
+
+    if want_shot goal; then
+        log "starting a real goal (pi.goal_start -> bundled goal extension)"
+        # Stop the demo sleep task and close the Tasks and manually opened empty
+        # Todo panels so the Goal panel is the only panel in the right column and
+        # shows the whole goal state (status, budget, verdict and history).
+        runlua <<'LUA'
+local T = require("pi.tasks")
+for _, task in ipairs(T.list()) do
+    if task.status == "running" and type(task.command) == "string" and task.command:find("sleep 300", 1, true) then
+        pcall(T.stop, task.id)
+    end
+end
+require("pi.ui.tasks").close()
+for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-todo" then
+        pcall(vim.cmd, "PiTodo")
+        break
+    end
+end
+LUA
+        sleep 0.4
+        runlua <<'LUA'
+-- Give the panel enough room to show the verdict and history in one screen
+-- (the default 0.4 height keeps them below the fold).
+local panel = require("pi.config").options.goal.panel
+panel.width = 0.28
+panel.height = 0.78
+_G.__pi_demo_goal_started = require("pi").goal_start({
+    objective = "Summarize greet.lua (a Lua module whose M.greet(name) returns 'Hello, ' .. name .. '!') in one sentence. Do not call any tools or edit files.",
+    done_when = "Reply names M.greet",
+    turns = 3,
+    verify = "test -f greet.lua",
+})
+LUA
+        if [ "$(q 'tostring(_G.__pi_demo_goal_started == true)')" != "true" ]; then
+            die "pi.goal_start did not send the goal command"
+        fi
+        wait_lua "goal state mirrors from the backend" 30 <<'LUA'
+local g = require("pi").goal_status()
+RESULT = g ~= nil
+LUA
+        wait_lua "Goal panel opens" 20 <<'LUA'
+for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "pi-goal" then
+        RESULT = true return
+    end
+end
+RESULT = false
+LUA
+        # A goal turn is told to keep .pi/goal.md current, so the model may
+        # call write on that plan file; the bundled demo permission extension
+        # intercepts it with the real diff review. Accept those reviews with
+        # the real <leader>da key so the goal can settle, and keep an overall
+        # deadline for the whole settlement (turn + evaluator).
+        goal_deadline=$(( $(date +%s) + 200 ))
+        while :; do
+            state="$(q '(function() local g = require("pi").goal_status() return g and tostring(g.status) or "" end)()')"
+            case "$state" in
+                achieved | paused | blocked) break ;;
+            esac
+            if [ "$(q 'require("pi.ui.diff").is_open()')" = "true" ]; then
+                log "  goal turn opened a diff review (plan file); accepting with <leader>da"
+                for attempt in 1 2 3 4; do
+                    [ "$(q 'require("pi.ui.diff").is_open()')" = "true" ] || break
+                    send comma d a
+                    for i in $(seq 1 20); do
+                        [ "$(q 'require("pi.ui.diff").is_open()')" = "false" ] && break
+                        sleep 0.25
+                    done
+                done
+                if [ "$(q 'require("pi.ui.diff").is_open()')" = "true" ]; then
+                    runlua <<'LUA'
+for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local wb = vim.wo[w].winbar or ""
+    if wb:find("PROPOSED", 1, true) then
+        vim.api.nvim_set_current_win(w)
+        break
+    end
+end
+LUA
+                    send comma d a
+                    sleep 1
+                fi
+                sleep 0.5
+            fi
+            if [ "$(date +%s)" -ge "$goal_deadline" ]; then
+                log "  WARNING: goal still active at the deadline; capturing its current state"
+                break
+            fi
+            sleep 0.5
+        done
+        wait_notify_cleared
+        sleep 0.6
+        # Scroll the chat to the goal turn so the shot pairs the panel with the
+        # goal-triggered turn behind it.
+        runlua <<'LUA'
+for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.bo[b].filetype == "pi-chat-history" then
+        local last = vim.api.nvim_buf_line_count(b)
+        if last > 1 then
+            vim.api.nvim_win_set_cursor(w, { last, 0 })
+            vim.api.nvim_win_call(w, function() vim.cmd("normal! zb") end)
+        end
+    end
+end
+LUA
+        sleep 0.4
+        log "  goal state: $(q '(function() local g = require("pi").goal_status() if not g then return "none" end return tostring(g.status) .. " turns " .. tostring(g.turns_used) .. "/" .. tostring(g.max_turns) end)()')"
+        shot goal
+    fi
+fi
+
+log "captured: $(for _s in $SELECTED; do printf '%s ' "$_s"; done)"
 log "SUMMARY: $(date +%H:%M:%S) done"
