@@ -68,8 +68,11 @@ end
 ---@param value any
 ---@return string?
 local function round_iteration_text(value)
-    if type(value) == "number" and value == value and value > 0 then
-        return "R" .. tostring(math.floor(value))
+    if type(value) == "number" then
+        if value == value and value > 0 then
+            return "R" .. tostring(math.floor(value))
+        end
+        return nil
     end
     if type(value) == "string" and vim.trim(value) ~= "" then
         local trimmed = vim.trim(value)
@@ -79,6 +82,79 @@ local function round_iteration_text(value)
         return "R" .. trimmed
     end
     return nil
+end
+
+--- Numeric sort key of a round descriptor's iteration (`R4` / `4` / `"4"`),
+--- or nil when it carries no usable number.
+---@param round any
+---@return integer?
+local function round_sort_key(round)
+    if type(round) ~= "table" then
+        return nil
+    end
+    local value = round.iteration
+    if type(value) == "number" then
+        if value == value and value > 0 then
+            return math.floor(value)
+        end
+        return nil
+    end
+    if type(value) == "string" then
+        local digits = vim.trim(value):match("%d+")
+        if digits then
+            return tonumber(digits)
+        end
+    end
+    return nil
+end
+
+--- Stable identity of a round descriptor: its session id, else its transcript
+--- path. Used for de-duplication and for resolving the opened round's index.
+---@param round any
+---@return string?
+local function round_identity(round)
+    return round_session_id(round) or round_transcript_path(round)
+end
+
+--- Normalise a loop's rounds for paging: keep only descriptors that can
+--- actually be opened (session id or transcript path), de-duplicate by
+--- identity, and order them oldest -> newest (`[r` walks back, `]r` forward).
+--- Rounds without a numeric iteration keep their input order at the head of
+--- their bucket only when they cannot be compared, so the newest-first ledger
+--- order of the callers is preserved as a tiebreaker.
+---@param rounds any
+---@return pi.SubsessionViewerRound[]
+local function normalize_rounds(rounds)
+    local list = {}
+    local seen = {}
+    local index = 0
+    for _, round in ipairs(type(rounds) == "table" and rounds or {}) do
+        if type(round) == "table" then
+            local identity = round_identity(round)
+            if identity ~= nil and seen[identity] == nil then
+                seen[identity] = true
+                index = index + 1
+                list[#list + 1] = { round = round, key = round_sort_key(round), order = index }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.key ~= nil and b.key ~= nil and a.key ~= b.key then
+            return a.key < b.key
+        end
+        if a.key ~= nil and b.key == nil then
+            return true
+        end
+        if a.key == nil and b.key ~= nil then
+            return false
+        end
+        return a.order < b.order
+    end)
+    local out = {}
+    for _, item in ipairs(list) do
+        out[#out + 1] = item.round
+    end
+    return out
 end
 
 ---@class pi.SubsessionViewerRound
@@ -104,6 +180,8 @@ end
 ---@field cwd? string Workspace whose manifest holds the row (default: locate it)
 ---@field session_file? string Fallback transcript path when no manifest row exists
 ---@field round? pi.SubsessionViewerRound Read-only loop-round descriptor; also marks the viewer non-promotable
+---@field rounds? pi.SubsessionViewerRound[] Every round of the round's loop (any order), so the preview can page with `[r` / `]r`. Read-only loop rounds only
+---@field round_index? integer 1-based position of `round` inside `rounds`; resolved by session id/file when omitted
 ---@field width? number Width in columns (>=1) or fraction of editor width (<1)
 ---@field height? number Height in lines (>=1) or fraction of editor height (<1)
 ---@field border? string|string[] Float border style
@@ -183,6 +261,15 @@ local viewer_todo_panel_buf = nil
 local viewer_todo_panel_suppressed = false
 ---@type string|string[]? resolved border of the main float (the panel matches it)
 local viewer_border = nil
+-- Round paging: the loop's rounds normalised oldest -> newest, the 1-based
+-- index of the round on screen, and a monotonic generation bumped by every
+-- in-place switch (a stale async reply must not draw into the new round).
+---@type pi.SubsessionViewerRound[]
+local viewer_rounds = {}
+---@type integer?
+local viewer_round_index = nil
+---@type integer
+local viewer_round_generation = 0
 --- Namespace for the todo panel's marker-line highlights.
 local todo_panel_ns = vim.api.nvim_create_namespace("pi-subsession-viewer-todo")
 
@@ -500,6 +587,58 @@ local function format_title(name)
         return string.format(" %s %s %s ", name, BRANCH_GLYPH, sanitize_text(branch))
     end
     return string.format(" %s ", name)
+end
+
+--- Round-paging hint segments for the float title: the older neighbour pinned
+--- to the left edge and the newer one to the right edge, so `[r` / `]r` are
+--- discoverable without taking the cursor out of the transcript. A boundary
+--- renders a dim placeholder instead of a fake round number, and fewer than two
+--- rounds (or a non-loop-round view) falls back to the plain centred title.
+---@param name string
+---@param width integer usable title width in columns
+---@param is_loop_round? boolean the view is a loop-round preview (the initial
+---        render runs before `viewer_is_loop_round` is assigned, so it must be passed in)
+---@return string|table[] title chunk list, or the plain title string
+local function build_title(name, width, is_loop_round)
+    local plain = format_title(name)
+    local count = #viewer_rounds
+    local index = viewer_round_index
+    local loop_round = is_loop_round == nil and viewer_is_loop_round or is_loop_round
+    if not (loop_round and count > 1 and index ~= nil) then
+        return plain
+    end
+
+    local older = viewer_rounds[index - 1]
+    local newer = viewer_rounds[index + 1]
+    local left_text = " ‹ " .. (round_iteration_text(older and older.iteration) or "··") .. " "
+    local right_text = " " .. (round_iteration_text(newer and newer.iteration) or "··") .. " › "
+    local left_hl = older and "PiLoopCardMeta" or "PiLoopConsoleMuted"
+    local right_hl = newer and "PiLoopCardMeta" or "PiLoopConsoleMuted"
+
+    local function display(s)
+        local ok, n = pcall(vim.fn.strdisplaywidth, s)
+        return ok and n or #s
+    end
+
+    local left_w = display(left_text)
+    local right_w = display(right_text)
+    local centre_w = display(plain)
+    local available = math.max(0, width - 2)
+    local slack = available - left_w - right_w - centre_w
+    -- Below this there is no room to hug both edges without crowding the name
+    -- out of the title, so the plain title wins.
+    if #left_text == 0 or slack < 8 then
+        return plain
+    end
+    local lead = math.floor(slack / 2)
+    local trail = slack - lead
+    return {
+        { left_text, left_hl },
+        { string.rep(" ", lead), "" },
+        { plain, "FloatTitle" },
+        { string.rep(" ", trail), "" },
+        { right_text, right_hl },
+    }
 end
 
 ---@param args any
@@ -1281,6 +1420,9 @@ function M.close()
     viewer_todo_entries = nil
     viewer_todo_panel_suppressed = false
     viewer_border = nil
+    viewer_rounds = {}
+    viewer_round_index = nil
+    viewer_round_generation = viewer_round_generation + 1
     -- The `HEAD` fs_event handle keeps its callback alive, so a viewer that
     -- skipped this would leave one watcher behind per preview it ever opened.
     if viewer_branch_unwatch then
@@ -1368,7 +1510,8 @@ local function viewer_shows_session(session)
     return (session.id ~= nil and M.is_open_for(session.id)) or M.is_open_for_session(session)
 end
 
---- Update the viewer window title (the display name plus the branch badge).
+--- Update the viewer window title (the display name plus the branch badge, and
+--- the adjacent-round hints for a round preview).
 ---@param name? string
 function M.update_title(name)
     if not viewer_win or not vim.api.nvim_win_is_valid(viewer_win) then
@@ -1379,8 +1522,9 @@ function M.update_title(name)
     end
     local title_name = (viewer_session_name and viewer_session_name ~= "") and viewer_session_name
         or (viewer_child_id or "subsession")
+    local ok_w, width = pcall(vim.api.nvim_win_get_width, viewer_win)
     pcall(vim.api.nvim_win_set_config, viewer_win, {
-        title = format_title(title_name),
+        title = build_title(title_name, ok_w and width or vim.o.columns),
         title_pos = "center",
     })
 end
@@ -1623,6 +1767,41 @@ function M.open(child_id, opts)
         iteration_value = entry.iteration
     end
     local iteration_tag = round_iteration_text(iteration_value)
+
+    -- Round paging: only a loop round has siblings. Normalise the caller's list
+    -- (oldest -> newest) and resolve which entry is on screen; the keymaps are
+    -- registered below only when there is more than one to page through.
+    viewer_rounds = {}
+    viewer_round_index = nil
+    if is_loop_round then
+        local siblings = normalize_rounds(opts.rounds)
+        if #siblings == 0 and round ~= nil then
+            siblings = normalize_rounds({ round })
+        end
+        viewer_rounds = siblings
+        if #siblings > 0 then
+            local wanted = tonumber(opts.round_index)
+            if wanted ~= nil and wanted >= 1 and wanted <= #siblings then
+                viewer_round_index = math.floor(wanted)
+            else
+                local identity = round_identity(round)
+                for i, candidate in ipairs(siblings) do
+                    if identity ~= nil and round_identity(candidate) == identity then
+                        viewer_round_index = i
+                        break
+                    end
+                end
+                if viewer_round_index == nil and child_id ~= nil and child_id ~= "" then
+                    for i, candidate in ipairs(siblings) do
+                        if round_identity(candidate) == child_id then
+                            viewer_round_index = i
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     -- Name precedence: opts.name > manifest entry name > JSONL session_info >
     -- loop-round descriptor (`<title> · R<iteration>`) > raw id. A loop round
@@ -1868,7 +2047,7 @@ function M.open(child_id, opts)
     local height = math.max(5, math.min(editor_h - 2, total_h))
     local row = math.max(0, math.floor((editor_h - height) / 2))
     local col = math.floor((editor_w - width) / 2)
-    local title = format_title(name)
+    local title = build_title(name, width, is_loop_round)
     local initial_chunks = format_statusline(viewer_status)
 
     local win_opts = {
@@ -1932,6 +2111,18 @@ function M.open(child_id, opts)
     vim.keymap.set("n", "<Esc>", function()
         M.close()
     end, { buffer = buf, nowait = true, desc = "Close subsession viewer" })
+
+    -- Round paging, loop-round previews with siblings only: `[r` walks back to
+    -- the older round, `]r` forward to the newer one, both in place (the float,
+    -- the buffer and these keymaps survive the switch).
+    if is_loop_round and #viewer_rounds > 1 then
+        vim.keymap.set("n", "[r", function()
+            M.prev_round()
+        end, { buffer = buf, nowait = true, desc = "View the older loop round" })
+        vim.keymap.set("n", "]r", function()
+            M.next_round()
+        end, { buffer = buf, nowait = true, desc = "View the newer loop round" })
+    end
 
     -- <CR> promotes a sub-session into the tab, or jumps to the chat of a
     -- parent/tab session. Parent semantics differ: switch_to() sets
@@ -2181,12 +2372,137 @@ function M.open(child_id, opts)
     end
 end
 
+--- Switch the preview to the round at `target` (1-based, oldest -> newest)
+--- WITHOUT closing or reopening the float: the window, buffer and keymaps stay
+--- put, only the transcript is replaced. Bumped generation keeps a stale async
+--- reply from drawing into the round that replaced it.
+---@param target integer
+---@return boolean switched
+local function switch_round(target)
+    if not M.is_open() or not viewer_history then
+        return false
+    end
+    if not viewer_is_loop_round then
+        return false
+    end
+    if target < 1 or target > #viewer_rounds then
+        return false
+    end
+    if target == viewer_round_index then
+        return true
+    end
+    local round = viewer_rounds[target]
+    if type(round) ~= "table" then
+        return false
+    end
+    local path = readable_path(round_transcript_path(round))
+    if not path then
+        Notify.warn("Round transcript not found")
+        return false
+    end
+
+    viewer_round_generation = viewer_round_generation + 1
+    local gen = viewer_round_generation
+
+    local msgs, _session_name, jsonl_status, entries = load_messages_from_jsonl(path)
+    if gen ~= viewer_round_generation then
+        return false
+    end
+
+    viewer_round_index = target
+    local session_id = round_session_id(round) or viewer_child_id
+    viewer_child_id = session_id
+    viewer_todo_entries = entries
+    fold_task_entries(entries, session_id)
+
+    -- Footer metadata: the descriptor wins, the transcript only fills blanks.
+    viewer_status.read_only = true
+    viewer_status.round_iteration = tonumber(round.iteration) or viewer_status.round_iteration
+    if type(round.loop_id) == "string" and round.loop_id ~= "" then
+        viewer_status.loop_id = round.loop_id
+    end
+    local model = round.model
+    if type(model) == "table" then
+        if type(model.id) == "string" and model.id ~= "" then
+            viewer_status.model_id = model.id
+        end
+        if type(model.provider) == "string" and model.provider ~= "" then
+            viewer_status.model_provider = model.provider
+        end
+    elseif type(model) == "string" and model ~= "" then
+        viewer_status.model_id = model
+    end
+    if type(round.thinking_level) == "string" and round.thinking_level ~= "" then
+        viewer_status.thinking_level = round.thinking_level
+    end
+    if type(jsonl_status) == "table" then
+        if jsonl_status.context_tokens then
+            viewer_status.context_tokens = jsonl_status.context_tokens
+        end
+        if jsonl_status.model_id and not viewer_status.model_id then
+            viewer_status.model_id = jsonl_status.model_id
+        end
+        if jsonl_status.model_provider and not viewer_status.model_provider then
+            viewer_status.model_provider = jsonl_status.model_provider
+        end
+    end
+    viewer_todo_details = resolve_todo_details(nil, entries)
+
+    local history = viewer_history
+    history:clear()
+    local cwd = type(round.workspace) == "string" and round.workspace ~= "" and round.workspace or nil
+    cwd = (type(jsonl_status) == "table" and type(jsonl_status.cwd) == "string" and jsonl_status.cwd ~= "")
+            and jsonl_status.cwd
+        or cwd
+    if cwd then
+        history:set_cwd(cwd)
+    end
+    replay(history, msgs or {}, session_id)
+    if gen ~= viewer_round_generation then
+        return false
+    end
+
+    M.update_title(viewer_session_name)
+    M.update_statusline()
+    return true
+end
+
+--- Page to the newer round (`]r`); a no-op that notifies at the newest one.
+---@return boolean switched
+function M.next_round()
+    if not viewer_is_loop_round or #viewer_rounds < 2 or viewer_round_index == nil then
+        return false
+    end
+    if viewer_round_index >= #viewer_rounds then
+        Notify.info("Already at the newest round")
+        return false
+    end
+    return switch_round(viewer_round_index + 1)
+end
+
+--- Page to the older round (`[r`); a no-op that notifies at the oldest one.
+---@return boolean switched
+function M.prev_round()
+    if not viewer_is_loop_round or #viewer_rounds < 2 or viewer_round_index == nil then
+        return false
+    end
+    if viewer_round_index <= 1 then
+        Notify.info("Already at the oldest round")
+        return false
+    end
+    return switch_round(viewer_round_index - 1)
+end
+
 --- Open the read-only viewer for a loop-round descriptor.
 ---
 --- Accepts a `pi.LoopHistoryRound`-shaped table (`round_session_id` /
 --- `round_session_file`) or the compatibility shape (`id` / `session_file`).
 --- The viewer is always non-promotable for a round: a missing manifest row (loop
 --- retention trimmed it) is fine while the transcript path is known.
+---
+--- `opts.rounds` carries the loop's other rounds so the preview can page with
+--- `[r` / `]r`; `opts.round_index` names the opened round's position inside it
+--- (resolved by session id or transcript path when omitted).
 ---@param round pi.SubsessionViewerRound
 ---@param opts? pi.SubsessionViewerOpts
 function M.open_round(round, opts)
@@ -2207,6 +2523,28 @@ end
 ---@return integer?
 function M._win()
     return viewer_win
+end
+
+--- Test hook: 1-based index of the round on screen (oldest -> newest).
+---@return integer?
+function M._round_index()
+    return viewer_round_index
+end
+
+--- Test hook: the normalised round list, oldest -> newest, as iteration labels.
+---@return string[]
+function M._rounds()
+    local out = {}
+    for _, round in ipairs(viewer_rounds) do
+        out[#out + 1] = round_iteration_text(round.iteration) or "?"
+    end
+    return out
+end
+
+--- Test hook: whether `[r` / `]r` are available in the current preview.
+---@return boolean
+function M._round_nav_available()
+    return viewer_is_loop_round and #viewer_rounds > 1 and viewer_round_index ~= nil
 end
 
 ---@return pi.ChatHistory?

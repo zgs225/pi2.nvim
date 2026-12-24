@@ -201,7 +201,7 @@ the title.
 | Key | Action |
 | --- | --- |
 | `<CR>` | Open the Loop Console on the loop under the cursor |
-| `o` | Open the loop's current/latest round in the read-only sub-session viewer |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer (`[r` / `]r` then page to its older/newer rounds) |
 | `a`, `i` | Close the panel, return to chat and type at the prompt's end |
 | `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
@@ -249,7 +249,7 @@ live owner is projected as `interrupted`.
 | --- | --- |
 | `q`, `<Esc>` | Close the console; in narrow detail view return to the task list |
 | `<BS>` | In narrow detail view, return to the task list |
-| `<CR>` | Narrow list: open the selected task detail; detail pane / round row: open the selected round read-only |
+| `<CR>` | List (wide layout: the left column): select the task and move the cursor onto its first round row in the detail — never opens a preview. Narrow layout: the same, after drilling into the detail. Round row: open that round read-only |
 | `o` | Open the selected round (current/latest when none is selected) read-only |
 | `p` | Pause / resume the selected loop |
 | `e` | Run the selected loop once now |
@@ -260,7 +260,11 @@ live owner is projected as `interrupted`.
 
 All keys are buffer-local on the `pi-loop-console` buffer and normal mode only. Moving the cursor
 updates the selection; group headings and other non-task lines are skipped so one `j`/`k` moves
-between tasks. The selection bar (`PiLoopConsoleSelected`) stays within the selected task row in
+between tasks. `<CR>` on a task row walks INTO its detail — the task is selected and the cursor
+lands on the first round row (the running round when there is one, else the newest), so the next
+`j`/`k` walks the round list; a loop with no recorded rounds says so instead of moving. Opening a
+round itself is `o` or `<CR>` on a round row. The selection bar (`PiLoopConsoleSelected`) stays
+within the selected task row in
 the left list column — it never crosses the separator or tints the detail pane — and the selected
 round keeps its local slot marker. The whole-window `cursorline` is off. Everything is read-only
 except those explicit controls: opening a round calls the sub-session viewer's read-only

@@ -43,10 +43,13 @@ local MAX_EVENTS = 3
 ---@field lines string[]
 ---@field chunks table<integer, [integer, integer, string][]>
 ---@field targets table<integer, pi.LoopConsoleTarget>
+---@field left_targets table<integer, pi.LoopConsoleTarget> Task rows of the left column (wide layouts only)
+---@field splits table<integer, integer> Byte offset where the right column starts (wide layouts only)
 ---@field selection_ends table<integer, integer> End byte offset of the selected task row in the left column
 ---@field left_tasks table<integer, pi.LoopView>
 ---@field left_sections table<integer, boolean>
 ---@field rows { first: integer, last: integer, view: pi.LoopView }[]
+---@field wide boolean The last render used the two-column layout (`mode` then stays "list")
 
 ---@type integer?
 local win = nil
@@ -62,6 +65,19 @@ local refresh_scheduled = false
 local generation = 0
 ---@type table<integer, pi.LoopConsoleTarget>
 local line_targets = {}
+---@type table<integer, pi.LoopConsoleTarget> left-column task targets (wide layouts)
+local line_left_targets = {}
+---@type table<integer, integer> byte offset where the right column starts (wide layouts)
+local line_splits = {}
+--- Whether the last render used the wide two-column layout. In that layout the
+--- detail shares the buffer with the list, so `mode` stays "list" (`q` closes
+--- the console instead of returning to a list that is already on screen).
+---@type boolean
+local render_wide = false
+--- Next preserving render puts the cursor on the selected loop's first round row
+--- instead of its task row (`<CR>` on a task navigates into the detail).
+---@type boolean
+local pending_round_focus = false
 ---@type table<integer, pi.LoopView>
 local line_left_tasks = {}
 ---@type table<integer, boolean>
@@ -86,7 +102,7 @@ local FOOTER =
 
 local HELP_LINES = {
     "q, <Esc>   close (or return from the detail on narrow layouts)",
-    "<CR>       narrow list: open the task detail · detail: open the selected round (read-only)",
+    "<CR>       list: select the task and jump to its rounds · round row: open it (read-only)",
     "o          open the selected round (read-only)",
     "R          refresh",
     "p          pause / resume the selected loop",
@@ -836,6 +852,8 @@ local function build_render(target_session, width)
         lines = {},
         chunks = {},
         targets = {},
+        left_targets = {},
+        splits = {},
         selection_ends = {},
         left_tasks = {},
         left_sections = {},
@@ -888,6 +906,7 @@ local function build_render(target_session, width)
     end
 
     local wide = width >= WIDE_MIN
+    render.wide = wide
     local items = list_items(views)
     local left_width = wide and math.max(34, math.min(46, math.floor(width * 0.4))) or width
 
@@ -943,6 +962,14 @@ local function build_render(target_session, width)
                 target = r.target
             end
             local lnum = push(render, { text = fit_width(text, width), chunks = chunks, target = target })
+            -- Column bookkeeping: the left column holds the task list, the right
+            -- one the selected task's detail. `<CR>` means different things in
+            -- each, so the byte offset where the right column STARTS is kept
+            -- per line.
+            render.splits[lnum] = bar_start + #bar.text
+            if raw_left and raw_left.target then
+                render.left_targets[lnum] = raw_left.target
+            end
             if raw_left then
                 if raw_left.target and raw_left.target.view then
                     local view = raw_left.target.view
@@ -1018,6 +1045,31 @@ local function target_under_cursor()
     return target_at(cursor[1])
 end
 
+--- The task row target of the line under the cursor when the cursor sits in the
+--- LEFT column, or nil. On a wide layout the same physical line can carry the
+--- left task row AND its right-column detail line, so the byte offset of the
+--- separator decides which one `<CR>` acts on; a narrow layout records no left
+--- targets at all (the list is the whole width).
+---@return pi.LoopConsoleTarget?
+local function left_target_under_cursor()
+    if not valid_console() then
+        return nil
+    end
+    local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    if not ok or type(cursor) ~= "table" then
+        return nil
+    end
+    local left = line_left_targets[cursor[1]]
+    if left == nil then
+        return nil
+    end
+    local split = line_splits[cursor[1]]
+    if split ~= nil and (cursor[2] or 0) >= split then
+        return nil
+    end
+    return left
+end
+
 ---@return pi.LoopView?
 local function selected_view_now()
     if not session then
@@ -1028,12 +1080,16 @@ local function selected_view_now()
 end
 
 --- First line carrying the selected task (preferring the selected round).
+--- With `prefer_round` the first ROUND row of the task wins over its task row,
+--- which is what `[list] <CR>` uses to drop the cursor onto the detail's rounds.
 ---@param total integer number of rendered lines
+---@param prefer_round? boolean
 ---@return integer?
-local function restore_line(total)
+local function restore_line(total, prefer_round)
     if selected_loop_id == nil then
         return nil
     end
+    local round_line = nil
     local fallback = nil
     for lnum = 1, total do
         local target = line_targets[lnum]
@@ -1046,10 +1102,13 @@ local function restore_line(total)
             then
                 return lnum
             end
+            if prefer_round and target.round and round_line == nil then
+                round_line = lnum
+            end
             fallback = fallback or lnum
         end
     end
-    return fallback
+    return round_line or fallback
 end
 
 ---@return boolean
@@ -1104,14 +1163,19 @@ local function render_now(preserve_cursor)
         return false
     end
     line_targets = targets
+    line_left_targets = render.left_targets or {}
+    line_splits = render.splits or {}
+    render_wide = render.wide == true
     line_left_tasks = render.left_tasks or {}
     line_left_sections = render.left_sections or {}
     if win and vim.api.nvim_win_is_valid(win) then
         syncing = true
         local target_line = nil
+        local focus_rounds = pending_round_focus
         if preserve_cursor then
-            target_line = restore_line(#lines)
+            target_line = restore_line(#lines, focus_rounds)
         end
+        pending_round_focus = false
         if target_line == nil then
             for i = 1, #lines do
                 local target = line_targets[i]
@@ -1126,7 +1190,27 @@ local function render_now(preserve_cursor)
             target_line = (cursor_ok and type(cursor) == "table" and cursor[1]) or 1
         end
         target_line = math.max(1, math.min(target_line, math.max(1, #lines)))
-        pcall(vim.api.nvim_win_set_cursor, win, { target_line, 0 })
+        -- The wide layout renders the detail in the RIGHT column of the same
+        -- line, so landing on a round row also has to move INTO that column:
+        -- otherwise the next `<CR>` reads as "task row" again. A re-render that
+        -- was not asked to focus rounds (the deferred `CursorMoved` following
+        -- the previous placement) keeps the column the cursor already had.
+        local landed = line_targets[target_line]
+        local split = line_splits[target_line]
+        local current_col = 0
+        do
+            local cursor_ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+            if cursor_ok and type(cursor) == "table" then
+                current_col = tonumber(cursor[2]) or 0
+            end
+        end
+        local target_col = 0
+        if split ~= nil and landed ~= nil and landed.round then
+            if focus_rounds or current_col >= split then
+                target_col = split
+            end
+        end
+        pcall(vim.api.nvim_win_set_cursor, win, { target_line, target_col })
         last_cursor_lnum = target_line
         syncing = false
     end
@@ -1186,7 +1270,7 @@ local function open_round_viewer(round, view)
         notify("info", "No round to open")
         return false
     end
-    local opts = { cwd = session and session.cwd or nil }
+    local opts = { cwd = session and session.cwd or nil, rounds = view and view.rounds or nil }
     local call_ok, result = pcall(Viewer.open_round, descriptor, opts)
     if not call_ok then
         notify("warn", "Failed to open loop round: " .. tostring(result))
@@ -1224,22 +1308,52 @@ local function open_round_action()
     open_round_viewer(pick_round(view, selected_round_iteration), view)
 end
 
---- True when the detail pane is visible (wide layout, or narrow detail mode).
----@return boolean
-local function detail_visible()
-    if not valid_console() then
-        return false
+--- Select `loop_id` and drop the cursor onto its first round row (the live
+--- round while one is running, else the newest ledger round). Never opens a
+--- preview: `<CR>` on a task navigates INTO the detail, `o` opens a round.
+---@param loop_id string
+---@param open_detail boolean narrow layouts: switch from the list to the detail
+local function focus_rounds_of(loop_id, open_detail)
+    selected_loop_id = loop_id
+    selected_round_iteration = nil
+    -- The wide layout shows the detail beside the list, so drilling into
+    -- `mode = "detail"` there would only make `q` stop closing the console.
+    if open_detail and not render_wide then
+        mode = "detail"
     end
-    for _, target in pairs(line_targets) do
-        if target.round then
-            return true
+    pending_round_focus = true
+    render_now(true)
+    pending_round_focus = false
+    -- `restore_line(prefer_round)` already puts the cursor on the first round
+    -- row in the detail; when the task has none, say so instead of silently
+    -- doing nothing.
+    local ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    local lnum = ok and type(cursor) == "table" and cursor[1] or nil
+    local landed = lnum and line_targets[lnum]
+    if landed and landed.round then
+        -- The wide layout puts the detail in the RIGHT column of the same line,
+        -- so the cursor has to enter that column too — otherwise the next
+        -- `<CR>` would read as "task row" again and the cursor would look like
+        -- it never left the list.
+        local split = lnum and line_splits[lnum]
+        if render_wide and split ~= nil then
+            pcall(vim.api.nvim_win_set_cursor, win, { lnum, split })
         end
+    else
+        notify("info", "No rounds recorded for this loop")
     end
-    return false
 end
 
 local function cr_action()
     if not valid_console() then
+        return
+    end
+    -- A wide-layout line carries a task on the left and a detail row on the
+    -- right: the column decides what `<CR>` means. The left column walks INTO
+    -- the detail (it never opens a preview); a round row opens read-only.
+    local left = left_target_under_cursor()
+    if left and left.view then
+        focus_rounds_of(left.view.loop_id, not render_wide)
         return
     end
     local target = target_under_cursor()
@@ -1247,18 +1361,11 @@ local function cr_action()
         open_round_viewer(target.round, target.view)
         return
     end
-    if detail_visible() then
-        open_round_action()
+    if target and target.view then
+        focus_rounds_of(target.view.loop_id, not render_wide)
         return
     end
-    if not target or not target.view then
-        notify("info", "No loop selected")
-        return
-    end
-    selected_loop_id = target.view.loop_id
-    selected_round_iteration = nil
-    mode = "detail"
-    render_now(true)
+    notify("info", "No loop selected")
 end
 
 local function back_action()

@@ -710,9 +710,15 @@ describe("loop console", function()
         vim.o.lines = 50
         Console.open()
         local b = console_buf()
-        -- Wide: put the cursor on the row carrying the finished round (R2).
-        cursor_to(line_of("✓ R2 finished in 1h32m"))
-        vim.api.nvim_win_set_cursor(console_win(), { line_of("✓ R2 finished in 1h32m"), 0 })
+        -- Wide: put the cursor on the RIGHT column of the row carrying the
+        -- finished round (R2). A wide line carries the left task cell and a
+        -- detail row, so the column decides what `<CR>` means.
+        local round_row = line_of("✓ R2 finished in 1h32m")
+        local win = console_win()
+        local lines = buffer_lines()
+        local sep = assert(lines[round_row]:find(" │ ", 1, true))
+        vim.api.nvim_win_set_cursor(win, { round_row, sep })
+        vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b })
         press(b, "<CR>")
         assert.equals(1, #viewer_calls)
         assert.equals("round-2", viewer_calls[1].round.round_session_id)
@@ -725,6 +731,62 @@ describe("loop console", function()
         assert.equals(2, #viewer_calls)
         assert.equals("round-2", viewer_calls[2].round.round_session_id)
         assert.equals(0, #subsession_calls)
+    end)
+
+    it("wide <CR> on a task row selects it and jumps to its rounds without opening a preview", function()
+        setup_rich_data()
+        vim.o.columns = 200
+        vim.o.lines = 50
+        Console.open()
+        local b = console_buf()
+        local win = console_win()
+        -- Cursor in the LEFT column of the Build Watch task row.
+        cursor_to(left_line_of("Build Watch"))
+        assert.equals("loop-active", Console._selection().loop_id)
+        press(b, "<CR>")
+        assert.equals(0, #viewer_calls)
+        -- The wide layout already shows the detail beside the list: no drill-down.
+        assert.equals("list", Console._mode())
+        assert.is_true(Console.is_open())
+        -- The cursor left the task row for the detail's first round row.
+        local ln, col = unpack(vim.api.nvim_win_get_cursor(win))
+        local lines = buffer_lines()
+        local sep = assert(lines[ln]:find(" │ ", 1, true), lines[ln])
+        assert.is_true(col >= sep, "cursor must sit in the right column")
+        assert.is_truthy(lines[ln]:find("R3", 1, true), lines[ln])
+    end)
+
+    it("narrow <CR> drills into the detail and lands on the first round row", function()
+        setup_rich_data()
+        local b = console_buf()
+        Console.open()
+        b = console_buf()
+        press(b, "<CR>")
+        assert.equals("detail", Console._mode())
+        local ln = vim.api.nvim_win_get_cursor(console_win())[1]
+        local lines = buffer_lines()
+        assert.is_truthy(lines[ln]:find("R3", 1, true), "expected the live round row, got: " .. tostring(lines[ln]))
+        assert.equals(0, #viewer_calls)
+    end)
+
+    it("<CR> on a task without rounds stays put and explains why", function()
+        current_session = session
+        vim.o.columns = 200
+        vim.o.lines = 50
+        views = { make_view({ loop_id = "loop-empty", title = "Empty Loop", rounds = {} }) }
+        Console.open()
+        local b = console_buf()
+        local row = left_line_of("Empty Loop")
+        vim.api.nvim_win_set_cursor(console_win(), { row, 0 })
+        press(b, "<CR>")
+        assert.equals(0, #viewer_calls)
+        local found = false
+        for _, n in ipairs(notifications) do
+            if n.level == "info" and n.msg:find("No rounds recorded", 1, true) then
+                found = true
+            end
+        end
+        assert.is_true(found, vim.inspect(notifications))
     end)
 
     it("o on a task row without a round under the cursor opens its current/latest round", function()

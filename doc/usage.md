@@ -470,10 +470,18 @@ inventing data:
 - A ledger round still marked `running` **without a live owner** — the editor closed mid-round, the
   loop was stopped, or the snapshot is history-only — is projected as `interrupted` (`stale`), never
   as `running`. Only a live snapshot's active round can render as running.
-- Opening a round (Loop Console `o` / `<CR>`, the Loops panel's `o`, `pi.loop_history` descriptors)
-  uses the read-only sub-session viewer: it never revives, spawns or rebinds a session, and `<CR>`
-  inside that viewer only notifies. A round whose manifest row was trimmed by `loop.keep_rounds`
-  still opens because the ledger keeps its transcript descriptor.
+- Opening a round (Loop Console `o` / `<CR>` on a round row, the Loops panel's `o`, `pi.loop_history`
+  descriptors) uses the read-only sub-session viewer: it never revives, spawns or rebinds a session,
+  and `<CR>` inside that viewer only notifies. A round whose manifest row was trimmed by
+  `loop.keep_rounds` still opens because the ledger keeps its transcript descriptor.
+- **Paging between rounds.** The viewer is handed the loop's whole round list, so `[r` and `]r` walk
+  to the **older** / **newer** round in place — the same float, buffer and keymaps, only the
+  transcript is replaced; there is no wrap-around, and a boundary press just says you reached the
+  oldest/newest round. The float title names the neighbours on its two edges (`‹ R1` on the left =
+  older, `R3 ›` on the right = newer) and shows a dim placeholder at either end, so the round you
+  are reading is always framed by the ones you can page to. Fewer than two rounds registers no
+  paging keys and keeps the plain title. Like the rest of the read-only round surface this is
+  fresh-context only: a `reuse` loop's rounds live in the session conversation.
 - Reuse-context rounds run inside the session conversation, so they have no ledger record — the
   read-only round surfaces are for fresh-context loops, and `:PiSessions` shows one grouped loop row
   per loop (with live progress while running) instead of flattening each `loop_round` child.
@@ -496,7 +504,7 @@ it collapse to the status-dot + phase/countdown line; no row ever overflows the 
 | Key | Action |
 | --- | --- |
 | `<CR>` | Open the Loop Console on the loop under the cursor |
-| `o` | Open the loop's current/latest round in the read-only sub-session viewer |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer (`[r` / `]r` then page to its older/newer rounds) |
 | `a`, `i` | Close the panel, return to chat and type at the prompt's end |
 | `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |

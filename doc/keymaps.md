@@ -97,7 +97,7 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 | Key | Action |
 | --- | --- |
 | `<CR>` | Open the [Loop Console](#loop-console-piloop-console) on the loop under the cursor |
-| `o` | Open the loop's current/latest round in the read-only sub-session viewer |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer (`[r` / `]r` then page to its older/newer rounds) |
 | `a`, `i` | Close the panel, return to chat and type at the prompt's end |
 | `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
@@ -117,7 +117,7 @@ The current panel has no preview float: full task detail, the prompt and rounds 
 | --- | --- |
 | `q`, `<Esc>` | Close the console; in narrow detail view return to the task list instead |
 | `<BS>` | In narrow detail view, return to the task list |
-| `<CR>` | Narrow list: open the selected task's detail. Detail pane / selected round row: open the selected round in the read-only sub-session viewer |
+| `<CR>` | List (wide layout: the left column): select the task and move the cursor onto its first round row in the detail — the round list is where the next `j`/`k` picks. Never opens a preview. Narrow layout: the same, after drilling into the detail. Detail / round row: open that round in the read-only sub-session viewer |
 | `o` | Open the selected round (current/latest when none is selected) read-only |
 | `p` | Pause / resume the selected loop |
 | `e` | Run the selected loop once now |
@@ -126,7 +126,7 @@ The current panel has no preview float: full task detail, the prompt and rounds 
 | `R` | Refresh the console from the current projection |
 | `?`, `g?` | Toggle the help overlay |
 
-The cursor selects the task (and the round row on a detail pane); group headings are skipped so one `j`/`k` moves between tasks. In a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. The selected task's highlight stays within the left list column and never tints the detail pane. Opening a round is read-only: it never revives or spawns a session.
+The cursor selects the task (and the round row on a detail pane); group headings are skipped so one `j`/`k` moves between tasks. In a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. `<CR>` on a task in the left column walks INTO the detail — it selects the task and drops the cursor on its first round row (the running round when there is one, else the newest) without opening anything, and tells you when that loop has no recorded rounds; `<CR>` on a round row opens it read-only, same as `o`. The selected task's highlight stays within the left list column and never tints the detail pane. Opening a round is read-only: it never revives or spawns a session.
 
 ## Goal panel (`:PiGoal`)
 
@@ -180,6 +180,7 @@ The read-only sub-session viewer float (`p` on a `:PiSessions` row, `o` in the L
 | --- | --- |
 | `q`, `<Esc>` | Close the viewer |
 | `<CR>` | On a sub-agent child: promote that child into the tab's chat. On a parent/tab row: jump to its tab's chat. On a loop-round transcript (read-only): notify only — never close, promote, revive or rebind the tab |
+| `[r` / `]r` | Loop-round previews with more than one round: view the **older** / **newer** round in place (same float). Stops at either end instead of wrapping, and the title's left/right edges name the adjacent rounds (`‹ R1` … `R3 ›`) |
 | `<Tab>` | Toggle the block under the cursor (startup, compaction, run, thinking or tool block) |
 | `gf` | Open the file under the cursor |
 | `T` | Toggle the viewed session's todo list panel |

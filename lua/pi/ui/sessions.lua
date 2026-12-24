@@ -2813,7 +2813,16 @@ local function preview_loop_round(row, session)
         descriptor.thinking_level = row.loop_thinking_level
     end
     local cwd = (session and session.cwd) or (target and target.cwd) or row.loop_workspace
-    Viewer.open_round(descriptor, { cwd = cwd })
+    -- Every round of this loop, so the preview can page with `[r` / `]r`.
+    ---@type table[]|nil
+    local rounds = nil
+    if type(Loop) == "table" and type(Loop.rounds) == "function" and target ~= nil then
+        local ok_rounds, list = pcall(Loop.rounds, target, loop_id)
+        if ok_rounds and type(list) == "table" then
+            rounds = list
+        end
+    end
+    Viewer.open_round(descriptor, { cwd = cwd, rounds = rounds })
 end
 
 --- Preview the session under the cursor in the read-only sub-session viewer.

@@ -876,7 +876,10 @@ local function open_current_round()
         round_session_id = session_id,
         round_session_file = session_file,
     }
-    local call_ok, result = pcall(Viewer.open_round, descriptor, { cwd = session.cwd })
+    local call_ok, result = pcall(Viewer.open_round, descriptor, {
+        cwd = session.cwd,
+        rounds = type(view.rounds) == "table" and view.rounds or nil,
+    })
     if not call_ok then
         notify("warn", "Failed to open loop round: " .. tostring(result))
     end
