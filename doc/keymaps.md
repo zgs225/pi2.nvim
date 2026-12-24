@@ -30,7 +30,7 @@ require("pi").setup({
 })
 ```
 
-`keymaps.global = false` skips all six and leaves registration entirely to you — the [Recommended extras](#recommended-extras) below are a starting point for that. The keys are documented in [Configuration](configuration.md).
+`keymaps.global = false` skips all seven and leaves registration entirely to you — the [Recommended extras](#recommended-extras) below are a starting point for that. The keys are documented in [Configuration](configuration.md).
 
 ## Inside π windows
 
