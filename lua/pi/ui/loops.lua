@@ -228,7 +228,7 @@ local function fetch_views(session)
     if not Loop or type(Loop.views) ~= "function" then
         return {}
     end
-    local ok, views = pcall(Loop.views, session, { now = now_ms() })
+    local ok, views = pcall(Loop.views, session)
     if not ok or type(views) ~= "table" then
         return {}
     end
@@ -357,9 +357,14 @@ end
 local function format_meta(view, now)
     local parts = { sanitize_text(view.phase_label or view.phase or "unknown") }
     if view.phase == "running" then
-        local started = (type(view.current_round) == "table" and view.current_round.started_at) or view.started_at
-        if started then
-            parts[#parts + 1] = format_duration(math.max(0, now - started))
+        local active_elapsed = tonumber(view.active_elapsed_ms)
+        if active_elapsed and active_elapsed >= 0 then
+            parts[#parts + 1] = format_duration(active_elapsed)
+        else
+            local started = (type(view.current_round) == "table" and view.current_round.started_at) or view.started_at
+            if started then
+                parts[#parts + 1] = format_duration(math.max(0, now - started))
+            end
         end
     elseif view.phase == "waiting" then
         local due = tonumber(view.next_due_at)

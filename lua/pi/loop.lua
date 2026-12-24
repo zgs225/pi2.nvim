@@ -4684,6 +4684,8 @@ function M.view(session, id)
     if not found and not meta then
         return nil
     end
+    local wall = wall_now_ms()
+    local mono = current_ms()
     return View.build({
         live = found ~= nil,
         loop = found and enrich_snapshot(snapshot(found), session) or nil,
@@ -4691,8 +4693,8 @@ function M.view(session, id)
         rounds = history.rounds[loop_id],
         events = history.events[loop_id],
         truncated = rawget(history, "truncated"),
-        now = wall_now_ms(),
-    })
+        now = wall,
+    }, { wall_now = wall, mono_now = mono })
 end
 
 --- Project every loop this session knows about: live loops first (running,
@@ -4714,7 +4716,13 @@ function M.views(session, opts)
         end
     end
     local history = M.history(session)
-    return View.views(list, history, { now = opts.now or wall_now_ms(), max_events = opts.max_events })
+    local wall = wall_now_ms()
+    local mono = current_ms()
+    return View.views(
+        list,
+        history,
+        { now = opts.now or wall, wall_now = wall, mono_now = mono, max_events = opts.max_events }
+    )
 end
 
 --- Get one loop (by id/prefix) or an overview when id is omitted.

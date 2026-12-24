@@ -316,7 +316,7 @@ local function fetch_views(target_session)
     if not Loop or type(Loop.views) ~= "function" then
         return {}
     end
-    local ok, views = pcall(Loop.views, target_session, { now = now_ms() })
+    local ok, views = pcall(Loop.views, target_session)
     if ok and type(views) == "table" then
         return views
     end
@@ -372,6 +372,10 @@ end
 ---@return string
 local function when_text(view, now)
     if view.phase == "running" then
+        local active_elapsed = tonumber(view.active_elapsed_ms)
+        if active_elapsed and active_elapsed >= 0 then
+            return format_duration(active_elapsed)
+        end
         local started = (view.current_round and view.current_round.started_at) or view.started_at
         if started then
             return format_duration(math.max(0, now - started))
@@ -418,15 +422,19 @@ end
 ---@param round pi.LoopViewRound
 ---@param now integer
 ---@return string glyph, string hl, string label
-local function round_glyph(round, now)
+local function round_glyph(round, now, active_elapsed_ms)
     local status = round.status or "running"
     local duration = round.duration
     if not duration and tonumber(round.duration_ms) then
         duration = format_duration(round.duration_ms)
     end
     if status == "running" then
-        local started = tonumber(round.started_at)
-        local elapsed = started and format_duration(math.max(0, now - started)) or nil
+        local elapsed_ms = tonumber(active_elapsed_ms)
+        if elapsed_ms == nil then
+            local started = tonumber(round.started_at)
+            elapsed_ms = started and math.max(0, now - started) or nil
+        end
+        local elapsed = elapsed_ms and format_duration(elapsed_ms) or nil
         return "↻", "PiLoopRoundRunning", elapsed and ("running " .. elapsed) or "running"
     end
     if status == "completed" then
@@ -670,7 +678,15 @@ local function detail_lines(view, now, width, round_iteration)
     local capped = math.min(#rounds, MAX_ROUNDS)
     for i = 1, capped do
         local round = rounds[i]
-        local glyph, hl, label = round_glyph(round, now)
+        local active_elapsed = nil
+        if
+            round.status == "running"
+            and type(view.current_round) == "table"
+            and tonumber(round.iteration) == tonumber(view.current_round.iteration)
+        then
+            active_elapsed = view.active_elapsed_ms
+        end
+        local glyph, hl, label = round_glyph(round, now, active_elapsed)
         local is_selected = not round_iteration and (round.status == "running" or i == 1)
             or (round_iteration ~= nil and tonumber(round.iteration) == round_iteration)
         if is_selected and not selected_round then

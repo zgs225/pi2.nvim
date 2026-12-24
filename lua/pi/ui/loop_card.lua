@@ -247,6 +247,10 @@ end
 local function header_state(view, now)
     local failures = int_or(view.consecutive_failures, 0)
     if view.is_active then
+        local elapsed_ms = tonumber(view.active_elapsed_ms)
+        if elapsed_ms and elapsed_ms >= 0 then
+            return "●", M.HL.title, "running " .. Present.format_duration(elapsed_ms)
+        end
         local started = view.current_round and view.current_round.started_at
         if started and now > 0 and now >= started then
             return "●", M.HL.title, "running " .. Present.format_duration(now - started)
@@ -254,6 +258,13 @@ local function header_state(view, now)
         return "●", M.HL.title, "running"
     end
     if view.phase == "waiting" then
+        local remaining = tonumber(view.next_due_in_ms)
+        if remaining ~= nil then
+            if remaining <= 0 then
+                return "○", M.HL.meta, "waiting due now"
+            end
+            return "○", M.HL.meta, "waiting · next in " .. Present.format_duration(remaining)
+        end
         local due = view.next_due_at or view.next_wall_ms
         if due and now > 0 then
             if due <= now then

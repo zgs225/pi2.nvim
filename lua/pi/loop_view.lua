@@ -83,6 +83,8 @@ local M = {}
 ---@field next_due_at? integer
 ---@field next_wall_ms? integer
 ---@field elapsed_ms integer (closed_at or now) - started_at, clamped at 0
+---@field active_elapsed_ms? integer Live running elapsed computed with the matching wall/monotonic clock
+---@field next_due_in_ms? integer Waiting countdown using the monotonic scheduler clock
 ---@field paused_reason? string
 ---@field consecutive_failures integer
 ---@field workspace? string
@@ -351,8 +353,16 @@ end
 --- - `events`: folded events, chronological
 --- - `truncated`: the ledger's truncated flags
 --- - `now`: wall-clock ms used for `elapsed_ms`
+---@class pi.LoopViewOpts
+---@field now? integer Wall-clock ms used for `elapsed_ms`
+---@field wall_now? integer Live wall-clock ms (running elapsed / wall countdown)
+---@field mono_now? integer Monotonic scheduler ms (monotonic countdown)
+---@field title_width? integer
+---@field max_events? integer
+---@field include_events? boolean
+
 ---@param input table?
----@param opts? { title_width?: integer, max_events?: integer, include_events?: boolean }
+---@param opts? pi.LoopViewOpts
 ---@return pi.LoopView
 function M.build(input, opts)
     input = type(input) == "table" and input or {}
@@ -484,10 +494,43 @@ function M.build(input, opts)
         end
     end
     local now = posint(input.now)
-    local elapsed_end = closed_at or now
+    local wall_now = posint(opts.wall_now)
+    local mono_now = posint(opts.mono_now) or now
+    local elapsed_end = closed_at or wall_now or now
     local elapsed_ms = 0
     if started_at and elapsed_end and elapsed_end >= started_at then
         elapsed_ms = elapsed_end - started_at
+    end
+
+    local active_elapsed_ms = nil
+    if is_active and snapshot then
+        local round_started = current_round and posint(current_round.started_at)
+        local mono_started = posint(rawget(snapshot, "last_started_at"))
+        if current_round and current_round.synthetic then
+            if mono_started and mono_now and mono_now >= mono_started then
+                active_elapsed_ms = mono_now - mono_started
+            end
+        elseif round_started then
+            local base = wall_now or now
+            if base and base >= round_started then
+                active_elapsed_ms = base - round_started
+            end
+        elseif mono_started and mono_now and mono_now >= mono_started then
+            active_elapsed_ms = mono_now - mono_started
+        end
+    end
+    local next_due_in_ms = nil
+    if live and phase == "waiting" then
+        local due_mono = posint(snapshot and snapshot.next_due_at)
+        local due_wall = posint(snapshot and snapshot.next_wall_ms)
+        if due_mono and mono_now then
+            next_due_in_ms = math.max(0, due_mono - mono_now)
+        elseif due_wall then
+            local base = wall_now or now
+            if base then
+                next_due_in_ms = math.max(0, due_wall - base)
+            end
+        end
     end
 
     local latest_round = rounds[1]
@@ -517,6 +560,8 @@ function M.build(input, opts)
         next_due_at = live and posint(snapshot and snapshot.next_due_at) or nil,
         next_wall_ms = live and posint(snapshot and snapshot.next_wall_ms) or nil,
         elapsed_ms = elapsed_ms,
+        active_elapsed_ms = active_elapsed_ms,
+        next_due_in_ms = next_due_in_ms,
         paused_reason = text(snapshot and snapshot.paused_reason),
         consecutive_failures = nonneg(snapshot and snapshot.consecutive_failures) or 0,
         workspace = text(snapshot and snapshot.workspace) or text(meta and meta.workspace),
@@ -550,7 +595,7 @@ end
 --- Pure: both arguments are plain tables.
 ---@param live table[]? Array of `pi.loop.list` snapshots
 ---@param history table? Folded ledger (`pi.loop.history`)
----@param opts? { now?: integer, title_width?: integer, max_events?: integer }
+---@param opts? pi.LoopViewOpts
 ---@return pi.LoopView[]
 function M.views(live, history, opts)
     opts = type(opts) == "table" and opts or {}
