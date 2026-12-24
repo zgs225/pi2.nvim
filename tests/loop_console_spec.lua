@@ -4,10 +4,11 @@
 -- notify are stubbed; package.loaded is restored after every test. The console
 -- reads the shared `pi.loop.views(session)` projection only (one call per
 -- render), so the fixtures are plain `pi.LoopView` tables. Covers the wide
--- two-column layout, the narrow drill-down, grouping, selection, the selected
--- task's actions, the read-only round descriptor for trimmed rounds, the
--- `opts.loop_id` positioning, truncation honesty, close/cleanup and the
--- `:PiLoop console` command/completion.
+-- two-column layout, the narrow drill-down, the one-line title-only list,
+-- grouping/header skipping, selection metadata, the selected task's actions,
+-- the read-only round descriptor for trimmed rounds, the `opts.loop_id`
+-- positioning, truncation honesty, close/cleanup and the `:PiLoop console`
+-- command/completion.
 
 local Console = require("pi.ui.loop_console")
 
@@ -186,6 +187,58 @@ end
 ---@return boolean
 local function has_text(needle)
     return buffer_text():find(needle, 1, true) ~= nil
+end
+
+---@return string[]
+local function buffer_lines()
+    local b = assert(console_buf(), "console buffer missing")
+    return vim.api.nvim_buf_get_lines(b, 0, -1, false)
+end
+
+---@param text string
+---@return string
+local function strip_trailing(text)
+    return (text:gsub("%s+$", ""))
+end
+
+---@param line string
+---@return string
+local function left_of(line)
+    local sep = line:find(" │ ", 1, true)
+    if not sep then
+        return line
+    end
+    return line:sub(1, sep - 1)
+end
+
+--- Row index whose left column (or whole narrow line) contains `needle`.
+---@param needle string
+---@return integer
+local function left_line_of(needle)
+    for i, line in ipairs(buffer_lines()) do
+        if left_of(line):find(needle, 1, true) then
+            return i
+        end
+    end
+    error("left-column line not found: " .. needle .. "\n" .. buffer_text())
+end
+
+--- Background selection bars (priority 5) drawn by the console.
+---@return { row: integer, col: integer, end_col: integer }[]
+local function selection_bars()
+    local b = assert(console_buf(), "console buffer missing")
+    local nsid = vim.api.nvim_get_namespaces()["pi-loop-console"]
+    assert.is_not_nil(nsid, "pi-loop-console namespace missing")
+    local out = {}
+    local sel_id = vim.api.nvim_get_hl_id_by_name("PiLoopConsoleSelected")
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(b, nsid, 0, -1, { details = true })) do
+        local details = mark[4] or {}
+        local hl = details.hl_group
+        if details.priority == 5 and (hl == "PiLoopConsoleSelected" or hl == sel_id) then
+            out[#out + 1] = { row = mark[2] + 1, col = mark[3], end_col = details.end_col }
+        end
+    end
+    return out
 end
 
 ---@param b integer
@@ -397,20 +450,49 @@ describe("loop console", function()
         assert.is_true(has_text("No loops in this session"))
         assert.is_true(has_text("Press n to create a loop"))
         assert.is_true(has_text("q close/back"))
+        assert.is_false(vim.wo[win].cursorline)
     end)
 
-    it("renders the grouped narrow list from a single projection call", function()
+    it("renders each narrow task as one title-only line with no status in the list", function()
         setup_rich_data()
-        Console.open()
+        local win = Console.open()
         assert.equals(1, views_calls)
-        assert.is_true(has_text("Running"), buffer_text())
-        assert.is_true(has_text("Closed"), buffer_text())
+        local lines = buffer_lines()
+        local running_row = line_of("Running")
+        assert.equals("Running", lines[running_row])
+        assert.equals("▸ Build Watch", lines[running_row + 1])
+        assert.equals("Closed", lines[running_row + 2])
+        assert.equals("  Nightly Report", lines[running_row + 3])
+        -- Exactly one line per task; no status/phase/timing/iteration/summary.
         assert.is_nil(buffer_text():find("│", 1, true), "narrow layout is a single list")
-        assert.is_true(has_text("● running 2m · Build Watch"), buffer_text())
-        assert.is_true(has_text("  R3/5 · All tests pass"), buffer_text())
-        assert.is_true(has_text("◇ closed max iterations · Nightly Report"), buffer_text())
-        assert.is_true(has_text("  R22/22 · backend exploded"))
-        assert.is_true(has_text("▸ ● running 2m · Build Watch"), "gutter: " .. buffer_text())
+        local list_text = table.concat({
+            lines[running_row],
+            lines[running_row + 1],
+            lines[running_row + 2],
+            lines[running_row + 3],
+        }, "\n")
+        for _, forbidden in ipairs({
+            "●",
+            "◇",
+            "running",
+            "closed",
+            "R3",
+            "R22",
+            "R3/5",
+            "R22/22",
+            "next in",
+            "backend exploded",
+            "All tests pass",
+            "2m",
+        }) do
+            assert.is_nil(list_text:find(forbidden, 1, true), "status leaked into list: " .. forbidden)
+        end
+        -- Selection highlight covers only the selected task row on narrow.
+        local bars = selection_bars()
+        assert.equals(1, #bars)
+        assert.equals(running_row + 1, bars[1].row)
+        assert.equals(#lines[running_row + 1], bars[1].end_col)
+        assert.is_false(vim.wo[win].cursorline)
         -- The prompt and the activity audit are detail-only; the raw event
         -- message text is never rendered anywhere.
         assert.is_nil(buffer_text():find("run the tests with details", 1, true))
@@ -466,38 +548,160 @@ describe("loop console", function()
         assert.equals("list", Console._mode())
         assert.is_true(Console.is_open())
         assert.is_false(has_text("phase running · R3/5"))
-        assert.is_true(has_text("● running 2m · Build Watch"), buffer_text())
+        local title_row = line_of("Build Watch")
+        assert.equals("▸ Build Watch", buffer_lines()[title_row])
+        assert.is_nil(buffer_text():find("● running", 1, true))
         press(b, "q")
         assert.is_false(Console.is_open())
         assert.is_nil(console_win())
         assert.is_not_nil(win)
     end)
 
-    it("wide layout shows the list and the selected task detail side by side", function()
+    it("wide layout shows one-line titles on the left and all status detail on the right", function()
         vim.o.columns = 200
         vim.o.lines = 50
         setup_rich_data()
         local win = Console.open()
         assert.is_not_nil(win)
         assert.is_true(console_win() and vim.api.nvim_win_get_width(console_win()) >= 120)
+        assert.is_false(vim.wo[win].cursorline)
         local text = buffer_text()
         assert.is_truthy(text:find("│", 1, true))
-        assert.is_true(has_text("▸ ● running 2m · Build Watch"))
+
+        local lines = buffer_lines()
+        local task_row = left_line_of("Build Watch")
+        assert.equals("▸ Build Watch", strip_trailing(left_of(lines[task_row])))
+        assert.is_nil(left_of(lines[task_row]):find("running", 1, true))
+        assert.is_nil(left_of(lines[task_row]):find("R3", 1, true))
+        assert.is_nil(left_of(lines[task_row]):find("All tests pass", 1, true))
+        -- One line per task: the Build Watch row is immediately followed by the next group header.
+        assert.equals("Closed", strip_trailing(left_of(lines[task_row + 1])))
+
+        -- Right detail carries the complete status information.
         assert.is_true(has_text("phase running · R3/5 · context=fresh"))
         assert.is_true(has_text("run the tests with details second prompt line"))
         assert.is_true(has_text("schedule: every 2m · max 5 · pace auto"))
         assert.is_true(has_text("✓ R2 finished in 1h32m — All tests pass"))
         assert.is_true(has_text("↻ R3 running 2m"))
+        assert.is_true(has_text("round started"))
+        assert.is_true(has_text("rounds (2)"))
         assert.equals("loop-active", Console._selection().loop_id)
 
-        -- Moving the cursor onto the closed row selects that task and swaps the detail.
-        cursor_to(line_of("◇ closed max iterations · Nightly Report"))
+        -- Selection background covers only the left cell, up to (not across) the bar.
+        local sep = lines[task_row]:find(" │ ", 1, true)
+        assert.is_not_nil(sep)
+        local left_end = sep - 1
+        local bars = selection_bars()
+        assert.equals(1, #bars)
+        assert.equals(task_row, bars[1].row)
+        assert.equals(left_end, bars[1].end_col)
+        assert.is_true(bars[1].end_col < #lines[task_row])
+
+        -- Moving the cursor onto the closed task selects it and swaps the detail.
+        cursor_to(left_line_of("Nightly Report"))
         assert.equals("loop-b", Console._selection().loop_id)
         assert.is_true(has_text("close: max iterations"))
         assert.is_true(has_text("context=reuse"))
+        assert.is_true(has_text("ran 1m"))
+        assert.is_true(has_text("schedule: every 5m · max 22"))
         assert.is_true(has_text("✗ R22 failed after 1m: backend exploded"))
         assert.is_true(has_text("error: backend exploded"))
         assert.is_true(has_text("usage: input=1200 · output=800"))
+        local closed_lines = buffer_lines()
+        local closed_row = left_line_of("Nightly Report")
+        assert.equals("▸ Nightly Report", strip_trailing(left_of(closed_lines[closed_row])))
+        bars = selection_bars()
+        assert.equals(1, #bars)
+        assert.equals(closed_row, bars[1].row)
+        assert.equals(closed_lines[closed_row]:find(" │ ", 1, true) - 1, bars[1].end_col)
+    end)
+
+    it("updates the header cwd from the selected task workspace with round > view > session priority", function()
+        current_session = session
+        views = {
+            make_view({
+                loop_id = "loop-current",
+                title = "Current Workspace",
+                phase = "running",
+                phase_label = "running",
+                current_round = { iteration = 3, status = "running", workspace = "/ws/current" },
+                latest_round = { iteration = 2, status = "completed", workspace = "/ws/latest" },
+                workspace = "/ws/view",
+            }),
+            make_view({
+                loop_id = "loop-latest",
+                title = "Latest Workspace",
+                phase = "waiting",
+                phase_label = "waiting",
+                current_round = nil,
+                latest_round = { iteration = 1, status = "completed", workspace = "/ws/latest-only" },
+                workspace = "/ws/view-only",
+            }),
+            make_view({
+                loop_id = "loop-view",
+                title = "View Workspace",
+                phase = "waiting",
+                phase_label = "waiting",
+                current_round = nil,
+                latest_round = nil,
+                rounds = {},
+                workspace = "/ws/view-only",
+            }),
+            make_view({
+                loop_id = "loop-fallback",
+                title = "Fallback Workspace",
+                phase = "closed",
+                phase_label = "closed",
+                live = false,
+                closed = true,
+                close_reason = "finished",
+                close_reason_label = "finished",
+                current_round = nil,
+                latest_round = nil,
+                rounds = {},
+                workspace = nil,
+            }),
+        }
+        Console.open()
+        assert.is_true(has_text("cwd: /ws/current"))
+        cursor_to(left_line_of("Latest Workspace"))
+        assert.equals("loop-latest", Console._selection().loop_id)
+        assert.is_true(has_text("cwd: /ws/latest-only"))
+        assert.is_false(has_text("cwd: /ws/current"))
+        cursor_to(left_line_of("View Workspace"))
+        assert.is_true(has_text("cwd: /ws/view-only"))
+        cursor_to(left_line_of("Fallback Workspace"))
+        assert.is_true(has_text("cwd: /tmp/demo"))
+    end)
+
+    it("skips group headers so they never become a selection stop", function()
+        current_session = session
+        views = {
+            make_view({ loop_id = "loop-1", title = "First Task", phase = "running", phase_label = "running" }),
+            make_view({
+                loop_id = "loop-2",
+                title = "Second Task",
+                phase = "closed",
+                phase_label = "closed",
+                closed = true,
+                live = false,
+            }),
+        }
+        Console.open()
+        assert.equals("loop-1", Console._selection().loop_id)
+        local first = line_of("First Task")
+        local header = line_of("Closed")
+        local second = line_of("Second Task")
+        assert.equals(first + 1, header)
+        assert.equals(header + 1, second)
+        -- Moving down onto the header snaps to the next task.
+        cursor_to(header)
+        assert.equals("loop-2", Console._selection().loop_id)
+        assert.equals(second, vim.api.nvim_win_get_cursor(console_win())[1])
+        -- Moving back up onto the header snaps to the previous task.
+        cursor_to(header)
+        assert.equals("loop-1", Console._selection().loop_id)
+        assert.equals(first, vim.api.nvim_win_get_cursor(console_win())[1])
     end)
 
     it("opens the round under the cursor read-only with o and <CR>, never spawning", function()
@@ -560,7 +764,7 @@ describe("loop console", function()
         Console.open()
         local b = console_buf()
         -- Select the closed task first: controls must not touch the running one.
-        cursor_to(line_of("◇ closed max iterations · Nightly Report"))
+        cursor_to(left_line_of("Nightly Report"))
         assert.equals("loop-b", Console._selection().loop_id)
         press(b, "p")
         assert.equals(0, #api_calls, "a closed task cannot be paused")
@@ -573,7 +777,7 @@ describe("loop console", function()
         assert.is_true(inactive)
 
         -- Select the running task and pause it.
-        cursor_to(line_of("● running 2m · Build Watch"))
+        cursor_to(left_line_of("Build Watch"))
         assert.equals("loop-active", Console._selection().loop_id)
         press(b, "p")
         assert.equals(1, #api_calls)
@@ -617,15 +821,15 @@ describe("loop console", function()
         local win = Console.open(session, { loop_id = "loop-b" })
         assert.is_not_nil(win)
         assert.equals("loop-b", Console._selection().loop_id)
-        assert.is_true(has_text("◇ closed max iterations · Nightly Report"), buffer_text())
+        assert.is_true(has_text("Nightly Report"), buffer_text())
         -- Position the cursor on the loop-b row so actions target it.
-        local row = line_of("◇ closed max iterations · Nightly Report")
+        local row = left_line_of("Nightly Report")
         vim.api.nvim_win_set_cursor(win, { row, 0 })
         assert.equals("loop-b", Console._selection().loop_id)
         -- Now target loop-active with opts.loop_id and resume it.
         Console.open(session, { loop_id = "loop-a" })
         assert.equals("loop-a", Console._selection().loop_id)
-        assert.is_true(has_text("◌ paused user · Build Watch"))
+        assert.is_true(has_text("▸ Build Watch"))
         press(console_buf(), "p")
         assert.equals(1, #api_calls)
         assert.equals("resume", api_calls[1].name)

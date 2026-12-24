@@ -535,21 +535,24 @@ panel when opened but do not auto-open it.
 `:PiLoop console` toggles the **Loop Console** task center — the detail surface for loops, opened
 lazily so nothing on the setup path pays for it. It is a centered float (filetype
 `pi-loop-console`) rendering the session's full projection: live loops first, then closed loops
-recorded in the ledger, grouped under `Running`, `Waiting · Paused` and `Closed`. Each task takes
-two lines: a status glyph, phase word, elapsed/countdown/close reason and the task title, then
-`R<n>[/<m>]` and the latest result (error, headline or excerpt). At 120 columns or wider the task
-list and the selected task's detail share the buffer side by side; narrower layouts drill down
-(`<CR>` opens the detail, `q`/`<Esc>`/`<BS>` returns to the list). The header names the session and
-its cwd and reports ledger truncation when present; a session with no loops reads
-`No loops in this session` with a hint to press `n` or run `:PiLoop form`.
+recorded in the ledger, grouped under `Running`, `Waiting · Paused` and `Closed`. Each task is one
+line containing only its title (plus a leading `▸` selection marker). At 120 columns or wider the
+task list and the selected task's detail share the buffer side by side; narrower layouts drill
+down (`<CR>` opens the detail, `q`/`<Esc>`/`<BS>` returns to the list). The header names the
+session and the selected task's workspace: the latest round's workspace wins, then the loop's
+launch workspace, then the session cwd (the session cwd alone for an empty state); ledger
+truncation is reported when present. A session with no loops reads `No loops in this session` with
+a hint to press `n` or run `:PiLoop form`.
 
-The detail pane shows the full task title, `phase`, `R<n>[/<m>]`, `context`, the close reason when
-closed, elapsed or next-due timing, the schedule (`cron <expr>` + `tz`, or `every <duration>`,
-`max`, `until`, `pace auto`), the prompt wrapped to at most 6 lines (`… +N line(s)`), the ledger
-rounds newest-first (capped at 12, `… +N older round(s)`, plus `N round(s) dropped by the ledger
-cap`), the selected round's `headline`/`error`/`usage`, and the last three lifecycle events under
-`activity`. Moving the cursor selects a task and — inside the detail — a round; the selection bar
-(`PiLoopConsoleSelected`) marks it, and `o`/`<CR>` open the selected round read-only.
+The detail pane is the single status surface: full task title, `phase`, `R<n>[/<m>]`, `context`,
+the close reason when closed, elapsed or next-due timing, the schedule (`cron <expr>` + `tz`, or
+`every <duration>`, `max`, `until`, `pace auto`), the prompt wrapped to at most 6 lines (`… +N
+line(s)`), the ledger rounds newest-first (capped at 12, `… +N older round(s)`, plus `N round(s)
+dropped by the ledger cap`), the selected round's `headline`/`error`/`usage`, and the last three
+lifecycle events under `activity`. Moving the cursor selects a task and — inside the detail — a
+round; group headings are skipped so one `j`/`k` moves between tasks. The selection bar
+(`PiLoopConsoleSelected`) stays in the left list column, never tinting the detail pane, and
+`o`/`<CR>` open the selected round read-only.
 
 | Key | Action |
 | --- | --- |

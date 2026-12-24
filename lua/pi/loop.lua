@@ -89,6 +89,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_delay_reason? string Reason reported with the last marker delay
 ---@field last_paced_at? integer Monotonic ms when the last self-paced delay was recorded
 ---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
+---@field workspace? string Project working directory the loop was started from
 
 ---@class pi.LoopSummaryActiveRound
 ---@field iteration integer
@@ -136,6 +137,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_delay_reason? string
 ---@field last_paced_at? integer
 ---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
+---@field workspace? string Project working directory the loop was started from
 ---@field _self_paced_warn_source? "marker"|"clamp"|"fallback"
 ---@field _seq integer
 ---@field pending_extra boolean
@@ -1374,6 +1376,9 @@ local function snapshot(loop)
     if loop.prompt_truncated == true then
         result.prompt_truncated = true
     end
+    if type(loop.workspace) == "string" and loop.workspace ~= "" then
+        result.workspace = loop.workspace
+    end
     return result
 end
 
@@ -1978,6 +1983,9 @@ local function build_persist_record(Store, state, session, m0, w0)
         if loop.prompt_truncated == true then
             item.prompt_truncated = true
         end
+        if type(loop.workspace) == "string" and loop.workspace ~= "" then
+            item.workspace = loop.workspace
+        end
         if loop.max_iterations ~= nil then
             item.max_iterations = loop.max_iterations
         end
@@ -2253,6 +2261,15 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         end
         round_session_file = raw.round_session_file
     end
+    local workspace = nil
+    if raw.workspace ~= nil then
+        if type(raw.workspace) ~= "string" then
+            return nil
+        end
+        if raw.workspace ~= "" then
+            workspace = raw.workspace
+        end
+    end
     local round_status = nil
     if raw.round_status ~= nil then
         local status = raw.round_status
@@ -2522,6 +2539,7 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
         prompt_source = prompt_source,
         prompt_path = prompt_path,
         prompt_truncated = prompt_truncated,
+        workspace = workspace,
         interval_ms = interval_ms,
         pace = pace,
         context = context,
@@ -4505,6 +4523,10 @@ function M.start(session, opts)
     if not title then
         title = "Fresh loop"
     end
+    local launch_workspace = round_scope(session).workspace
+    if type(launch_workspace) ~= "string" or launch_workspace == "" then
+        launch_workspace = nil
+    end
     local loop = {
         id = id,
         title = title,
@@ -4530,6 +4552,7 @@ function M.start(session, opts)
         last_settled_at = nil,
         consecutive_failures = 0,
         until_marker = until_marker,
+        workspace = launch_workspace,
         _self_paced_warn_source = nil,
         _seq = state.next_seq,
         pending_extra = false,
@@ -4663,7 +4686,13 @@ local function enrich_snapshot(snap, session)
         return nil
     end
     local scope = round_scope(session)
-    snap.workspace = scope.workspace
+    -- The workspace a loop was launched from is part of the loop's identity, so
+    -- a live snapshot (or the ledger meta) wins over the session's current cwd,
+    -- which may have moved after the loop started. Only fall back to the
+    -- session scope when the snapshot carries no workspace at all.
+    if type(snap.workspace) ~= "string" or snap.workspace == "" then
+        snap.workspace = scope.workspace
+    end
     snap.model = scope.model
     snap.thinking_level = scope.thinking_level
     return snap

@@ -43,6 +43,9 @@ local MAX_EVENTS = 3
 ---@field lines string[]
 ---@field chunks table<integer, [integer, integer, string][]>
 ---@field targets table<integer, pi.LoopConsoleTarget>
+---@field selection_ends table<integer, integer> End byte offset of the selected task row in the left column
+---@field left_tasks table<integer, pi.LoopView>
+---@field left_sections table<integer, boolean>
 ---@field rows { first: integer, last: integer, view: pi.LoopView }[]
 
 ---@type integer?
@@ -59,6 +62,12 @@ local refresh_scheduled = false
 local generation = 0
 ---@type table<integer, pi.LoopConsoleTarget>
 local line_targets = {}
+---@type table<integer, pi.LoopView>
+local line_left_tasks = {}
+---@type table<integer, boolean>
+local line_left_sections = {}
+---@type integer?
+local last_cursor_lnum = nil
 ---@type string?
 local selected_loop_id = nil
 ---@type integer?
@@ -339,24 +348,6 @@ end
 
 ---@param view pi.LoopView
 ---@return string
-local function phase_dot(view)
-    if (tonumber(view.consecutive_failures) or 0) > 0 and view.phase ~= "running" then
-        return "✗"
-    end
-    if view.phase == "running" then
-        return "●"
-    end
-    if view.phase == "waiting" then
-        return "○"
-    end
-    if view.phase == "paused" then
-        return "◌"
-    end
-    return "◇"
-end
-
----@param view pi.LoopView
----@return string
 local function iter_text(view)
     local iteration = tonumber(view.iteration) or 0
     local max = tonumber(view.max_iterations)
@@ -405,22 +396,34 @@ local function when_text(view, now)
     return ""
 end
 
---- Latest round result snippet (error, then headline, then excerpt).
----@param view pi.LoopView
----@return string, string? hl
-local function snippet_of(view)
-    local round = view.latest_round or view.current_round
-    if type(round) ~= "table" then
-        return "", nil
+--- The workspace for a selected task: the newest round's workspace (live
+--- current round, then the latest ledger round), then the loop's launch
+--- workspace. Falls back to the session cwd at the call site.
+---@param view pi.LoopView?
+---@return string?
+local function view_workspace(view)
+    if type(view) ~= "table" then
+        return nil
     end
-    if type(round.error) == "string" and round.error ~= "" then
-        return sanitize_text(round.error), "PiLoopCardError"
+    local rounds = {}
+    if type(view.current_round) == "table" then
+        rounds[#rounds + 1] = view.current_round
     end
-    local snippet = round.headline or round.excerpt
-    if type(snippet) == "string" and snippet ~= "" then
-        return sanitize_text(snippet), "PiLoopCardResult"
+    if type(view.latest_round) == "table" then
+        rounds[#rounds + 1] = view.latest_round
     end
-    return "", nil
+    if type(view.rounds) == "table" and type(view.rounds[1]) == "table" then
+        rounds[#rounds + 1] = view.rounds[1]
+    end
+    for _, round in ipairs(rounds) do
+        if type(round.workspace) == "string" and round.workspace ~= "" then
+            return round.workspace
+        end
+    end
+    if type(view.workspace) == "string" and view.workspace ~= "" then
+        return view.workspace
+    end
+    return nil
 end
 
 ---@param round pi.LoopViewRound
@@ -563,34 +566,21 @@ local function list_items(views)
     return items
 end
 
---- Two lines per task: status + title, then iteration + latest result.
+--- One line per task: leading selection marker + title only. Phase, iteration,
+--- timing and result live in the detail pane.
 ---@param view pi.LoopView
----@param now integer
 ---@param selected boolean
----@return pi.ConsoleLine line1, pi.ConsoleLine line2
-local function task_lines(view, now, selected)
-    local hl = phase_hl(view)
+---@return pi.ConsoleLine
+local function task_line(view, selected)
     local slot = selected and "▸ " or "  "
-    local when = when_text(view, now)
     local title = sanitize_text(view.title)
     if title == "" then
         title = "(untitled loop)"
     end
-    local first = line_of({
+    return line_of({
         { text = slot, hl = selected and "PiLoopConsoleSelected" or nil },
-        { text = phase_dot(view), hl = hl },
-        { text = " " .. sanitize_text(view.phase_label or view.phase or "unknown"), hl = hl },
-        { text = when ~= "" and (" " .. when) or "", hl = "PiLoopCardMeta" },
-        { text = " · " .. fit_width(title, 60), hl = "PiLoopCardTitle" },
+        { text = title, hl = "PiLoopCardTitle" },
     })
-    local snippet, snippet_hl = snippet_of(view)
-    local second = line_of({
-        { text = "  ", hl = nil },
-        { text = iter_text(view), hl = "PiLoopCardMeta" },
-        { text = " · ", hl = "PiLoopConsoleMuted" },
-        { text = snippet ~= "" and snippet or "—", hl = snippet_hl or "PiLoopConsoleMuted" },
-    })
-    return first, second
 end
 
 --- Detail pane: header facts, schedule, prompt, rounds, selected-round detail.
@@ -614,10 +604,14 @@ local function detail_lines(view, now, width, round_iteration)
         { text = " · " .. iter_text(view), hl = "PiLoopCardMeta" },
         { text = " · context=" .. sanitize_text(view.context or "reuse"), hl = "PiLoopCardMeta" },
     })
-    if view.closed and view.close_reason_label then
+    local close_label = view.close_reason_label
+    if (type(close_label) ~= "string" or close_label == "") and type(view.close_reason) == "string" then
+        close_label = view.close_reason
+    end
+    if (view.closed or view.phase == "closed") and type(close_label) == "string" and close_label ~= "" then
         add({
             { text = "close: ", hl = "PiLoopConsoleMuted" },
-            { text = sanitize_text(view.close_reason_label), hl = "PiLoopConsoleMuted" },
+            { text = sanitize_text(close_label), hl = "PiLoopConsoleMuted" },
         })
     end
     local when = when_text(view, now)
@@ -838,14 +832,27 @@ end
 ---@param width integer
 ---@return pi.LoopConsoleRender
 local function build_render(target_session, width)
-    local render = { lines = {}, chunks = {}, targets = {}, rows = {} }
+    local render = {
+        lines = {},
+        chunks = {},
+        targets = {},
+        selection_ends = {},
+        left_tasks = {},
+        left_sections = {},
+        rows = {},
+    }
     local now = now_ms()
     local views = fetch_views(target_session)
+    local selected_view = find_view(views, selected_loop_id)
+    if selected_view then
+        selected_loop_id = selected_view.loop_id
+    end
     local session_title = rawget(target_session, "title")
         or rawget(target_session, "name")
         or target_session.id
         or "session"
-    local cwd = type(target_session.cwd) == "string" and target_session.cwd or ""
+    local session_cwd = type(target_session.cwd) == "string" and target_session.cwd or ""
+    local cwd = view_workspace(selected_view) or session_cwd
 
     push_text(render, "Loop Console · " .. sanitize_text(session_title), "PiLoopConsoleTitle")
     push_text(render, "cwd: " .. sanitize_text(cwd), "PiLoopConsoleMuted")
@@ -880,10 +887,6 @@ local function build_render(target_session, width)
         return render
     end
 
-    local selected_view = find_view(views, selected_loop_id)
-    if selected_view then
-        selected_loop_id = selected_view.loop_id
-    end
     local wide = width >= WIDE_MIN
     local items = list_items(views)
     local left_width = wide and math.max(34, math.min(46, math.floor(width * 0.4))) or width
@@ -897,11 +900,9 @@ local function build_render(target_session, width)
             left[#left + 1] = line_of({ { text = item.label, hl = "PiLoopConsoleSection" } })
         else
             local selected = selected_view ~= nil and item.view.loop_id == selected_view.loop_id
-            local first, second = task_lines(item.view, now, selected)
-            first.target = { view = item.view }
-            second.target = { view = item.view }
-            left[#left + 1] = first
-            left[#left + 1] = second
+            local line = task_line(item.view, selected)
+            line.target = { view = item.view }
+            left[#left + 1] = line
         end
     end
 
@@ -914,17 +915,20 @@ local function build_render(target_session, width)
         local rows_left = math.max(#left, #detail)
         local bar = line_of({ { text = " │ ", hl = "PiLoopConsoleMuted" } })
         for i = 1, rows_left do
-            local l = left[i] and fit_line(left[i], left_width) or nil
+            local raw_left = left[i]
+            local l = raw_left and fit_line(raw_left, left_width) or nil
             local r = detail[i] and fit_line(detail[i], width - left_width - 3) or nil
             local lline = l or { text = "", chunks = {} }
             local rline = r or { text = "", chunks = {} }
-            local text = pad_text(lline, left_width) .. bar.text .. rline.text
+            local padded_left = pad_text(lline, left_width)
+            local text = padded_left .. bar.text .. rline.text
             local chunks = {}
             for _, chunk in ipairs(lline.chunks) do
                 chunks[#chunks + 1] = chunk
             end
-            chunks[#chunks + 1] = { left_width, left_width + #bar.text, "PiLoopConsoleMuted" }
-            local shift = left_width + #bar.text
+            local bar_start = #padded_left
+            chunks[#chunks + 1] = { bar_start, bar_start + #bar.text, "PiLoopConsoleMuted" }
+            local shift = bar_start + #bar.text
             for _, chunk in ipairs(rline.chunks) do
                 chunks[#chunks + 1] = { chunk[1] + shift, chunk[2] + shift, chunk[3] }
             end
@@ -938,7 +942,18 @@ local function build_render(target_session, width)
             if not target and r and r.target then
                 target = r.target
             end
-            push(render, { text = fit_width(text, width), chunks = chunks, target = target })
+            local lnum = push(render, { text = fit_width(text, width), chunks = chunks, target = target })
+            if raw_left then
+                if raw_left.target and raw_left.target.view then
+                    local view = raw_left.target.view
+                    render.left_tasks[lnum] = view
+                    if view.loop_id == selected_loop_id then
+                        render.selection_ends[lnum] = bar_start
+                    end
+                else
+                    render.left_sections[lnum] = true
+                end
+            end
         end
     elseif mode == "detail" and selected_view then
         for _, line in ipairs(detail) do
@@ -948,7 +963,17 @@ local function build_render(target_session, width)
         push_text(render, "<Esc>/q back to the list · o opens the round read-only", "PiLoopConsoleMuted", width)
     else
         for _, line in ipairs(left) do
-            push(render, fit_line(line, width))
+            local fitted = fit_line(line, width)
+            local lnum = push(render, fitted)
+            if line.target and line.target.view then
+                local view = line.target.view
+                render.left_tasks[lnum] = view
+                if view.loop_id == selected_loop_id then
+                    render.selection_ends[lnum] = #fitted.text
+                end
+            else
+                render.left_sections[lnum] = true
+            end
         end
     end
 
@@ -1042,10 +1067,10 @@ local function render_now(preserve_cursor)
         notify("warn", "Loop Console render failed: " .. tostring(render))
         return false
     end
-    local previous_selection = selected_loop_id
     local lines = render.lines
     local chunks = render.chunks
     local targets = render.targets
+    local selection_ends = render.selection_ends or {}
     local prev = vim.bo[buf].modifiable
     vim.bo[buf].modifiable = true
     local ok, err = pcall(function()
@@ -1059,16 +1084,12 @@ local function render_now(preserve_cursor)
                     priority = 10,
                 })
             end
-            if
-                lines[lnum]
-                and targets[lnum]
-                and targets[lnum].view
-                and targets[lnum].view.loop_id == selected_loop_id
-                and not targets[lnum].round
-            then
-                -- Selection bar on the whole row for the selected loop.
+        end
+        for lnum, end_col in pairs(selection_ends) do
+            if lines[lnum] and end_col and end_col > 0 then
+                -- Selection bar covers only the task row in the left column.
                 pcall(vim.api.nvim_buf_set_extmark, buf, ns, lnum - 1, 0, {
-                    end_col = #lines[lnum],
+                    end_col = math.min(end_col, #lines[lnum]),
                     hl_group = "PiLoopConsoleSelected",
                     priority = 5,
                 })
@@ -1083,6 +1104,8 @@ local function render_now(preserve_cursor)
         return false
     end
     line_targets = targets
+    line_left_tasks = render.left_tasks or {}
+    line_left_sections = render.left_sections or {}
     if win and vim.api.nvim_win_is_valid(win) then
         syncing = true
         local target_line = nil
@@ -1104,6 +1127,7 @@ local function render_now(preserve_cursor)
         end
         target_line = math.max(1, math.min(target_line, math.max(1, #lines)))
         pcall(vim.api.nvim_win_set_cursor, win, { target_line, 0 })
+        last_cursor_lnum = target_line
         syncing = false
     end
     return true
@@ -1365,14 +1389,46 @@ local function toggle_help()
     help_buf = b
 end
 
+---@param from integer 1-based line index
+---@param step integer +1/-1 search direction
+---@param total integer last line index
+---@return integer?
+local function find_left_task(from, step, total)
+    for i = from + step, step > 0 and total or 1, step do
+        if line_left_tasks[i] then
+            return i
+        end
+    end
+    return nil
+end
+
 --- Follow the cursor: the line under it selects its task (and its round on a
---- detail pane). Re-renders only when the selection actually changed.
+--- detail pane). Group headers are skipped so they never become a selection
+--- stop. Re-renders only when the selection actually changed.
 local function sync_selection()
     if syncing or not valid_console() then
         return
     end
-    local target = target_under_cursor()
+    local cursor_ok, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    if not cursor_ok or type(cursor) ~= "table" then
+        return
+    end
+    local lnum = cursor[1]
+    if line_left_sections[lnum] then
+        local total = vim.api.nvim_buf_line_count(buf)
+        local direction = (last_cursor_lnum ~= nil and lnum < last_cursor_lnum) and -1 or 1
+        local target_lnum = find_left_task(lnum, direction, total) or find_left_task(lnum, -direction, total)
+        if target_lnum then
+            syncing = true
+            pcall(vim.api.nvim_win_set_cursor, win, { target_lnum, 0 })
+            syncing = false
+            last_cursor_lnum = target_lnum
+            lnum = target_lnum
+        end
+    end
+    local target = target_at(lnum)
     if not target then
+        last_cursor_lnum = lnum
         return
     end
     local changed = false
@@ -1391,6 +1447,8 @@ local function sync_selection()
     end
     if changed then
         render_now(true)
+    else
+        last_cursor_lnum = lnum
     end
 end
 
@@ -1408,6 +1466,9 @@ local function cleanup(close_window)
     buf = nil
     session = nil
     line_targets = {}
+    line_left_tasks = {}
+    line_left_sections = {}
+    last_cursor_lnum = nil
     selected_loop_id = nil
     selected_round_iteration = nil
     mode = "list"
@@ -1526,6 +1587,7 @@ function M.open(target_session, opts)
     session = resolved
     mode = "list"
     selected_round_iteration = nil
+    last_cursor_lnum = nil
     selected_loop_id = type(opts.loop_id) == "string" and opts.loop_id ~= "" and opts.loop_id or nil
     generation = generation + 1
     local geo = geometry()
@@ -1567,7 +1629,7 @@ function M.open(target_session, opts)
         vim.wo[w].foldenable = false
         vim.wo[w].list = false
         vim.wo[w].spell = false
-        vim.wo[w].cursorline = true
+        vim.wo[w].cursorline = false
         vim.wo[w].winfixbuf = true
     end)
     if not wo_ok then
