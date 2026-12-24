@@ -1,23 +1,29 @@
--- Conceal_lines: disable nvim's per-row re-highlight pass, and the hook that
--- keeps it off across later buffer changes.
+-- conceal_lines pass: pi owns the history buffer's treesitter highlighter, with
+-- a query that carries no `conceal_lines` directive.
 --
 -- nvim's treesitter highlighter runs a *second*, per-row pass for buffers whose
 -- query carries `conceal_lines` metadata (`_on_conceal_line`, driven by the
--- redraw). The chat history buffer gets markdown's fenced-code fences concealed
--- that way, so every redraw re-parses the row it draws — on a long session that
--- is the difference between a smooth scroll and a stutter, and nothing in the
--- history *needs* the pass: the marks it would re-add are already in the
--- buffer. `pi.ui.render.disable_conceal_line_rehighlight(buf)` therefore flips
--- the highlighter's private `_conceal_line` flag off (and clears
--- `_conceal_checked`, its "already done this row" memo).
+-- redraw): it re-parses every visible row and re-runs the highlight query for
+-- it, and it wipes its memo on every buffer change. While pi streams into a
+-- large markdown history buffer that is the difference between a smooth scroll
+-- and a stutter, and the history buffer does not need the pass: the folding
+-- comes from render-markdown's own marks.
 --
--- The flag is a private field, so the helper reports what it did instead of
--- pretending: "applied" | "no-highlighter" | "unsupported". "unsupported" is
--- the honest answer for a Neovim that renamed or removed the field — the
--- future-fragility guard. A parse can re-arm the flag (`set_conceal_lines`
--- runs on `on_child_added`), so `attach_history` installs an `on_bytes` hook
--- for the render-markdown engine that re-asserts the flag *synchronously*,
--- before the redraw that would pay for the pass.
+-- How pi removes it: `pi.ui.render.own_history_highlighter(buf)` gives the
+-- buffer a highlighter whose query is the language's query with the
+-- `conceal_lines` directive removed — `vim.treesitter.highlighter.new(parser,
+-- { queries = { markdown = text } })`, i.e. what `vim.treesitter.start` does,
+-- with an explicit query. **No private highlighter field is read or written**,
+-- so a Neovim that renames or drops its internals cannot silently turn this
+-- into a no-op.
+--
+-- The contract these specs pin, all on documented API:
+--   1. the buffer ends up with an armed=false highlighter
+--      (`query.has_conceal_line == false`, a documented Query field), while a
+--      plain `vim.treesitter.start` on markdown gives `true`;
+--   2. the geometry is unchanged (fence rows stay collapsed, same total
+--      height), because render-markdown supplies the folding marks;
+--   3. a later buffer change cannot bring an armed highlighter back.
 --
 -- render-markdown.nvim is an OPTIONAL test dependency: `tests/minimal_init.lua`
 -- puts it on 'runtimepath' only when the checkout exists, and the specs that
@@ -25,16 +31,16 @@
 -- with `--noplugin` (plenary passes it), so this spec calls `manager.init()`
 -- itself (G8) and drives everything through the public API (G9).
 --
--- Geometry note (case 3): nvim installs the `conceal_lines` extmarks from a
--- decoration provider, and a decoration provider only runs when a window is
--- actually drawn. A headless editor draws nothing, so the geometry spec
--- installs the very extmark nvim would install itself (one per fenced
--- delimiter row, `conceal_lines = ""`) and asserts the geometry it produces is
--- untouched by the flag flip. That is the user-visible contract — the folding
--- is preserved — without depending on render-markdown or on a real redraw.
+-- Geometry note: nvim installs the `conceal_lines` extmarks from a decoration
+-- provider, and a decoration provider only runs when a window is actually
+-- drawn. A headless editor draws nothing, so the geometry specs install the
+-- very extmark nvim would install itself (one per fenced delimiter row,
+-- `conceal_lines = ""`) and assert the geometry it produces is untouched by
+-- the takeover. That is the user-visible contract — the folding is preserved —
+-- without depending on render-markdown or on a real redraw.
 --
 -- G6 still applies: a unit assertion cannot prove the pixels. This file pins
--- the flag contract and the *rendered row height*, not the look.
+-- the query contract and the *rendered row height*, not the look.
 
 local Chat = require("pi.ui.chat")
 local Config = require("pi.config")
@@ -91,6 +97,43 @@ local function win_for_buf(buf)
     return nil
 end
 
+--- The live treesitter highlighter on `buf`.
+---@param buf integer
+---@return table hl
+local function highlighter(buf)
+    local hl = require("vim.treesitter.highlighter").active[buf]
+    assert.is_not_nil(hl, "no treesitter highlighter on the buffer")
+    return hl
+end
+
+--- Does `buf`'s live highlighter still run the per-row `conceal_lines` pass?
+---
+--- Reads `vim.treesitter.Query.has_conceal_line`, a documented Query field, off
+--- the query the highlighter is using. This is the contract assertion: it is
+--- the flag Neovim itself keys the pass on, expressed in public API.
+---@param buf integer
+---@return boolean armed
+local function pass_armed(buf)
+    local hl = highlighter(buf)
+    local ts_query = hl:get_query("markdown")
+    assert.is_not_nil(ts_query, "highlighter has no markdown query")
+    return ts_query:query().has_conceal_line == true
+end
+
+--- Render-markdown's own extmarks currently in `buf` (i.e. its folding chrome).
+---@param buf integer
+---@return integer count
+local function rm_mark_count(buf)
+    local ts_ns = vim.api.nvim_create_namespace("nvim.treesitter.highlighter")
+    local n = 0
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, {})) do
+        if m[1] ~= ts_ns then
+            n = n + 1
+        end
+    end
+    return n
+end
+
 --- Open a chat in `mode`, assert the history buffer/window are the expected
 --- ones, and return the chat.
 ---@param mode pi.LayoutMode
@@ -127,30 +170,6 @@ local function teardown_chat(chat)
     for i = 2, #wins do
         pcall(vim.api.nvim_win_close, wins[i], false)
     end
-end
-
---- The treesitter highlighter nvim is running on `buf`.
----@param buf integer
----@return table hl
-local function highlighter(buf)
-    local hl = require("vim.treesitter.highlighter").active[buf]
-    assert.is_not_nil(hl, "no treesitter highlighter on the buffer")
-    return hl
-end
-
---- A loaded scratch buffer with a markdown highlighter running on it.
----
---- pi does not start a highlighter for the history buffer (render-markdown and
---- plain conceallevel=0 do not need one), so the spec starts it: the private
---- `_conceal_line` field only exists on a live highlighter.
----@return integer buf
----@return table hl
-local function highlighted_scratch()
-    local buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[buf].filetype = "markdown"
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "# Title", "", "prose", "", "tail" })
-    vim.treesitter.start(buf, "markdown")
-    return buf, highlighter(buf)
 end
 
 --- Append one line through nvim's normal edit path.
@@ -213,7 +232,7 @@ local function delimiter_rows(buf)
     return rows
 end
 
-describe("render-markdown engine: conceal_lines pass", function()
+describe("conceal_lines: pi owns the history highlighter", function()
     local chat
     local saved_env_lazy
     local real_worktree_module
@@ -273,42 +292,70 @@ describe("render-markdown engine: conceal_lines pass", function()
         chat = nil
     end)
 
-    it_or_pending("reports applied and flips the pass off", function()
+    it_or_pending("reports applied and ends the pass, without touching internals", function()
         chat = open_chat("side")
         local hbuf = chat._history:buf()
-        -- pi never starts a highlighter for the history buffer; the private
-        -- `_conceal_line` field only exists on a live one.
+        -- pi never starts a highlighter for the history buffer (the builtin
+        -- engine renders without one), so start the one a `FileType` hook
+        -- would: a plain `vim.treesitter.start` on markdown, which is armed.
         vim.treesitter.start(hbuf, "markdown")
-        local hl = highlighter(hbuf)
-        -- CI-red guard: a Neovim that renames or drops the private field must
-        -- fail *here*, naming the reason, rather than passing vacuously below.
-        assert.is_true(
-            type(hl._conceal_line) == "boolean",
-            "vim.treesitter.highlighter no longer has a boolean _conceal_line field"
-        )
+
+        -- Baseline: the stock highlighter does run the pass. This is what makes
+        -- the assertion below meaningful instead of vacuous.
+        assert.is_true(pass_armed(hbuf), "a plain vim.treesitter.start('markdown') must arm the pass")
 
         assert.equals("applied", Render.disable_conceal_line_rehighlight(hbuf))
-        assert.is_false(hl._conceal_line)
-        assert.is_true(next(hl._conceal_checked) == nil, "_conceal_checked must be cleared")
+        assert.is_false(pass_armed(hbuf), "the owned highlighter's query must carry no conceal_lines")
     end)
 
-    it_or_pending("re-asserts on the next buffer change", function()
+    it_or_pending("keeps render-markdown's rendering and geometry intact", function()
         chat = open_chat("side")
         local hbuf = chat._history:buf()
         vim.treesitter.start(hbuf, "markdown")
-        local hl = highlighter(hbuf)
-        assert.equals("applied", Render.disable_conceal_line_rehighlight(hbuf))
+        local hwin = assert(win_for_buf(hbuf), "history buffer has no window")
+        vim.wo[hwin].conceallevel = 2
 
-        -- A parse re-arms the flag (`set_conceal_lines` runs on on_child_added).
-        -- The on_bytes hook installed by `attach_history` must undo it inside
-        -- the edit below, synchronously — hence the assertion immediately
-        -- after, with no vim.wait.
-        hl._conceal_line = true
-        assert.is_true(hl._conceal_line)
+        -- Let render-markdown draw its chrome on the armed highlighter first.
+        require("render-markdown").render({ buf = hbuf, force = true })
+        vim.wait(500, function()
+            return rm_mark_count(hbuf) > 0
+        end)
+        local marks_before = rm_mark_count(hbuf)
+        local height_before = vim.api.nvim_win_text_height(hwin, {}).all
+        assert.is_true(marks_before > 0, "render-markdown must have rendered the fixture")
+
+        assert.equals("applied", Render.disable_conceal_line_rehighlight(hbuf))
+        require("render-markdown").render({ buf = hbuf, force = true })
+        vim.wait(500, function()
+            return rm_mark_count(hbuf) > 0
+        end)
+
+        -- The takeover must not cost a single visible thing: same chrome, same
+        -- wrapped height. The folding comes from render-markdown's marks, not
+        -- from the pass pi removed.
+        assert.equals(marks_before, rm_mark_count(hbuf), "render-markdown's marks must survive the takeover")
+        assert.equals(height_before, vim.api.nvim_win_text_height(hwin, {}).all)
+    end)
+
+    it_or_pending("a later buffer change cannot bring an armed highlighter back", function()
+        chat = open_chat("side")
+        local hbuf = chat._history:buf()
+        vim.treesitter.start(hbuf, "markdown")
+        assert.equals("applied", Render.disable_conceal_line_rehighlight(hbuf))
+        assert.is_false(pass_armed(hbuf))
+
+        -- A third party's FileType hook (or a restart) re-arms a fresh
+        -- highlighter; the on_bytes hook installed by `attach_history` must
+        -- take it back inside the edit below, synchronously — hence the
+        -- assertion immediately after, with no vim.wait.
+        vim.treesitter.stop(hbuf)
+        vim.treesitter.start(hbuf, "markdown")
+        assert.is_true(pass_armed(hbuf), "the restarted highlighter must be armed for this spec to mean anything")
+
         chat._history:_with_modifiable(function()
             append_line(hbuf)
         end)
-        assert.is_false(hl._conceal_line)
+        assert.is_false(pass_armed(hbuf), "the buffer change must leave an unarmed highlighter behind")
     end)
 end)
 
@@ -351,9 +398,10 @@ describe("concealed geometry", function()
             assert.equals(0, row_height(row), "fence row " .. row .. " must render collapsed")
         end
         local collapsed = buffer_height()
+        assert.is_true(pass_armed(buf), "the stock markdown query must be armed here")
 
         assert.equals("applied", Render.disable_conceal_line_rehighlight(buf))
-        assert.is_false(highlighter(buf)._conceal_line)
+        assert.is_false(pass_armed(buf))
 
         -- The user-visible folding is untouched: same rows, same total height.
         for _, row in ipairs(rows) do
@@ -383,18 +431,21 @@ describe("builtin engine", function()
     end)
 
     it("leaves the highlighter alone", function()
-        local buf, hl = highlighted_scratch()
+        local buf = vim.api.nvim_create_buf(false, true)
+        vim.bo[buf].filetype = "markdown"
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "# Title", "", "prose", "", "tail" })
+        vim.treesitter.start(buf, "markdown")
+
         -- `attach_history` returns early for the builtin engine: no on_bytes
-        -- hook, no flag flip, and never an error.
+        -- hook, no takeover, and never an error.
         assert.has_no.errors(function()
             Render.attach_history(buf)
         end)
 
-        hl._conceal_line = true
         vim.bo[buf].modifiable = true
         append_line(buf)
         vim.bo[buf].modifiable = false
-        assert.is_true(hl._conceal_line, "builtin engine must not install a re-assert hook")
+        assert.is_true(pass_armed(buf), "builtin engine must not install a takeover hook")
 
         vim.api.nvim_buf_delete(buf, { force = true })
     end)
@@ -422,18 +473,17 @@ describe("safe no-ops", function()
         assert.equals("no-highlighter", Render.disable_conceal_line_rehighlight(buf))
     end)
 
-    it("reports unsupported when the highlighter has no _conceal_line field", function()
+    it("never starts a highlighter on a buffer that has none", function()
         local buf = vim.api.nvim_create_buf(false, true)
         created[#created + 1] = buf
-        -- Deterministic stand-in for a future Neovim renaming/dropping the
-        -- private field, instead of depending on the installed version.
-        local hl_mod = require("vim.treesitter.highlighter")
-        local saved = hl_mod.active[buf]
-        hl_mod.active[buf] = {}
-        local ok, got = pcall(Render.disable_conceal_line_rehighlight, buf)
-        hl_mod.active[buf] = saved
-        assert(ok, tostring(got))
-        assert.equals("unsupported", got)
+        -- No filetype on purpose: nvim's own `ftplugin/markdown.lua` starts
+        -- treesitter on FileType, which would give the buffer a highlighter
+        -- before pi is asked (verified: without it, `active[buf]` is nil).
+        assert.is_nil(require("vim.treesitter.highlighter").active[buf])
+        assert.is_false(Render.own_history_highlighter(buf))
+        -- Starting one would be a behaviour change (and would cost the very
+        -- pass this module exists to avoid): the buffer must stay unhighlighted.
+        assert.is_nil(require("vim.treesitter.highlighter").active[buf])
     end)
 
     it("reports no-highlighter for a deleted buffer and never throws", function()
@@ -442,5 +492,23 @@ describe("safe no-ops", function()
         local ok, got = pcall(Render.disable_conceal_line_rehighlight, buf)
         assert(ok, tostring(got))
         assert.equals("no-highlighter", got)
+    end)
+
+    it("is idempotent: re-running keeps the same highlighter", function()
+        local buf = vim.api.nvim_create_buf(false, true)
+        created[#created + 1] = buf
+        vim.bo[buf].filetype = "markdown"
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "# Title", "", "tail" })
+        vim.treesitter.start(buf, "markdown")
+
+        assert.is_true(Render.own_history_highlighter(buf))
+        local first = highlighter(buf)
+        -- A second call must be a no-op identity check, not a restart: stopping
+        -- and recreating a highlighter per flush would be its own perf bug.
+        assert.is_true(Render.own_history_highlighter(buf))
+        assert.equals(first, highlighter(buf))
+        assert.is_false(pass_armed(buf))
+
+        pcall(vim.treesitter.stop, buf)
     end)
 end)

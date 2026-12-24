@@ -18,9 +18,139 @@ local Ft = require("pi.filetypes")
 
 local warned_missing = false
 
---- Buffers with a change watcher installed (see M.attach_history).
+--- The `conceal_lines` metadata directive: the only thing pi strips.
+---@type string
+local CONCEAL_LINES_DIRECTIVE = '(#set! conceal_lines "")'
+
+--- Buffers with the `on_bytes` takeover hook installed (see M.attach_history).
 ---@type table<integer, boolean>
 local attached = {}
+--- The highlighter object pi created for a history buffer, per buffer.
+---
+-- Holding the object (rather than a boolean) makes "is the live highlighter
+-- still mine?" an identity check on public return values: O(1), no probing of
+-- highlighter internals.
+---@type table<integer, table>
+local owned = {}
+
+--- Read the highlight query `lang` currently resolves to, minus every
+--- `conceal_lines` directive.
+---
+-- Files are concatenated the way `vim.treesitter.query.get()` concatenates them
+-- (`read_query_files` joins with ''), so the result is that same query with one
+-- directive removed. Anything render-markdown already disabled stays disabled:
+-- its pattern ids refer to the same file order, which is preserved here.
+---@param lang string
+---@return string? text nil when the query cannot be read
+local function query_without_conceal_lines(lang)
+    local ok, files = pcall(vim.treesitter.query.get_files, lang, "highlights")
+    if not ok or type(files) ~= "table" or #files == 0 then
+        return nil
+    end
+    local parts = {}
+    for _, file in ipairs(files) do
+        local fh = io.open(file, "r")
+        if not fh then
+            return nil
+        end
+        local text = fh:read("*a")
+        fh:close()
+        if not text then
+            return nil
+        end
+        local out, i = {}, 1
+        while true do
+            local a = text:find(CONCEAL_LINES_DIRECTIVE, i, true)
+            if not a then
+                out[#out + 1] = text:sub(i)
+                break
+            end
+            out[#out + 1] = text:sub(i, a - 1)
+            i = a + #CONCEAL_LINES_DIRECTIVE
+        end
+        parts[#parts + 1] = table.concat(out)
+    end
+    return table.concat(parts, "")
+end
+
+--- The treesitter highlighter currently attached to `buf`, if any.
+---@param buf integer
+---@return table? highlighter
+local function active_highlighter(buf)
+    local ok, ts_hl = pcall(require, "vim.treesitter.highlighter")
+    if not ok or type(ts_hl.active) ~= "table" then
+        return nil
+    end
+    return ts_hl.active[buf]
+end
+
+--- Give the history buffer a highlighter whose query carries no `conceal_lines`.
+---
+-- Why this exists (issue #137, adaptation in #148): with a markdown
+-- `conceal_lines` directive present, Neovim re-parses every *visible* row on
+-- each redraw (`decor_conceal_line` -> `_on_conceal_line`: one
+-- `tree:parse({row,row+1})` plus a highlight query per row) and wipes its memo
+-- on every buffer change. Streaming into a late-session history buffer
+-- therefore re-parsed the visible window per flush (~132 ms on a 9000-line
+-- fixture here). render-markdown already disables those two patterns through
+-- public API when it attaches, but the highlighter's `has_conceal_line` memo
+-- stays stale, so the pass keeps running and produces nothing.
+--
+-- How: pi takes ownership of the highlighter for this one buffer and passes an
+-- explicit query with the directive removed. `vim.treesitter.start` is just
+-- `get_parser` + `highlighter.new(parser)`, and `new` accepts
+-- `{ queries = { [lang] = text } }` (documented option, same code in 0.12 and
+-- 0.13). No private field is read or written, so a highlighter that renames its
+-- internals cannot silently drop us back to a slow editor — and the geometry is
+-- unchanged, because render-markdown's code-block folding comes from its own
+-- marks, not from this pass.
+--
+-- When a third party (a `FileType *` hook, nvim-treesitter) already started a
+-- highlighter, `start`/`stop` is the arbitration: the armed one is stopped and
+-- replaced, so the buffer never keeps a `conceal_lines` highlighter.
+--
+-- Returns false when no query or no parser is available (never an error): a
+-- buffer somebody else keeps highlighting is exactly the old behaviour.
+---@param buf integer
+---@return boolean owned
+function M.own_history_highlighter(buf)
+    if not vim.api.nvim_buf_is_valid(buf) then
+        return false
+    end
+    local hl = active_highlighter(buf)
+    if not hl then
+        -- Nothing to own. pi never starts a highlighter by itself (the builtin
+        -- engine renders without one, and starting it would be a behaviour
+        -- change), so a buffer with no highlighter is already as cheap as it
+        -- gets. attach_history retries after render-markdown's first pass,
+        -- which is when a third party's FileType hook usually lands.
+        return false
+    end
+    if owned[buf] == hl then
+        return true
+    end
+    local text = query_without_conceal_lines("markdown")
+    if not text then
+        return false
+    end
+    local ok_start, created = pcall(function()
+        -- Someone else's highlighter is running (a `FileType *` hook,
+        -- nvim-treesitter, a stale one from before): replace it. `stop` is the
+        -- public way to drop it, and the barrier that keeps a mid-flight
+        -- callback from resurrecting the old object.
+        vim.treesitter.stop(buf)
+        local parser = vim.treesitter.get_parser(buf, "markdown")
+        if not parser then
+            error("no markdown parser for buffer " .. buf)
+        end
+        return require("vim.treesitter.highlighter").new(parser, { queries = { markdown = text } })
+    end)
+    if not ok_start or type(created) ~= "table" then
+        return false
+    end
+    owned[buf] = created
+    return true
+end
 
 ---@return string engine "builtin"|"render-markdown"
 function M.engine()
@@ -71,40 +201,23 @@ end
 
 --- Turn off Neovim's per-row `conceal_lines` re-highlight pass on a buffer.
 ---
--- When a treesitter highlighter is attached and its language's highlight query
--- carries `conceal_lines`, Neovim re-parses every *visible* row on each redraw
--- (`decor_conceal_line` -> `_on_conceal_line`: one `tree:parse({row,row+1})` plus
--- a full highlight query per row), and it wipes its `_conceal_checked` memo on
--- every buffer change. While pi streams into a large markdown history buffer
--- that means every flush re-parses every visible row: ~200 ms per flush on a
--- 2 MB session, against ~19 ms with the pass off.
---
--- The conceal extmarks themselves are created in `on_range_impl` and are *not*
--- gated by this flag; render-markdown's code-block folding comes from its own
--- marks. So the rendered result is unchanged (identical `nvim_win_text_height`,
--- 18126 screen rows both ways) and only the wasted pass disappears.
---
--- `_conceal_line` is a private field: a future Neovim may rename it. That
--- degrades to `"unsupported"` instead of silently exploding, and the pinning
--- spec in tests/ turns the change into a red CI run rather than a slow editor.
--- Issue #137.
+-- Historical entry point, kept for callers and specs: it now removes the pass
+-- by giving the buffer a highlighter whose query carries no `conceal_lines`
+-- (M.own_history_highlighter) instead of flipping a private highlighter field.
 ---@param buf integer
 ---@return "applied"|"no-highlighter"|"unsupported"
 function M.disable_conceal_line_rehighlight(buf)
     if not vim.api.nvim_buf_is_valid(buf) then
         return "no-highlighter"
     end
-    local ok, ts_hl = pcall(require, "vim.treesitter.highlighter")
-    local hl = ok and ts_hl.active and ts_hl.active[buf] or nil
-    if not hl then
+    if not active_highlighter(buf) then
         return "no-highlighter"
     end
-    if type(hl._conceal_line) ~= "boolean" then
-        return "unsupported"
+    if M.own_history_highlighter(buf) then
+        return "applied"
     end
-    hl._conceal_line = false
-    hl._conceal_checked = {}
-    return "applied"
+    -- The buffer already carries an unarmed highlighter; nothing to do.
+    return owned[buf] == active_highlighter(buf) and "applied" or "unsupported"
 end
 
 --- Attach the configured render engine to a freshly created history buffer.
@@ -137,21 +250,23 @@ function M.attach_history(buf)
             pcall(manager.attach, buf)
         end
         -- The highlighter usually appears only after this first render pass.
-        M.disable_conceal_line_rehighlight(buf)
+        M.own_history_highlighter(buf)
     end)
 
-    -- Independent of render-markdown's own attach: keep Neovim's per-row
-    -- conceal_lines pass off for this buffer. Re-asserted on every buffer
-    -- change because a parse can re-enable the flag, and a change always lands
-    -- before the redraw that pays for the pass. `on_bytes` rather than
-    -- TextChanged: TextChanged fires *after* that redraw, one full pass too
-    -- late (measured).
-    M.disable_conceal_line_rehighlight(buf)
+    -- Independent of render-markdown's own attach: a third party's
+    -- `FileType *` hook (nvim-treesitter, NvChad, ...) may start a highlighter
+    -- that still carries `conceal_lines`. Owning the highlighter here removes
+    -- the pass up front; `on_bytes` re-asserts on a later edit, because that is
+    -- the point where a `FileType`-driven restart or a parse can arm it again
+    -- and a change always lands before the redraw that pays for the pass.
+    -- `on_bytes` rather than TextChanged: TextChanged fires *after* that
+    -- redraw, one full pass too late (measured).
+    M.own_history_highlighter(buf)
     if not attached[buf] then
         attached[buf] = true
         local ok_attach = pcall(vim.api.nvim_buf_attach, buf, false, {
             on_bytes = function()
-                M.disable_conceal_line_rehighlight(buf)
+                M.own_history_highlighter(buf)
             end,
             on_detach = function()
                 attached[buf] = nil
@@ -218,6 +333,7 @@ end
 function M._reset()
     warned_missing = false
     attached = {}
+    owned = {}
 end
 
 return M
