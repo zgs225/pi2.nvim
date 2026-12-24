@@ -225,22 +225,25 @@ when a loop starts.
 `:PiLoop console` toggles the **Loop Console** task center, a centered float (filetype
 `pi-loop-console`) rendering the current session's loop projection: live loops first, then closed
 loops recorded in the persistent ledger, grouped under `Running`, `Waiting · Paused` and `Closed`.
-Each task takes two lines — a status glyph/phase/elapsed line plus its title, then `R<n>[/<m>]`
-and the latest result snippet (or an em dash) — while the wide layout (window width >= 120 columns)
-shows the task list and the selected task's detail side by side. Narrow layouts drill down:
-`<CR>` opens the task detail and `q`/`<Esc>`/`<BS>` returns to the list. The header names the
-session and its cwd; when ledger counts report truncation it adds `history truncated · N round(s),
-M event(s) dropped`. An empty session shows `No loops in this session` with a hint to press `n`
-or run `:PiLoop form`.
+Each task is one line carrying only its title (with a leading `▸` selection marker); phase,
+iteration, elapsed/countdown or close reason, and the latest result live only in the detail pane.
+The wide layout (window width >= 120 columns) shows the task list and the selected task's detail
+side by side. Narrow layouts drill down: `<CR>` opens the task detail and `q`/`<Esc>`/`<BS>`
+returns to the list. The header names the session and the selected task's workspace: the latest
+round's workspace wins, then the loop's launch workspace, then the session cwd (and the session
+cwd alone for an empty state); when ledger counts report truncation it adds `history truncated ·
+N round(s), M event(s) dropped`. An empty session shows `No loops in this session` with a hint to
+press `n` or run `:PiLoop form`.
 
-The detail pane shows the full task title, phase, `R<n>[/<m>]`, context, close reason when closed,
-elapsed or next-due timing, the schedule (`cron`/`tz` or interval, `max`, `until`, `pace auto`),
-the full prompt wrapped up to 6 lines (with `… +N line(s)`), the rounds ledger (newest first,
-capped at 12 with `… +N older round(s)`, plus `N round(s) dropped by the ledger cap` when
-applicable, selection marker, outcome glyph/status/duration and summary/error), the selected
-round's `headline`/`error`/`usage`, and the most recent 3 lifecycle events in `activity`. Rounds
-come from the shared `pi.loop.views` projection, so history-only closed loops never show `running`:
-a ledger round still marked `running` without a live owner is projected as `interrupted`.
+The detail pane is the single status surface. It shows the full task title, phase, `R<n>[/<m>]`,
+context, close reason when closed, elapsed or next-due timing, the schedule (`cron`/`tz` or
+interval, `max`, `until`, `pace auto`), the full prompt wrapped up to 6 lines (with `… +N
+line(s)`), the rounds ledger (newest first, capped at 12 with `… +N older round(s)`, plus `N
+round(s) dropped by the ledger cap` when applicable, selection marker, outcome glyph/status/duration
+and summary/error), the selected round's `headline`/`error`/`usage`, and the most recent 3
+lifecycle events in `activity`. Rounds come from the shared `pi.loop.views` projection, so
+history-only closed loops never show `running`: a ledger round still marked `running` without a
+live owner is projected as `interrupted`.
 
 | Key | Action |
 | --- | --- |
@@ -256,10 +259,13 @@ a ledger round still marked `running` without a live owner is projected as `inte
 | `?`, `g?` | Toggle the help overlay |
 
 All keys are buffer-local on the `pi-loop-console` buffer and normal mode only. Moving the cursor
-updates the selection; the selected task row and selected round carry the cursorline selection
-bar (`PiLoopConsoleSelected`). Everything is read-only except those explicit controls: opening a
-round calls the sub-session viewer's read-only `open_round`, and the console never spawns, revives
-or rebinds a session. The console loads lazily and refreshes when the loop projection changes.
+updates the selection; group headings and other non-task lines are skipped so one `j`/`k` moves
+between tasks. The selection bar (`PiLoopConsoleSelected`) stays within the selected task row in
+the left list column — it never crosses the separator or tints the detail pane — and the selected
+round keeps its local slot marker. The whole-window `cursorline` is off. Everything is read-only
+except those explicit controls: opening a round calls the sub-session viewer's read-only
+`open_round`, and the console never spawns, revives or rebinds a session. The console loads lazily
+and refreshes when the loop projection changes.
 
 ### Goal (`:PiGoal`)
 

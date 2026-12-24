@@ -126,7 +126,7 @@ The current panel has no preview float: full task detail, the prompt and rounds 
 | `R` | Refresh the console from the current projection |
 | `?`, `g?` | Toggle the help overlay |
 
-The cursor line selects the task (and the round row on a detail pane); in a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. Opening a round is read-only: it never revives or spawns a session.
+The cursor selects the task (and the round row on a detail pane); group headings are skipped so one `j`/`k` moves between tasks. In a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. The selected task's highlight stays within the left list column and never tints the detail pane. Opening a round is read-only: it never revives or spawns a session.
 
 ## Goal panel (`:PiGoal`)
 

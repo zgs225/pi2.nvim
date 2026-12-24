@@ -247,10 +247,10 @@ Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessi
 
 | Group | Role |
 | --- | --- |
-| `PiLoopCardTitle` | Task title on a chat loop card, console detail header, loop prompt body and `:PiSessions` loop row title |
+| `PiLoopCardTitle` | Task title on a chat loop card, console list row/detail header, loop prompt body and `:PiSessions` loop row title |
 | `PiLoopCardMeta` | Card and loop-row metadata (`R<n>/<m>`, phase, elapsed/countdown), console detail metadata and statusline waiting/compact summaries |
-| `PiLoopCardResult` | Neutral result/headline summary of a round and a finished console row's detail |
-| `PiLoopCardError` | Failure/error summary and failed detail in a card, grouped loop row or console list |
+| `PiLoopCardResult` | Neutral result/headline summary of a round and the selected round's headline in the console detail |
+| `PiLoopCardError` | Failure/error summary and failed detail in a card, grouped loop row or console detail |
 | `PiLoopCardWarn` | Paused/aborted/interrupted warning state in a card, grouped loop row, console list or statusline all-paused summary |
 | `PiLoopCardMuted` | Muted notes and hints (`<CR> expand`, ledger-truncated hint, unknown state) |
 | `PiLoopRoundRunning` | Running round outcome glyph/label (`↻`; links to `DiagnosticInfo`) in statusline, cards, `:PiSessions` and console |
@@ -261,7 +261,7 @@ Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessi
 | `PiLoopConsoleTitle` | Loop Console header (`Loop Console · <session>`) and empty-state headline |
 | `PiLoopConsoleMuted` | Loop Console chrome, column separator, hints, footer and secondary detail |
 | `PiLoopConsoleSection` | Loop Console group headings (`Running`, `Waiting · Paused`, `Closed`, `task`, `rounds`, `activity`) |
-| `PiLoopConsoleSelected` | Selection bar on the selected console task or round row (cursorline background + bold; reverse fallback) and the cursor slot marker |
+| `PiLoopConsoleSelected` | Selection bar on the selected console task row, confined to the left list column (never the detail pane), or the selected-round slot marker (cursorline background + bold; reverse fallback) |
 | `PiLoopConsoleError` | Error detail in the Loop Console (`error:` line and failed-round detail) |
 
 ## Goal panel
