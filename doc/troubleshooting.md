@@ -90,20 +90,24 @@ its memo on every buffer change, so each streamed flush re-parses the lot — a 
 milliseconds per flush on a large session, all on the main thread. That is Neovim-side work, not
 render-markdown's.
 
-What π² does about it: with `render.engine = "render-markdown"` it turns that per-row pass off on
-the history buffer's highlighter, and re-asserts it after every buffer change (a parse can switch
-it back on). Nothing visible changes — the conceal extmarks are created regardless of the flag and
-render-markdown's code-block folding comes from its own marks.
+What π² does about it: with `render.engine = "render-markdown"` it takes ownership of the history
+buffer's treesitter highlighter and hands it a copy of the language's highlight query with the
+`conceal_lines` directive removed, then re-checks after every buffer change (a `FileType` hook or a
+restart can bring an armed highlighter back). Nothing visible changes — render-markdown's code-block
+folding comes from its own marks, not from that pass. This uses only documented API
+(`vim.treesitter.highlighter.new`'s `queries` option), so a Neovim that renames its internals cannot
+silently turn it back into a slow editor.
 
 To check, run this inside the history buffer:
 
 ```vim
-:lua =vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()]._conceal_line
+:lua =require('vim.treesitter.highlighter').active[vim.api.nvim_get_current_buf()]:get_query('markdown'):query().has_conceal_line
 ```
 
-`false` means the pass is off and something else is slow. `true` means it is still on: the field is
-private to Neovim, so a renamed field degrades π² to doing nothing rather than erroring, and this is
-where that shows up ([#137](https://git.yuez.me/yuez/pi2.nvim/issues/137)).
+`false` means the pass is off and something else is slow. `true` means the highlighter on this
+buffer is still the stock one — π² did not take it over (only the `render-markdown` engine does), or
+something replaced it after the last buffer change ([#137](https://git.yuez.me/yuez/pi2.nvim/issues/137),
+[#148](https://git.yuez.me/yuez/pi2.nvim/issues/148)).
 
 ## Sub-agent wait stuck after children finish
 
