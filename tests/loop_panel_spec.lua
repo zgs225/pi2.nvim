@@ -2,12 +2,14 @@
 --
 -- Hermetic: session manager and core pi.loop are stubbed, so no RPC process,
 -- loop scheduler or user data directory is touched. Covers empty states and
--- metrics, row formatting/highlights, buffer-local keymaps and actions, help
--- overlay, preview float, auto-open/auto-close with focus deferral, shared
--- buffer per-tab windows, sidebar docking, timer lifecycle and _reset.
+-- metrics, compact task-list rows from the Loop.views projection, row
+-- formatting/highlights, buffer-local keymaps and actions, help overlay,
+-- pause/resume and preview removal, auto-open/auto-close with focus deferral,
+-- shared buffer per-tab windows, sidebar docking, timer lifecycle and _reset.
 
 local Config = require("pi.config")
 local Sidebar = require("pi.ui.sidebar")
+local LoopView = require("pi.loop_view")
 
 -- Stub session manager + core before the panel is required (the panel itself
 -- lazy-requires both, but specs should never reach the real implementations).
@@ -23,6 +25,8 @@ local manager_stub = {
 local loops_by_session = {}
 local api_calls = {}
 local form_calls = {}
+local views_calls = 0
+local list_calls = 0
 local core_stub = {}
 local now = 0
 
@@ -58,7 +62,18 @@ local function install_core_defaults()
         return now
     end
     core_stub.list = function(session)
+        list_calls = list_calls + 1
         return loops_by_session[session] or {}
+    end
+    core_stub.views = function(session, opts)
+        views_calls = views_calls + 1
+        local out = {}
+        local t = type(opts) == "table" and opts.now or now
+        for _, loop in ipairs(loops_by_session[session] or {}) do
+            local rounds = type(loop.rounds) == "table" and loop.rounds or {}
+            out[#out + 1] = LoopView.build({ live = true, loop = loop, rounds = rounds }, { now = t })
+        end
+        return out
     end
     core_stub.pause = function(session, id)
         api_calls[#api_calls + 1] = { name = "pause", session = session, id = id }
@@ -100,12 +115,12 @@ local Panel = require("pi.ui.loops")
 
 ---@type [string, string][] expected help table (the contract's exact lines)
 local EXPECTED_HELP = {
-    { "<CR>, o", "Return to this loop's session chat" },
+    { "<CR>", "Open the Loop Console on the selected loop" },
+    { "o", "Open the selected loop's current/latest round (read-only)" },
     { "a, i", "Return to chat and type at the prompt's end" },
-    { "<Space>", "Pause / resume the loop under the cursor" },
+    { "p, <Space>", "Pause / resume the loop under the cursor" },
     { "e", "Run the loop under the cursor once now" },
     { "n", "New loop (interactive form)" },
-    { "p", "Preview loop details (read-only float)" },
     { "x", "Stop the loop under the cursor (current round continues)" },
     { "R", "Refresh the list" },
     { "q", "Close the list" },
@@ -175,6 +190,13 @@ describe("loops panel", function()
             consecutive_failures = 0,
         }
         return vim.tbl_extend("force", base, fields or {})
+    end
+
+    ---@param loop table
+    ---@return pi.LoopView
+    local function make_view(loop)
+        local rounds = type(loop.rounds) == "table" and loop.rounds or {}
+        return LoopView.build({ live = true, loop = loop, rounds = rounds }, { now = now })
     end
 
     ---@return pi.TabId
@@ -281,6 +303,8 @@ describe("loops panel", function()
         loops_by_session = {}
         api_calls = {}
         form_calls = {}
+        views_calls = 0
+        list_calls = 0
         chat_calls = session._calls
     end)
 
@@ -367,7 +391,7 @@ describe("loops panel", function()
             assert.equals("  Loops · 1 active", panel_lines()[2])
         end)
 
-        it("renders rows with dot, id, prompt, iterations, state and reasons", function()
+        it("renders compact task rows from the Loop.views projection", function()
             loops_by_session[session] = {
                 make_loop({
                     id = "run00001",
@@ -377,6 +401,16 @@ describe("loops panel", function()
                     max_iterations = 5,
                     last_started_at = now - 5000,
                     next_due_at = nil,
+                    rounds = {
+                        {
+                            loop_id = "run00001",
+                            iteration = 1,
+                            status = "completed",
+                            headline = "All checks green",
+                            settled_at = now - 40000,
+                            started_at = now - 45000,
+                        },
+                    },
                 }),
                 make_loop({
                     id = "wait0002",
@@ -401,23 +435,25 @@ describe("loops panel", function()
             local waiting_row = lines[header + 2]
             local paused_row = lines[header + 3]
 
-            assert.is_truthy(running_row:find("run00001", 1, true))
-            assert.is_truthy(running_row:find("run the test suite with details", 1, true))
-            assert.is_truthy(running_row:find("#2/5", 1, true))
             assert.is_truthy(running_row:find("running", 1, true))
             assert.is_truthy(running_row:find("5s", 1, true))
             assert.is_truthy(running_row:find(Panel.spinner_frame(0), 1, true))
+            assert.is_truthy(running_row:find("run the test suite", 1, true))
+            assert.is_truthy(running_row:find("R2/5", 1, true))
+            assert.is_truthy(running_row:find("All checks green", 1, true))
+            assert.is_nil(running_row:find("run00001", 1, true), "rows never show the raw loop id")
+            assert.is_nil(running_row:find("with details", 1, true), "rows never show the full prompt")
 
-            assert.is_truthy(waiting_row:find("wait0002", 1, true))
-            assert.is_truthy(waiting_row:find("#1", 1, true))
             assert.is_truthy(waiting_row:find("waiting", 1, true))
             assert.is_truthy(waiting_row:find("next in 1m 30s", 1, true))
-            assert.is_truthy(waiting_row:find("…", 1, true), "long prompt is truncated")
+            assert.is_truthy(waiting_row:find("R1", 1, true))
+            assert.is_truthy(waiting_row:find("…", 1, true), "long title is truncated")
+            assert.is_nil(waiting_row:find("wait0002", 1, true))
 
-            assert.is_truthy(paused_row:find("pause003", 1, true))
             assert.is_truthy(paused_row:find("paused", 1, true))
             assert.is_truthy(paused_row:find("aborted by user", 1, true))
             assert.is_truthy(paused_row:find("3 failures", 1, true))
+            assert.is_nil(paused_row:find("pause003", 1, true))
 
             assert.is_true(hls_on_line(header + 1).PiLoopsListRunning)
             assert.is_true(hls_on_line(header + 2).PiLoopsListWaiting)
@@ -441,26 +477,28 @@ describe("loops panel", function()
             assert.is_true(running_marks[1][4].end_col > running_marks[1][3])
             assert.equals(0, #current_marks_on(header + 2))
             assert.equals(0, #current_marks_on(header + 3))
-            assert.equals(3, #Panel._rows())
+
+            local rows = Panel._rows()
+            assert.equals(3, #rows)
+            assert.equals("run00001", rows[1].view.loop_id)
+            assert.is_nil(rows[1].loop, "rows hold only the projected view")
         end)
 
-        it("truncates UTF-8 and emoji summaries by display width with clamped chunks", function()
-            local row = {
-                loop = make_loop({
-                    id = "utf80001",
-                    prompt = string.rep("你好👩‍💻", 20),
-                    state = "running",
-                    last_started_at = now - 3000,
-                    next_due_at = nil,
-                }),
-            }
+        it("truncates UTF-8 and emoji titles by display width with clamped chunks", function()
+            local view = make_view(make_loop({
+                id = "utf80001",
+                prompt = string.rep("你好👩‍💻", 20),
+                state = "running",
+                last_started_at = now - 3000,
+                next_due_at = nil,
+            }))
             for _, width in ipairs({ 42, 48, 60 }) do
-                local line, chunks = Panel.format_line(row, 0, width, now)
+                local line, chunks = Panel.format_line(view, 0, width, now)
                 assert.is_true(
                     vim.fn.strdisplaywidth("  " .. line) <= width,
                     "line exceeds width " .. width .. ": " .. line
                 )
-                assert.is_truthy(line:find("…", 1, true), "wide summary is truncated with an ellipsis")
+                assert.is_truthy(line:find("…", 1, true), "wide title is truncated with an ellipsis")
                 for _, chunk in ipairs(chunks) do
                     assert.is_true(chunk[1] >= 0)
                     assert.is_true(chunk[2] >= chunk[1])
@@ -470,291 +508,220 @@ describe("loops panel", function()
         end)
 
         it("formats a row within the width budget and animates the spinner", function()
-            local loop = make_loop({
+            local view = make_view(make_loop({
                 id = "long0001",
                 prompt = string.rep("y", 200),
                 state = "running",
                 iterations = 1,
                 last_started_at = now - 1000,
                 next_due_at = nil,
-            })
-            local row = { loop = loop }
-            local line0, chunks0 = Panel.format_line(row, 0, 40, now)
+            }))
+            local line0, chunks0 = Panel.format_line(view, 0, 40, now)
             assert.is_true(vim.fn.strdisplaywidth("  " .. line0) <= 40)
             assert.is_truthy(line0:find("…", 1, true))
             assert.is_truthy(line0:find(Panel.spinner_frame(0), 1, true))
+            assert.is_truthy(line0:find("R1", 1, true))
             assert.equals("PiLoopsListRunning", chunks0[1][3])
-            assert.equals("PiLoopsListDotDim", chunks0[#chunks0 - 2][3])
-            assert.equals("PiLoopsListRunning", chunks0[#chunks0][3])
+            assert.equals("PiLoopsListRunning", chunks0[2][3])
+            assert.equals("PiLoopsListRunning", chunks0[3][3])
+            assert.equals("PiLoopsListDotDim", chunks0[#chunks0][3])
 
-            local line1 = Panel.format_line(row, 1, 40, now)
+            local line1 = Panel.format_line(view, 1, 40, now)
             assert.is_truthy(line1:find(Panel.spinner_frame(1), 1, true))
             assert.are_not.equal(line0, line1)
         end)
 
         it("uses the paused/failure dot groups and does not show failures while running", function()
-            local paused = make_loop({ state = "paused" })
-            assert.equals("PiLoopsListPaused", Panel.dot_hl({ loop = paused }))
-            local failed = make_loop({ state = "waiting", consecutive_failures = 1 })
-            assert.equals("PiLoopsListFailure", Panel.dot_hl({ loop = failed }))
-            local running = make_loop({ state = "running", consecutive_failures = 2 })
-            assert.equals("PiLoopsListRunning", Panel.dot_hl({ loop = running }))
+            assert.equals("PiLoopsListPaused", Panel.dot_hl(make_view(make_loop({ state = "paused" }))))
+            local failed = make_view(make_loop({ state = "waiting", consecutive_failures = 1 }))
+            assert.equals("PiLoopsListFailure", Panel.dot_hl(failed))
+            local running = make_view(make_loop({ state = "running", consecutive_failures = 2 }))
+            assert.equals("PiLoopsListRunning", Panel.dot_hl(running))
         end)
 
-        it("includes a sanitized prompt source in row metadata only when present", function()
-            local plain = make_loop({ id = "meta0001", prompt = "check" })
-            local plain_line = Panel.format_line({ loop = plain }, 0, 120, now)
-            assert.is_nil(plain_line:find("source=", 1, true))
+        it("derives the fixed task title from the prompt or title and sanitizes it", function()
+            local from_prompt = make_view(make_loop({ prompt = "check the build\nsecond line" }))
+            assert.equals("check the build", from_prompt.title)
 
-            local empty = make_loop({ id = "meta0002", prompt = "check", prompt_source = "" })
-            assert.is_nil(Panel.format_line({ loop = empty }, 0, 120, now):find("source=", 1, true))
+            local explicit = make_view(make_loop({ prompt = "raw prompt", title = "Release Watch" }))
+            assert.equals("Release Watch", explicit.title)
+            local explicit_line = Panel.format_line(explicit, 0, 120, now)
+            assert.is_truthy(explicit_line:find("Release Watch", 1, true))
+            assert.is_nil(explicit_line:find("raw prompt", 1, true))
 
-            local project = make_loop({ id = "meta0003", prompt = "check", prompt_source = "project" })
-            assert.is_truthy(Panel.format_line({ loop = project }, 0, 120, now):find("source=project", 1, true))
-
-            local dirty = make_loop({
-                id = "meta0004",
+            local dirty = make_view(make_loop({
                 prompt = "check",
-                prompt_source = "\27[31muser\27[0m",
-            })
-            local dirty_line = Panel.format_line({ loop = dirty }, 0, 120, now)
-            assert.is_truthy(dirty_line:find("source=user", 1, true))
+                title = "\27[31mDirty\27[0m\nTitle",
+            }))
+            local dirty_line = Panel.format_line(dirty, 0, 120, now)
+            assert.is_truthy(dirty_line:find("Dirty Title", 1, true))
             assert.is_nil(dirty_line:find("\27", 1, true))
+
+            local blank = make_view(make_loop({ prompt = "" }))
+            local blank_line = Panel.format_line(blank, 0, 120, now)
+            assert.is_truthy(blank_line:find("Fresh loop", 1, true))
         end)
 
-        it("shows cron and tz metadata on cron rows and keeps interval rows unchanged", function()
-            local cron = make_loop({
-                id = "cron0001",
-                prompt = "weekday standup",
+        it("shows iterations and the latest result summary, dropping detail as the panel narrows", function()
+            local loop = make_loop({
+                id = "summary01",
+                title = "Build Watch",
+                prompt = "run the build",
+                state = "waiting",
+                iterations = 2,
+                max_iterations = 5,
+                next_due_at = now + 60000,
+                rounds = {
+                    {
+                        loop_id = "summary01",
+                        iteration = 1,
+                        status = "completed",
+                        headline = "All tests pass",
+                        settled_at = now - 5000,
+                        started_at = now - 10000,
+                    },
+                },
+            })
+            local view = make_view(loop)
+            local wide, wide_chunks = Panel.format_line(view, 0, 100, now)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. wide) <= 100)
+            assert.is_truthy(wide:find("Build Watch", 1, true))
+            assert.is_truthy(wide:find("R2/5", 1, true))
+            assert.is_truthy(wide:find("All tests pass", 1, true))
+            assert.equals("PiLoopsListDotDim", wide_chunks[#wide_chunks][3])
+
+            local failed_view = make_view(make_loop({
+                id = "failed01",
+                title = "Broken Build",
+                prompt = "run the build",
+                state = "waiting",
+                iterations = 2,
+                next_due_at = now + 60000,
+                rounds = {
+                    {
+                        loop_id = "failed01",
+                        iteration = 2,
+                        status = "failed",
+                        error = "npm test exited 1",
+                        settled_at = now - 5000,
+                        started_at = now - 10000,
+                    },
+                },
+            }))
+            local failed_line, failed_chunks = Panel.format_line(failed_view, 0, 120, now)
+            assert.is_truthy(failed_line:find("npm test exited 1", 1, true))
+            assert.is_truthy(failed_line:find("R2", 1, true))
+            assert.is_nil(failed_line:find("R2/", 1, true), "no max iterations renders R<n> alone")
+            assert.equals("PiLoopsListFailure", failed_chunks[#failed_chunks][3])
+
+            local medium = Panel.format_line(view, 0, 42, now)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. medium) <= 42)
+            assert.is_truthy(medium:find("Build", 1, true))
+            assert.is_truthy(medium:find("…", 1, true))
+            assert.is_truthy(medium:find("R2/5", 1, true))
+            assert.is_nil(medium:find("All tests pass", 1, true), "summary is dropped before the title")
+
+            local compact = Panel.format_line(view, 0, 20, now)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. compact) <= 20)
+            assert.is_truthy(compact:find("waiting", 1, true))
+            assert.is_nil(compact:find("Build Watch", 1, true))
+            assert.is_nil(compact:find("R2/5", 1, true))
+        end)
+
+        it("omits raw ids, full prompts and legacy metadata from compact rows", function()
+            local loop = make_loop({
+                id = "raw00001",
+                prompt = "Build Watch\nwith extra details",
+                prompt_source = "project",
+                prompt_path = ".pi/loop.md",
+                prompt_truncated = true,
                 cron = "0 9 * * 1-5",
                 tz = "Asia/Shanghai",
-                next_due_at = now + 60000,
-            })
-            cron.interval_ms = nil
-            local line = Panel.format_line({ loop = cron }, 0, 120, now)
-            assert.is_truthy(line:find("cron=0 9 * * 1-5", 1, true))
-            assert.is_truthy(line:find("tz=Asia/Shanghai", 1, true))
-            assert.is_truthy(line:find("next in 1m", 1, true))
-            assert.is_nil(line:find("interval=", 1, true))
-
-            local local_cron = make_loop({
-                id = "cron0002",
-                prompt = "local cron",
-                cron = "*/5 * * * *",
-                next_due_at = now + 60000,
-            })
-            local_cron.interval_ms = nil
-            local local_line = Panel.format_line({ loop = local_cron }, 0, 120, now)
-            assert.is_truthy(local_line:find("cron=*/5 * * * *", 1, true))
-            assert.is_nil(local_line:find("tz=", 1, true))
-
-            local dirty = make_loop({
-                id = "cron0003",
-                prompt = "dirty cron",
-                cron = "\27[31m0 9 * * *\27[0m",
-                tz = "\27[32mUTC\27[0m",
-                next_due_at = now + 60000,
-            })
-            dirty.interval_ms = nil
-            local dirty_line = Panel.format_line({ loop = dirty }, 0, 120, now)
-            assert.is_truthy(dirty_line:find("cron=0 9 * * *", 1, true))
-            assert.is_truthy(dirty_line:find("tz=UTC", 1, true))
-            assert.is_nil(dirty_line:find("\27", 1, true))
-
-            local interval = make_loop({
-                id = "int00001",
-                prompt = "interval loop",
-                interval_ms = 300000,
-                next_due_at = now + 300000,
-            })
-            local interval_line = Panel.format_line({ loop = interval }, 0, 120, now)
-            assert.is_truthy(interval_line:find("next in 5m", 1, true))
-            assert.is_nil(interval_line:find("cron=", 1, true))
-            assert.is_nil(interval_line:find("tz=", 1, true))
-        end)
-
-        it("fits cron rows in narrow widths and uses the compact fallback", function()
-            local loop = make_loop({
-                id = "cronn001",
-                prompt = string.rep("cron prompt ", 10),
-                cron = "0 9 * * 1-5",
-                tz = "America/New_York",
-                next_due_at = now + 300000,
-            })
-            loop.interval_ms = nil
-            for _, width in ipairs({ 100, 60, 40, 20 }) do
-                local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
-                assert.is_true(
-                    vim.fn.strdisplaywidth("  " .. line) <= width,
-                    "line exceeds width " .. width .. ": " .. line
-                )
-                for _, chunk in ipairs(chunks) do
-                    assert.is_true(chunk[1] >= 0)
-                    assert.is_true(chunk[2] >= chunk[1])
-                    assert.is_true(chunk[2] <= #line)
-                end
-            end
-            local wide_line = Panel.format_line({ loop = loop }, 0, 100, now)
-            assert.is_truthy(wide_line:find("cron=0 9 * * 1-5", 1, true))
-            assert.is_truthy(wide_line:find("tz=America/New_York", 1, true))
-            local compact_line = Panel.format_line({ loop = loop }, 0, 16, now)
-            assert.are.equal("○ next in 5m", compact_line)
-            assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
-        end)
-
-        it("shows self-paced metadata on rows only when present", function()
-            local legacy = make_loop({ id = "legacy01", prompt = "legacy" })
-            local legacy_line = Panel.format_line({ loop = legacy }, 0, 160, now)
-            assert.is_nil(legacy_line:find("pace=", 1, true))
-            assert.is_nil(legacy_line:find("last_delay=", 1, true))
-            assert.is_nil(legacy_line:find("delay_source=", 1, true))
-            assert.is_nil(legacy_line:find("reason=", 1, true))
-
-            local paced = make_loop({
-                id = "pace0001",
-                prompt = "check",
                 self_paced = true,
                 last_delay_ms = 180000,
                 last_delay_source = "marker",
                 last_delay_reason = "waiting for CI",
-                last_paced_at = now - 45000,
-            })
-            local line = Panel.format_line({ loop = paced }, 0, 160, now)
-            assert.is_truthy(line:find("pace=auto", 1, true))
-            assert.is_truthy(line:find("last_delay=3m", 1, true))
-            assert.is_truthy(line:find("delay_source=marker", 1, true))
-            assert.is_truthy(line:find("reason=waiting for CI", 1, true))
-
-            local fixed = make_loop({
-                id = "fixed001",
-                prompt = "check",
-                self_paced = false,
-                last_delay_ms = 180000,
-                last_delay_source = "marker",
-                last_delay_reason = "waiting for CI",
-            })
-            local fixed_line = Panel.format_line({ loop = fixed }, 0, 160, now)
-            assert.is_nil(fixed_line:find("pace=", 1, true))
-            assert.is_truthy(fixed_line:find("last_delay=3m", 1, true))
-
-            local dirty = make_loop({
-                id = "pace0002",
-                prompt = "check",
-                self_paced = true,
-                last_delay_ms = 60000,
-                last_delay_source = "\27[31mmarker\27[0m",
-                last_delay_reason = "\27[32mline one\nline two\27[0m",
-            })
-            local dirty_line = Panel.format_line({ loop = dirty }, 0, 160, now)
-            assert.is_truthy(dirty_line:find("delay_source=marker", 1, true))
-            assert.is_truthy(dirty_line:find("reason=line one line two", 1, true))
-            assert.is_nil(dirty_line:find("\27", 1, true))
-        end)
-
-        it("fits self-paced rows in narrow widths and uses the compact fallback", function()
-            local loop = make_loop({
-                id = "pacen001",
-                prompt = string.rep("pace prompt ", 10),
-                self_paced = true,
-                last_delay_ms = 180000,
-                last_delay_source = "marker",
-                last_delay_reason = "waiting for CI",
-                next_due_at = now + 300000,
-            })
-            for _, width in ipairs({ 160, 120, 100, 60, 40, 20 }) do
-                local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
-                assert.is_true(
-                    vim.fn.strdisplaywidth("  " .. line) <= width,
-                    "line exceeds width " .. width .. ": " .. line
-                )
-                for _, chunk in ipairs(chunks) do
-                    assert.is_true(chunk[1] >= 0)
-                    assert.is_true(chunk[2] >= chunk[1])
-                    assert.is_true(chunk[2] <= #line)
-                end
-            end
-            local wide_line = Panel.format_line({ loop = loop }, 0, 160, now)
-            assert.is_truthy(wide_line:find("pace=auto", 1, true))
-            assert.is_truthy(wide_line:find("last_delay=3m", 1, true))
-            assert.is_truthy(wide_line:find("delay_source=marker", 1, true))
-            assert.is_truthy(wide_line:find("reason=waiting for CI", 1, true))
-            local compact_line = Panel.format_line({ loop = loop }, 0, 16, now)
-            assert.are.equal("○ next in 5m", compact_line)
-            assert.is_true(vim.fn.strdisplaywidth("  " .. compact_line) <= 16)
-        end)
-
-        it("shows context=fresh and round metadata on rows only when present", function()
-            local reuse = make_loop({ id = "reuse001", prompt = "reuse", context = "reuse" })
-            local reuse_line = Panel.format_line({ loop = reuse }, 0, 160, now)
-            assert.is_nil(reuse_line:find("context=", 1, true))
-            assert.is_nil(reuse_line:find("round=", 1, true))
-            assert.is_nil(reuse_line:find("round_id=", 1, true))
-
-            local fresh = make_loop({
-                id = "fresh001",
-                prompt = "fresh",
                 context = "fresh",
-                round_status = "running",
+                round_status = "completed",
                 round_session_id = "abcdef1234567890",
-            })
-            local fresh_line = Panel.format_line({ loop = fresh }, 0, 160, now)
-            assert.is_truthy(fresh_line:find("context=fresh", 1, true))
-            assert.is_truthy(fresh_line:find("round=running", 1, true))
-            assert.is_truthy(fresh_line:find("round_id=abcdef12", 1, true))
-            assert.is_nil(fresh_line:find("abcdef1234567890", 1, true))
-
-            local dirty = make_loop({
-                id = "fresh002",
-                prompt = "fresh dirty",
-                context = "fresh",
-                round_status = "\27[31mcompleted\27[0m",
-                round_session_id = "\27[32mshortid999999\27[0m",
-            })
-            local dirty_line = Panel.format_line({ loop = dirty }, 0, 160, now)
-            assert.is_truthy(dirty_line:find("round=completed", 1, true))
-            assert.is_truthy(dirty_line:find("round_id=shortid9", 1, true))
-            assert.is_nil(dirty_line:find("\27", 1, true))
-
-            for _, width in ipairs({ 100, 60, 40, 20 }) do
-                local line, chunks = Panel.format_line({ loop = fresh }, 0, width, now)
-                assert.is_true(
-                    vim.fn.strdisplaywidth("  " .. line) <= width,
-                    "line exceeds width " .. width .. ": " .. line
-                )
-                for _, chunk in ipairs(chunks) do
-                    assert.is_true(chunk[1] >= 0)
-                    assert.is_true(chunk[2] >= chunk[1])
-                    assert.is_true(chunk[2] <= #line)
-                end
-            end
-        end)
-
-        it("degrades fresh rows by dropping metadata before the prompt at panel widths", function()
-            local fresh_waiting = make_loop({
-                id = "freshw01",
-                prompt = "fresh task",
-                context = "fresh",
+                round_session_file = "/tmp/round.jsonl",
                 state = "waiting",
                 iterations = 1,
                 max_iterations = 2,
                 next_due_at = now + 300000,
-                round_status = "completed",
-                round_session_id = "abcdef1234567890",
             })
-            local fresh_running = make_loop({
-                id = "freshr01",
-                prompt = "fresh task",
-                context = "fresh",
-                state = "running",
-                iterations = 1,
-                max_iterations = 2,
-                last_started_at = now - 5000,
-                next_due_at = nil,
-                round_status = "running",
-                round_session_id = "abcdef1234567890",
-            })
+            loop.interval_ms = nil
+            local line = Panel.format_line(make_view(loop), 0, 160, now)
+            assert.is_truthy(line:find("Build Watch", 1, true))
+            assert.is_truthy(line:find("R1/2", 1, true))
+            assert.is_truthy(line:find("next in 5m", 1, true))
+            for _, needle in ipairs({
+                "raw00001",
+                "with extra details",
+                "source=",
+                "prompt path",
+                "path=",
+                "cron=",
+                "tz=",
+                "pace=",
+                "last_delay=",
+                "delay_source=",
+                "reason=",
+                "context=",
+                "round=",
+                "round_id=",
+                "abcdef1234567890",
+                "/tmp/round.jsonl",
+            }) do
+                assert.is_nil(line:find(needle, 1, true), "unexpected metadata '" .. needle .. "': " .. line)
+            end
+        end)
 
-            local function assert_valid_row(loop, line, chunks, width)
+        it("caps the wide title at ~40 columns and keeps chunks valid across widths", function()
+            local loop = make_loop({
+                id = "wide0001",
+                title = string.rep("W", 80),
+                prompt = "wide title task",
+                state = "waiting",
+                iterations = 2,
+                max_iterations = 5,
+                next_due_at = now + 300000,
+                rounds = {
+                    {
+                        loop_id = "wide0001",
+                        iteration = 1,
+                        status = "completed",
+                        headline = string.rep("R", 80),
+                        settled_at = now - 1000,
+                        started_at = now - 5000,
+                    },
+                },
+            })
+            local view = make_view(loop)
+            local function max_run(text, ch)
+                local best, run = 0, 0
+                for i = 1, #text do
+                    if text:sub(i, i) == ch then
+                        run = run + 1
+                        if run > best then
+                            best = run
+                        end
+                    else
+                        run = 0
+                    end
+                end
+                return best
+            end
+
+            local wide = Panel.format_line(view, 0, 160, now)
+            assert.is_true(vim.fn.strdisplaywidth("  " .. wide) <= 160)
+            assert.is_truthy(wide:find("R2/5", 1, true))
+            assert.is_true(max_run(wide, "W") <= 40, "title stays within the ~40-column cap")
+            assert.is_true(max_run(wide, "W") >= 8)
+            assert.is_truthy(wide:find("…", 1, true))
+
+            for _, width in ipairs({ 160, 120, 100, 60, 42, 20, 16 }) do
+                local line, chunks = Panel.format_line(view, 0, width, now)
                 assert.is_true(
                     vim.fn.strdisplaywidth("  " .. line) <= width,
                     "line exceeds width " .. width .. ": " .. line
@@ -763,75 +730,24 @@ describe("loops panel", function()
                     assert.is_true(chunk[1] >= 0)
                     assert.is_true(chunk[2] >= chunk[1])
                     assert.is_true(chunk[2] <= #line)
-                    assert.is_true(line:sub(chunk[1] + 1, chunk[2]) ~= "", "chunk covers an empty range")
                     if i > 1 then
                         assert.is_true(chunk[1] >= chunks[i - 1][2])
                     end
                 end
-                local expected_dot = loop.state == "running" and "●" or "○"
-                assert.equals(expected_dot, line:sub(chunks[1][1] + 1, chunks[1][2]))
-                local id_piece
-                for _, chunk in ipairs(chunks) do
-                    if chunk[3] == "PiLoopsListDotDim" then
-                        id_piece = line:sub(chunk[1] + 1, chunk[2])
-                    end
-                end
-                assert.equals(loop.id, id_piece)
+                assert.equals(Panel.dot_hl(view), chunks[1][3])
             end
 
-            for _, width in ipairs({ 42, 60, 80, 100 }) do
-                for _, loop in ipairs({ fresh_waiting, fresh_running }) do
-                    local line, chunks = Panel.format_line({ loop = loop }, 0, width, now)
-                    assert_valid_row(loop, line, chunks, width)
-                    assert.is_truthy(line:find(loop.id, 1, true), "missing id at width " .. width .. ": " .. line)
-                    assert.is_truthy(line:find("fresh", 1, true), "missing prompt at width " .. width .. ": " .. line)
-                end
-            end
-            -- Metadata is dropped first: the 100-column waiting row has only 2
-            -- cells left once metadata is kept, so it must degrade to id+prompt.
-            for _, width in ipairs({ 42, 60, 80, 100 }) do
-                local line = Panel.format_line({ loop = fresh_waiting }, 0, width, now)
-                assert.is_nil(line:find("context=fresh", 1, true))
-                assert.is_nil(line:find("round=", 1, true))
-                assert.is_nil(line:find("round_id=", 1, true))
-            end
-            for _, width in ipairs({ 42, 60, 80 }) do
-                local line = Panel.format_line({ loop = fresh_running }, 0, width, now)
-                assert.is_nil(line:find("context=fresh", 1, true))
-            end
+            local medium = Panel.format_line(view, 0, 42, now)
+            assert.is_truthy(medium:find("W", 1, true))
+            assert.is_truthy(medium:find("R2/5", 1, true))
+            assert.is_nil(medium:find("RRRR", 1, true), "summary is dropped before the title")
 
-            -- Dropping the id keeps the prompt at narrow-but-not-compact widths.
-            local narrow_waiting, narrow_chunks = Panel.format_line({ loop = fresh_waiting }, 0, 20, now)
-            assert.is_nil(narrow_waiting:find("freshw01", 1, true))
-            assert.is_truthy(narrow_waiting:find("fresh task", 1, true))
-            for _, chunk in ipairs(narrow_chunks) do
-                assert.is_true(chunk[1] >= 0)
-                assert.is_true(chunk[2] >= chunk[1])
-                assert.is_true(chunk[2] <= #narrow_waiting)
-            end
-
-            for _, loop in ipairs({ fresh_waiting, fresh_running }) do
-                local line, chunks = Panel.format_line({ loop = loop }, 0, 160, now)
-                assert_valid_row(loop, line, chunks, 160)
-                assert.is_truthy(line:find(loop.id, 1, true))
-                assert.is_truthy(line:find("fresh task", 1, true))
-                assert.is_truthy(line:find("context=fresh", 1, true))
-                assert.is_truthy(line:find("round=" .. loop.round_status, 1, true))
-                assert.is_truthy(line:find("round_id=abcdef12", 1, true))
-                assert.is_nil(line:find("abcdef1234567890", 1, true))
-            end
-
-            local waiting_compact = Panel.format_line({ loop = fresh_waiting }, 0, 16, now)
-            assert.are.equal("○ next in 5m", waiting_compact)
-            assert.is_nil(waiting_compact:find("freshw01", 1, true))
-            local running_compact, running_chunks = Panel.format_line({ loop = fresh_running }, 0, 16, now)
-            assert.are.equal("● " .. Panel.spinner_frame(0) .. " running 5s", running_compact)
-            assert.is_true(vim.fn.strdisplaywidth("  " .. running_compact) <= 16)
-            for _, chunk in ipairs(running_chunks) do
-                assert.is_true(chunk[1] >= 0)
-                assert.is_true(chunk[2] >= chunk[1])
-                assert.is_true(chunk[2] <= #running_compact)
-            end
+            local compact, compact_chunks = Panel.format_line(view, 0, 16, now)
+            assert.is_truthy(compact:find("waiting", 1, true))
+            assert.is_truthy(compact:find("…", 1, true))
+            assert.is_nil(compact:find("W", 1, true))
+            assert.is_nil(compact:find("R2/5", 1, true))
+            assert.equals(Panel.dot_hl(view), compact_chunks[#compact_chunks][3])
         end)
     end)
 
@@ -871,14 +787,14 @@ describe("loops panel", function()
             Panel.open()
             local b = panel_buf()
             local expected = {
-                ["<CR>"] = "Return to this loop's session chat",
-                o = "Return to this loop's session chat",
+                ["<CR>"] = "Open the Loop Console on the selected loop",
+                o = "Open the selected loop's current/latest round (read-only)",
                 a = "Return to chat and type at the prompt's end",
                 i = "Return to chat and type at the prompt's end",
                 ["<Space>"] = "Pause / resume the loop under the cursor",
                 e = "Run the loop under the cursor once now",
                 n = "New loop (interactive form)",
-                p = "Preview loop details (read-only float)",
+                p = "Pause / resume the loop under the cursor",
                 x = "Stop the loop under the cursor (current round continues)",
                 R = "Refresh the list",
                 q = "Close the list",
@@ -900,17 +816,55 @@ describe("loops panel", function()
             end
         end)
 
-        it("<CR> and o close the panel and focus the session prompt", function()
-            loops_by_session[session] = { make_loop() }
-            for _, key in ipairs({ "<CR>", "o" }) do
-                Panel.open()
-                local before = #chat_calls
-                press(key)
-                assert.is_nil(panel_win(), key .. " closes the panel")
-                assert.equals(before + 1, #chat_calls)
-                assert.equals("focus_prompt", chat_calls[#chat_calls].name)
-                assert.equals(session.chat, chat_calls[#chat_calls].self)
-            end
+        it("<CR> opens the Loop Console on the selected loop and o opens its latest round read-only", function()
+            local saved_console = package.loaded["pi.ui.loop_console"]
+            local saved_viewer = package.loaded["pi.ui.subsession_viewer"]
+            local console_calls = {}
+            local round_calls = {}
+            package.loaded["pi.ui.loop_console"] = {
+                open = function(s, opts)
+                    console_calls[#console_calls + 1] = { session = s, opts = opts }
+                    return 1
+                end,
+            }
+            package.loaded["pi.ui.subsession_viewer"] = {
+                open_round = function(round, opts)
+                    round_calls[#round_calls + 1] = { round = round, opts = opts }
+                    return true
+                end,
+            }
+            local round = {
+                loop_id = "roundloop",
+                iteration = 2,
+                status = "completed",
+                round_session_id = "round-sess-2",
+                round_session_file = "/tmp/round-2.jsonl",
+                started_at = now - 10000,
+                ended_at = now - 5000,
+                headline = "done",
+            }
+            loops_by_session[session] = {
+                make_loop({ id = "roundloop", iterations = 2, rounds = { round } }),
+            }
+            Panel.open()
+            cursor_on_row(1)
+            press("<CR>")
+            assert.equals(1, #console_calls)
+            assert.equals(session, console_calls[1].session)
+            assert.same({ loop_id = "roundloop" }, console_calls[1].opts)
+            assert.is_not_nil(panel_win(), "<CR> keeps the panel open")
+            cursor_on_row(1)
+            press("o")
+            assert.equals(1, #round_calls)
+            local descriptor = round_calls[1].round
+            assert.equals("roundloop", descriptor.loop_id)
+            assert.equals(2, descriptor.iteration)
+            assert.equals("completed", descriptor.status)
+            assert.equals("round-sess-2", descriptor.session_id)
+            assert.equals("/tmp/round-2.jsonl", descriptor.session_file)
+            assert.equals(session.cwd, round_calls[1].opts.cwd)
+            package.loaded["pi.ui.loop_console"] = saved_console
+            package.loaded["pi.ui.subsession_viewer"] = saved_viewer
         end)
 
         it("a and i close the panel and focus the prompt at its end", function()
@@ -1035,357 +989,36 @@ describe("loops panel", function()
         end)
     end)
 
-    describe("preview and help floats", function()
-        it("p toggles a read-only preview with full prompt and metadata", function()
-            local loop = make_loop({
-                id = "prev0001",
-                prompt = "first prompt line\nsecond prompt line",
-                state = "paused",
-                interval_ms = 300000,
-                iterations = 2,
-                max_iterations = 5,
-                created_at = now - 600000,
-                expires_at = now + 3600000,
-                next_due_at = now + 90000,
-                last_started_at = now - 120000,
-                last_settled_at = now - 10000,
-                consecutive_failures = 3,
-                paused_reason = "3 consecutive failures",
-            })
-            loops_by_session[session] = { loop }
-            Panel.open()
-            cursor_on_row(1)
-            press("p")
-
-            local preview_win, preview_buf = find_win_by_ft("pi-loops-preview")
-            assert.is_not_nil(preview_win)
-            assert.equals(preview_win, vim.api.nvim_get_current_win(), "preview float opens focused")
-            assert.is_false(vim.bo[preview_buf].modifiable)
-            local cfg = vim.api.nvim_win_get_config(preview_win)
-            local title = type(cfg.title) == "table" and cfg.title[1][1] or tostring(cfg.title)
-            assert.is_truthy(title:find("prev0001", 1, true))
-            assert.is_truthy(vim.wo[preview_win].winhighlight:find("PiLoopsListFloatTitle", 1, true))
-
-            local lines = vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false)
-            local text = table.concat(lines, "\n")
-            assert.is_truthy(text:find("first prompt line", 1, true))
-            assert.is_truthy(text:find("second prompt line", 1, true), "full prompt keeps all lines")
-            assert.is_truthy(text:find("id: prev0001", 1, true))
-            assert.is_truthy(text:find("state: paused", 1, true))
-            assert.is_truthy(text:find("context: reuse", 1, true))
-            assert.is_truthy(text:find("source: literal", 1, true))
-            assert.is_nil(text:find("prompt path:", 1, true))
-            assert.is_nil(text:find("prompt truncated:", 1, true))
-            assert.is_truthy(text:find("interval: 5m", 1, true))
-            assert.is_truthy(text:find("iterations: 2/5", 1, true))
-            assert.is_truthy(text:find("created:", 1, true))
-            assert.is_truthy(text:find("expires: in 1h", 1, true))
-            assert.is_truthy(text:find("next due: in 1m 30s", 1, true))
-            assert.is_truthy(text:find("last started: 2m ago", 1, true))
-            assert.is_truthy(text:find("last settled: 10s ago", 1, true))
-            assert.is_truthy(text:find("consecutive failures: 3", 1, true))
-            assert.is_truthy(text:find("paused reason: 3 consecutive failures", 1, true))
-            assert.is_nil(text:find("until:", 1, true))
-
-            local preview_ns = vim.api.nvim_create_namespace("pi-loops-preview")
-            local meta_count = 0
-            for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(preview_buf, preview_ns, 0, -1, { details = true })) do
-                if mark[4] and mark[4].hl_group == "PiLoopsPreviewMeta" then
-                    meta_count = meta_count + 1
-                end
-            end
-            assert.are.equal(13, meta_count)
-
-            -- p inside the preview closes the float and restores focus to the list.
-            press("p")
-            assert.is_nil(find_win_by_ft("pi-loops-preview"))
-            assert.is_true(vim.api.nvim_win_is_valid(panel_win()))
-            assert.equals(panel_win(), vim.api.nvim_get_current_win())
-
-            -- Reopen; q inside the preview also closes only the float.
-            press("p")
-            assert.is_not_nil(find_win_by_ft("pi-loops-preview"))
-            press("q")
-            assert.is_nil(find_win_by_ft("pi-loops-preview"))
-            assert.is_not_nil(panel_win(), "q in the preview does not close the panel")
-        end)
-
-        it("p shows the until marker in preview metadata only when non-empty", function()
+    describe("help and compact panel interactions", function()
+        it("p pauses/resumes only the selected loop and never opens a preview float", function()
             loops_by_session[session] = {
-                make_loop({ id = "until001", prompt = "poll the deploy", until_marker = "DEPLOY_OK" }),
+                make_loop({ id = "first001", state = "waiting", prompt = "first task" }),
+                make_loop({ id = "second02", state = "waiting", prompt = "second task" }),
             }
             Panel.open()
-            cursor_on_row(1)
+            cursor_on_row(2)
             press("p")
+            assert.equals(1, #api_calls)
+            assert.equals("pause", api_calls[1].name)
+            assert.equals(session, api_calls[1].session)
+            assert.equals("second02", api_calls[1].id)
+            assert.equals("waiting", loops_by_session[session][1].state, "unselected loop is untouched")
+            assert.equals("paused", loops_by_session[session][2].state)
+            assert.is_nil(find_win_by_ft("pi-loops-preview"), "p is not a preview key")
+            assert.is_true(vim.api.nvim_win_is_valid(panel_win()))
+            assert.is_true(vim.wait(1000, function()
+                return panel_text():find("paused", 1, true) ~= nil
+            end, 5))
 
-            local preview_win, preview_buf = find_win_by_ft("pi-loops-preview")
-            assert.is_not_nil(preview_win)
-            local lines = vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false)
-            local text = table.concat(lines, "\n")
-            assert.is_truthy(text:find("until: DEPLOY_OK", 1, true))
-
-            local until_lnum
-            for i, line in ipairs(lines) do
-                if line == "until: DEPLOY_OK" then
-                    until_lnum = i
-                    break
-                end
-            end
-            assert.is_not_nil(until_lnum, "until marker metadata line missing")
-            local preview_ns = vim.api.nvim_create_namespace("pi-loops-preview")
-            local marks = vim.api.nvim_buf_get_extmarks(
-                preview_buf,
-                preview_ns,
-                { until_lnum - 1, 0 },
-                { until_lnum - 1, -1 },
-                { details = true }
-            )
-            assert.is_true(#marks >= 1)
-            assert.are.equal("PiLoopsPreviewMeta", marks[1][4].hl_group)
+            cursor_on_row(2)
             press("p")
+            assert.equals(2, #api_calls)
+            assert.equals("resume", api_calls[2].name)
+            assert.equals("second02", api_calls[2].id)
             assert.is_nil(find_win_by_ft("pi-loops-preview"))
-
-            loops_by_session[session] = { make_loop({ id = "until002", prompt = "poll", until_marker = "" }) }
-            Panel._render()
-            cursor_on_row(1)
-            press("p")
-            local _, empty_buf = find_win_by_ft("pi-loops-preview")
-            local empty_text = table.concat(vim.api.nvim_buf_get_lines(empty_buf, 0, -1, false), "\n")
-            assert.is_nil(empty_text:find("until:", 1, true))
-            press("p")
         end)
 
-        it("shows preview source, prompt path and truncation metadata", function()
-            local function preview_text(fields)
-                loops_by_session[session] = {
-                    make_loop(vim.tbl_extend("force", { id = "src00001", prompt = "source prompt" }, fields or {})),
-                }
-                if panel_win() == nil then
-                    Panel.open()
-                else
-                    Panel._render()
-                end
-                cursor_on_row(1)
-                press("p")
-                local _, preview_buf = find_win_by_ft("pi-loops-preview")
-                assert.is_not_nil(preview_buf)
-                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-                press("p")
-                assert.is_nil(find_win_by_ft("pi-loops-preview"))
-                return text
-            end
-
-            local legacy = preview_text({})
-            assert.is_truthy(legacy:find("source: literal", 1, true))
-            assert.is_nil(legacy:find("prompt path:", 1, true))
-            assert.is_nil(legacy:find("prompt truncated:", 1, true))
-
-            local literal = preview_text({ prompt_source = "literal" })
-            assert.is_truthy(literal:find("source: literal", 1, true))
-            assert.is_nil(literal:find("prompt path:", 1, true))
-
-            local project = preview_text({
-                prompt_source = "project",
-                prompt_path = ".pi/loop.md",
-                prompt_truncated = true,
-            })
-            assert.is_truthy(project:find("source: project", 1, true))
-            assert.is_truthy(project:find("prompt path: .pi/loop.md", 1, true))
-            assert.is_truthy(project:find("prompt truncated: yes", 1, true))
-
-            local user = preview_text({
-                prompt_source = "user",
-                prompt_path = "/agent/loop.md",
-                prompt_truncated = false,
-            })
-            assert.is_truthy(user:find("source: user", 1, true))
-            assert.is_truthy(user:find("prompt path: /agent/loop.md", 1, true))
-            assert.is_nil(user:find("prompt truncated:", 1, true))
-
-            local builtin = preview_text({ prompt_source = "builtin", prompt_path = "" })
-            assert.is_truthy(builtin:find("source: builtin", 1, true))
-            assert.is_nil(builtin:find("prompt path:", 1, true))
-        end)
-
-        it("shows self-paced metadata in preview only when present", function()
-            local function preview_text(fields)
-                loops_by_session[session] = {
-                    make_loop(vim.tbl_extend("force", { id = "prevpace", prompt = "paced prompt" }, fields or {})),
-                }
-                if panel_win() == nil then
-                    Panel.open()
-                else
-                    Panel._render()
-                end
-                cursor_on_row(1)
-                press("p")
-                local _, preview_buf = find_win_by_ft("pi-loops-preview")
-                assert.is_not_nil(preview_buf)
-                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-                press("p")
-                assert.is_nil(find_win_by_ft("pi-loops-preview"))
-                return text
-            end
-
-            local legacy = preview_text({})
-            assert.is_nil(legacy:find("pace:", 1, true))
-            assert.is_nil(legacy:find("last delay:", 1, true))
-            assert.is_nil(legacy:find("delay source:", 1, true))
-            assert.is_nil(legacy:find("last paced:", 1, true))
-            assert.is_nil(legacy:find("delay reason:", 1, true))
-
-            local paced = preview_text({
-                self_paced = true,
-                last_delay_ms = 180000,
-                last_delay_source = "marker",
-                last_paced_at = now - 45000,
-                last_delay_reason = "waiting for CI",
-            })
-            assert.is_truthy(paced:find("pace: auto", 1, true))
-            assert.is_truthy(paced:find("last delay: 3m", 1, true))
-            assert.is_truthy(paced:find("delay source: marker", 1, true))
-            assert.is_truthy(paced:find("last paced: 45s ago", 1, true))
-            assert.is_truthy(paced:find("delay reason: waiting for CI", 1, true))
-
-            local fallback = preview_text({
-                self_paced = true,
-                last_delay_ms = 600000,
-                last_delay_source = "\27[31mfallback\27[0m",
-                last_paced_at = now - 120000,
-                last_delay_reason = "\27[32mmissing marker\nmove on\27[0m",
-            })
-            assert.is_truthy(fallback:find("delay source: fallback", 1, true))
-            assert.is_truthy(fallback:find("last paced: 2m ago", 1, true))
-            assert.is_truthy(fallback:find("delay reason: missing marker move on", 1, true))
-            assert.is_nil(fallback:find("\27", 1, true))
-        end)
-
-        it("shows context and round metadata in preview", function()
-            local function preview_text(fields)
-                loops_by_session[session] = {
-                    make_loop(vim.tbl_extend("force", { id = "prevctx1", prompt = "context prompt" }, fields or {})),
-                }
-                if panel_win() == nil then
-                    Panel.open()
-                else
-                    Panel._render()
-                end
-                cursor_on_row(1)
-                press("p")
-                local _, preview_buf = find_win_by_ft("pi-loops-preview")
-                assert.is_not_nil(preview_buf)
-                local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-                press("p")
-                assert.is_nil(find_win_by_ft("pi-loops-preview"))
-                return text
-            end
-
-            local legacy = preview_text({})
-            assert.is_truthy(legacy:find("context: reuse", 1, true))
-            assert.is_nil(legacy:find("round status:", 1, true))
-            assert.is_nil(legacy:find("round session:", 1, true))
-            assert.is_nil(legacy:find("round file:", 1, true))
-
-            local reuse = preview_text({ context = "reuse", round_status = "completed" })
-            assert.is_truthy(reuse:find("context: reuse", 1, true))
-            assert.is_truthy(reuse:find("round status: completed", 1, true))
-
-            local fresh = preview_text({
-                context = "fresh",
-                round_status = "running",
-                round_session_id = "roundid1234567890",
-                round_session_file = "/tmp/sessions/round.jsonl",
-            })
-            assert.is_truthy(fresh:find("context: fresh", 1, true))
-            assert.is_truthy(fresh:find("round status: running", 1, true))
-            assert.is_truthy(fresh:find("round session: roundid1234567890", 1, true))
-            assert.is_truthy(fresh:find("round file: /tmp/sessions/round.jsonl", 1, true))
-
-            local dirty = preview_text({
-                context = "fresh",
-                round_status = "\27[31mfailed\27[0m",
-                round_session_id = "\27[32mroundid2\27[0m",
-                round_session_file = "\27[33m/tmp/a\nb.jsonl\27[0m",
-            })
-            assert.is_truthy(dirty:find("round status: failed", 1, true))
-            assert.is_truthy(dirty:find("round session: roundid2", 1, true))
-            assert.is_truthy(dirty:find("round file: /tmp/a b.jsonl", 1, true))
-            assert.is_nil(dirty:find("\27", 1, true))
-        end)
-
-        it("previews cron/tz and an absolute UTC next wall without interval metadata", function()
-            local loop = make_loop({
-                id = "cronprev",
-                prompt = "weekday check",
-                cron = "0 9 * * 1-5",
-                tz = "Asia/Shanghai",
-                next_due_at = now + 60000,
-                next_wall_ms = 1767225600000,
-            })
-            loop.interval_ms = nil
-            loops_by_session[session] = { loop }
-            Panel.open()
-            cursor_on_row(1)
-            press("p")
-
-            local preview_win, preview_buf = find_win_by_ft("pi-loops-preview")
-            assert.is_not_nil(preview_win)
-            local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-            assert.is_truthy(text:find("cron: 0 9 * * 1-5", 1, true))
-            assert.is_truthy(text:find("tz: Asia/Shanghai", 1, true))
-            assert.is_nil(text:find("interval:", 1, true))
-            assert.is_truthy(text:find("next due: in 1m", 1, true))
-            assert.is_truthy(text:find("next wall: 2026-01-01 00:00:00 UTC", 1, true))
-            press("p")
-
-            local local_cron = make_loop({
-                id = "cronloc1",
-                prompt = "local cron",
-                cron = "*/5 * * * *",
-                next_due_at = now + 60000,
-                next_wall_ms = 1700000000000,
-            })
-            local_cron.interval_ms = nil
-            loops_by_session[session] = { local_cron }
-            Panel._render()
-            cursor_on_row(1)
-            press("p")
-            local _, local_buf = find_win_by_ft("pi-loops-preview")
-            local local_text = table.concat(vim.api.nvim_buf_get_lines(local_buf, 0, -1, false), "\n")
-            assert.is_truthy(local_text:find("cron: */5 * * * *", 1, true))
-            assert.is_nil(local_text:find("tz:", 1, true))
-            assert.is_nil(local_text:find("interval:", 1, true))
-            assert.is_truthy(local_text:find("next wall: 2023-11-14 22:13:20 UTC", 1, true))
-            press("p")
-        end)
-
-        it("keeps interval preview metadata unchanged and tolerates a missing interval_ms", function()
-            local interval = make_loop({ id = "prevint1", prompt = "interval", interval_ms = 300000 })
-            loops_by_session[session] = { interval }
-            Panel.open()
-            cursor_on_row(1)
-            press("p")
-            local _, preview_buf = find_win_by_ft("pi-loops-preview")
-            local text = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-            assert.is_truthy(text:find("interval: 5m", 1, true))
-            assert.is_nil(text:find("cron:", 1, true))
-            assert.is_nil(text:find("tz:", 1, true))
-            assert.is_nil(text:find("next wall:", 1, true))
-            press("p")
-
-            local missing = make_loop({ id = "prevnil1", prompt = "missing interval" })
-            missing.interval_ms = nil
-            loops_by_session[session] = { missing }
-            Panel._render()
-            cursor_on_row(1)
-            press("p")
-            local _, missing_buf = find_win_by_ft("pi-loops-preview")
-            local missing_text = table.concat(vim.api.nvim_buf_get_lines(missing_buf, 0, -1, false), "\n")
-            assert.is_truthy(missing_text:find("interval: 0s", 1, true))
-            press("p")
-        end)
-
-        it("renders, previews and formats snapshots without filesystem I/O", function()
+        it("renders from the Loop.views projection without filesystem I/O", function()
             local uv_mod = vim.uv or vim.loop
             local names = { "fs_stat", "fs_lstat", "fs_read", "fs_open", "fs_access", "fs_readdir", "fs_scandir" }
             local originals, calls = {}, {}
@@ -1402,25 +1035,24 @@ describe("loops panel", function()
             local ok, err = pcall(function()
                 local loop = make_loop({
                     id = "snap0001",
-                    prompt = "snapshot prompt",
+                    prompt = "snapshot task\nwith extra details",
                     prompt_source = "project",
                     prompt_path = "/nonexistent/project/.pi/loop.md",
                     prompt_truncated = true,
+                    state = "waiting",
+                    next_due_at = now + 300000,
                 })
-                local line = Panel.format_line({ loop = loop }, 0, 120, now)
-                assert.is_truthy(line:find("source=project", 1, true))
+                local view = LoopView.build({ live = true, loop = loop, rounds = {} }, { now = now })
+                local line = Panel.format_line(view, 0, 120, now)
+                assert.is_truthy(line:find("snapshot task", 1, true))
                 loops_by_session[session] = { loop }
                 Panel.open()
-                assert.is_truthy(panel_text():find("snapshot prompt", 1, true))
-                assert.is_truthy(panel_text():find("source=project", 1, true))
-                cursor_on_row(1)
-                press("p")
-                local _, preview_buf = find_win_by_ft("pi-loops-preview")
-                assert.is_not_nil(preview_buf)
-                local preview = table.concat(vim.api.nvim_buf_get_lines(preview_buf, 0, -1, false), "\n")
-                assert.is_truthy(preview:find("snapshot prompt", 1, true))
-                assert.is_truthy(preview:find("prompt path: /nonexistent/project/.pi/loop.md", 1, true))
-                assert.is_truthy(preview:find("prompt truncated: yes", 1, true))
+                assert.is_truthy(panel_text():find("snapshot task", 1, true))
+                assert.is_truthy(panel_text():find("next in 5m", 1, true))
+                assert.is_nil(panel_text():find("with extra details", 1, true))
+                press("R")
+                press("?")
+                press("?")
                 press("p")
             end)
             for _, name in ipairs(names) do
@@ -1428,11 +1060,16 @@ describe("loops panel", function()
             end
             assert.is_true(ok, tostring(err))
             assert.equals(0, #calls, "panel must not perform filesystem I/O")
+            assert.is_true(views_calls >= 1, "panel renders through Loop.views")
+            assert.equals(0, list_calls, "panel render does not call Loop.list")
         end)
 
         it("? toggles the help overlay listing the exact approved lines", function()
             Panel.open()
             assert.same(EXPECTED_HELP, Panel._help_entries())
+            for _, entry in ipairs(EXPECTED_HELP) do
+                assert.is_nil(entry[2]:lower():find("preview", 1, true), "help has no preview entry")
+            end
             press("?")
             local help_win, help_buf = find_win_by_ft("pi-dialog")
             assert.is_not_nil(help_win)
@@ -1442,6 +1079,7 @@ describe("loops panel", function()
                 assert.is_truthy(text:find(entry[1], 1, true), "help lists key " .. entry[1])
                 assert.is_truthy(text:find(entry[2], 1, true), "help lists desc " .. entry[2])
             end
+            assert.is_nil(text:lower():find("preview", 1, true), "help no longer mentions preview")
             press("?")
             assert.is_nil(find_win_by_ft("pi-dialog"))
         end)
@@ -1633,7 +1271,7 @@ describe("loops panel", function()
             assert.is_truthy(panel_text():find("tab B prompt", 1, true))
             assert.is_nil(panel_text():find("tab A prompt", 1, true))
             assert.equals(1, #Panel._rows(tab_b))
-            assert.equals("tabb0001", Panel._rows(tab_b)[1].loop.id)
+            assert.equals("tabb0001", Panel._rows(tab_b)[1].view.loop_id)
 
             -- A change in background tab A must not overwrite shared buffer tab B.
             loops_by_session[session] = { make_loop({ id = "taba0002", prompt = "tab A updated" }) }
@@ -1643,7 +1281,7 @@ describe("loops panel", function()
             end)
             assert.is_truthy(panel_text():find("tab B prompt", 1, true))
             assert.is_nil(panel_text():find("tab A updated", 1, true))
-            assert.equals("taba0001", Panel._rows(tab_a)[1].loop.id, "background rows wait for TabEnter")
+            assert.equals("taba0001", Panel._rows(tab_a)[1].view.loop_id, "background rows wait for TabEnter")
 
             -- Switching back refreshes the shared buffer from tab A's session.
             vim.api.nvim_set_current_tabpage(tab_a)
@@ -1651,7 +1289,7 @@ describe("loops panel", function()
                 return panel_text():find("tab A updated", 1, true) ~= nil
             end, 10))
             assert.is_nil(panel_text():find("tab B prompt", 1, true))
-            assert.equals("taba0002", Panel._rows(tab_a)[1].loop.id)
+            assert.equals("taba0002", Panel._rows(tab_a)[1].view.loop_id)
 
             -- Tab B's panel actions target tab B's session and loop.
             vim.api.nvim_set_current_tabpage(tab_b)
@@ -1666,7 +1304,7 @@ describe("loops panel", function()
             assert.equals("tabb0001", api_calls[1].id)
         end)
 
-        it("refreshes the current tab on TabEnter/VimResized and truncates to window width", function()
+        it("refreshes the current tab on TabEnter/VimResized and refits rows to window width", function()
             loops_by_session[session] = { make_loop({ id = "evt00001", prompt = "before event" }) }
             Panel.open()
             assert.is_truthy(panel_text():find("before event", 1, true))
@@ -1674,7 +1312,8 @@ describe("loops panel", function()
             loops_by_session[session] = {
                 make_loop({
                     id = "evt00002",
-                    prompt = string.rep("宽字符", 30),
+                    title = string.rep("宽字符", 60),
+                    prompt = "wide title task",
                     state = "waiting",
                     next_due_at = now + 300000,
                 }),
@@ -1694,23 +1333,41 @@ describe("loops panel", function()
                 return original_get_width(w)
             end
             vim.api.nvim_exec_autocmds("VimResized", { group = "PiLoopsPanel" })
+            local wide_width = 0
             local wide_ok = vim.wait(2000, function()
                 local lines = panel_lines()
                 local row_line = lines[Panel._header_lines() + 1]
-                return row_line ~= nil and vim.fn.strdisplaywidth(row_line) > 90
+                if not row_line then
+                    return false
+                end
+                local width = vim.fn.strdisplaywidth(row_line) or 0
+                -- The default mock renders at 80 columns; wait for the 120-column redraw.
+                if width > 80 and width <= 120 and row_line:find("宽字符", 1, true) then
+                    wide_width = width
+                    return true
+                end
+                return false
             end, 10)
             mocked_width = 90
             vim.api.nvim_exec_autocmds("VimResized", { group = "PiLoopsPanel" })
+            local narrow_width = 0
             local narrow_ok = vim.wait(2000, function()
                 local lines = panel_lines()
                 local row_line = lines[Panel._header_lines() + 1]
-                return row_line ~= nil
-                    and vim.fn.strdisplaywidth(row_line) <= 90
-                    and row_line:find("…", 1, true) ~= nil
+                if not row_line then
+                    return false
+                end
+                local width = vim.fn.strdisplaywidth(row_line) or 0
+                if width <= 90 and width < wide_width and row_line:find("…", 1, true) then
+                    narrow_width = width
+                    return true
+                end
+                return false
             end, 10)
             vim.api.nvim_win_get_width = original_get_width
-            assert.is_true(wide_ok)
-            assert.is_true(narrow_ok)
+            assert.is_true(wide_ok, "wide window renders a row within 120 columns")
+            assert.is_true(narrow_ok, "narrow window truncates the row to 90 columns")
+            assert.is_true(narrow_width < wide_width, "narrow re-render shortens the row")
         end)
 
         it("fits every header and row line within a 60-column window", function()
@@ -1737,8 +1394,11 @@ describe("loops panel", function()
                 )
             end
             local row = lines[Panel._header_lines() + 1]
-            assert.is_truthy(row:find("narrow01", 1, true))
-            assert.is_truthy(row:find("…", 1, true))
+            assert.is_truthy(row:find("running", 1, true), row)
+            assert.is_truthy(row:find("R2/5", 1, true), row)
+            assert.is_truthy(row:find("…", 1, true), row)
+            assert.is_nil(row:find("narrow01", 1, true), "rows never show the raw loop id")
+            assert.equals("narrow01", Panel._rows()[1].view.loop_id)
         end)
 
         it("falls back to a compact status/countdown row in a 16-column window", function()
@@ -1761,12 +1421,14 @@ describe("loops panel", function()
                 )
             end
             local row = lines[Panel._header_lines() + 1]
-            assert.is_truthy(row:find("next in 5m", 1, true), row)
+            assert.is_truthy(row:find("waiting", 1, true), row)
+            assert.is_truthy(row:find("…", 1, true), row)
             assert.is_nil(row:find("tiny0001", 1, true), "compact fallback drops the id")
+            assert.is_nil(row:find("check deploy", 1, true), "compact fallback drops the task title")
 
             local function compact(fields, tick)
-                local loop = make_loop(fields)
-                local line, chunks = Panel.format_line({ loop = loop }, tick or 0, 16, now)
+                local view = make_view(make_loop(fields))
+                local line, chunks = Panel.format_line(view, tick or 0, 16, now)
                 assert.is_true(vim.fn.strdisplaywidth("  " .. line) <= 16, line)
                 assert.is_true(#chunks >= 2)
                 for _, chunk in ipairs(chunks) do
@@ -1774,11 +1436,11 @@ describe("loops panel", function()
                     assert.is_true(chunk[2] >= chunk[1])
                     assert.is_true(chunk[2] <= #line)
                 end
-                assert.are.equal(Panel.dot_hl({ loop = loop }), chunks[#chunks][3])
+                assert.are.equal(Panel.dot_hl(view), chunks[#chunks][3])
                 return line
             end
-            assert.are.equal("○ next in 5m", compact({ state = "waiting", next_due_at = now + 300000 }))
-            assert.are.equal("○ due now", compact({ state = "waiting", next_due_at = now }))
+            assert.are.equal("○ waiting nex…", compact({ state = "waiting", next_due_at = now + 300000 }))
+            assert.are.equal("○ waiting due…", compact({ state = "waiting", next_due_at = now }))
             assert.are.equal(
                 "● ⠋ running 5s",
                 compact({ state = "running", last_started_at = now - 5000, next_due_at = nil }, 0)
@@ -1922,14 +1584,13 @@ describe("loops panel", function()
     end)
 
     describe("_reset and hooks", function()
-        it("_reset closes help, preview, list window, timer and sidebar claim", function()
+        it("_reset closes help, list window, timer and sidebar claim", function()
             Config.options.loop.panel.width = 60
             loops_by_session[session] = { make_loop({ state = "running", last_started_at = now, next_due_at = nil }) }
             Panel.open()
             press("?")
             assert.is_not_nil(find_win_by_ft("pi-dialog"))
-            press("p")
-            assert.is_not_nil(find_win_by_ft("pi-loops-preview"))
+            assert.is_nil(find_win_by_ft("pi-loops-preview"))
             assert.is_true(Panel._timer_active())
 
             Panel._reset()

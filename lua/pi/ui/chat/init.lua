@@ -703,6 +703,16 @@ function Chat:_set_keymaps()
         require("pi.subsessions").switch_to_parent(function() end)
     end, { buffer = hbuf, desc = "π: return to parent session" })
 
+    vim.keymap.set("n", "gL", function()
+        self:open_loop_console_at_cursor()
+    end, { buffer = hbuf, desc = "Open Loop Console" })
+
+    -- <CR> is free in the read-only history buffer: toggle the loop task card
+    -- under the cursor (expand lists every round). Off a card it is a no-op.
+    vim.keymap.set("n", "<CR>", function()
+        self:toggle_loop_card_at_cursor()
+    end, { buffer = hbuf, desc = "π: toggle loop card under cursor" })
+
     vim.keymap.set("n", "dd", function()
         self:delete_pending_at_cursor()
     end, { buffer = hbuf, desc = "π: delete queued message under cursor" })
@@ -2688,6 +2698,97 @@ end
 ---@param opts? pi.ChatErrorOpts
 function Chat:on_error(error_message, opts)
     self._history:on_error(error_message, opts)
+end
+
+--- Projected view for one loop event, or nil when the session or loop is
+--- unknown (the history then falls back to the plain event line). Built from
+--- the live snapshot plus the ledger — never from the event's own text, so
+--- durations and round outcomes refresh as the ledger records them.
+---@param event table
+---@return pi.LoopView?
+function Chat:_loop_view_for(event)
+    local loop_id = type(event) == "table" and type(event.loop_id) == "string" and event.loop_id or nil
+    if not loop_id or loop_id == "" then
+        return nil
+    end
+    local ok_sessions, Sessions = pcall(require, "pi.sessions.manager")
+    if not ok_sessions or type(Sessions.get_for_tab) ~= "function" then
+        return nil
+    end
+    local ok_session, session = pcall(Sessions.get_for_tab, self._tab)
+    if not ok_session or type(session) ~= "table" then
+        return nil
+    end
+    local ok_loop, Loop = pcall(require, "pi.loop")
+    if not ok_loop or type(Loop.view) ~= "function" then
+        return nil
+    end
+    local ok_view, view = pcall(Loop.view, session, loop_id)
+    if ok_view and type(view) == "table" then
+        return view
+    end
+    return nil
+end
+
+---@param event table
+function Chat:add_loop_event(event)
+    self._history:add_loop_event(event, { view = self:_loop_view_for(event) })
+end
+
+--- Loop card under the cursor (history buffer), or nil when the cursor is
+--- not on a card. A card's rows all resolve to its loop id, so `gL` and
+--- `<CR>` work from anywhere inside the card.
+---@param win? integer
+---@return string?
+function Chat:loop_card_loop_id_at_cursor(win)
+    win = win or (self._history and self._history._win)
+    if not win or not vim.api.nvim_win_is_valid(win) then
+        win = vim.api.nvim_get_current_win()
+    end
+    if not win or not vim.api.nvim_win_is_valid(win) then
+        return nil
+    end
+    local ok_buf, buf = pcall(vim.api.nvim_win_get_buf, win)
+    if not ok_buf or buf ~= self._history:buf() then
+        return nil
+    end
+    local ok_c, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    if not ok_c or type(cursor) ~= "table" then
+        return nil
+    end
+    return self._history:loop_card_loop_id_at(cursor[1] - 1)
+end
+
+--- Open the Loop Console; when the cursor is on a loop card, forward that
+--- card's loop id so the console locates the same loop.
+function Chat:open_loop_console_at_cursor()
+    local ok, console = pcall(require, "pi.ui.loop_console")
+    if not ok or type(console) ~= "table" or type(console.open) ~= "function" then
+        Notify.warn("Loop Console is not available")
+        return
+    end
+    local loop_id = self:loop_card_loop_id_at_cursor()
+    local opts = loop_id and { loop_id = loop_id } or nil
+    local ok_open, err = pcall(console.open, nil, opts)
+    if not ok_open then
+        Notify.warn("Failed to open Loop Console: " .. tostring(err))
+    end
+end
+
+--- Expand/collapse the loop card under the cursor in place. Refreshes the
+--- card from the current session's projection so toggling never shows stale
+--- round data.
+function Chat:toggle_loop_card_at_cursor()
+    local loop_id = self:loop_card_loop_id_at_cursor()
+    if not loop_id then
+        return false
+    end
+    local view = self:_loop_view_for({ loop_id = loop_id })
+    local ok, expanded = self._history:toggle_loop_card(loop_id, view)
+    if ok and expanded ~= nil then
+        return true
+    end
+    return false
 end
 
 --- Render one neutral notice line in the history (the compaction label as the

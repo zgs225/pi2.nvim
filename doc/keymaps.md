@@ -39,6 +39,7 @@ What π² does bind on its own:
 - Submission keys in the prompt buffer (`<CR>`, `<A-CR>`, `<S-CR>` — see [Usage → Prompt](usage.md#prompt)).
 - `<Esc>` / double-`<Esc>` abort gestures (see [Usage → Aborting](usage.md#aborting-with-double-esc)). The gesture covers a running compaction too, and a cancelled compaction is reported as a cancellation, not a failure.
 - `<C-p>` / `<C-n>` / `<Up>` / `<Down>` prompt-history recall (see [Usage → Prompt history](usage.md#prompt-history)).
+- `gL` in the **history buffer** opens the [Loop Console](#loop-console-piloop-console) on the loop whose card is under the cursor, or without a loop target off a card. `<CR>` in the history buffer toggles the loop task card under the cursor (expands it to list the ledger rounds, or collapses it); `<CR>` off a card is a no-op. Both are buffer-local to the history panel (`pi-chat-history`).
 - `<Tab>` in the **prompt buffer** (`pi-chat-prompt`) cycles the current model's thinking level, in both insert and normal mode. It is configured by `prompt.keys.cycle_thinking` (default `"<Tab>"`, accepts [key specs](#key-specs), and `false` disables it) — so by default inserting a literal `\t` in the prompt is intentionally no longer possible through `<Tab>`. When a completion popup (e.g. blink.cmp) is open, the completion engine can still use `<Tab>` to select candidates — π installs its mapping before `InsertEnter` and blink wraps it as a fallback; with the menu closed, `<Tab>` cycles the thinking level. In the history buffer `<Tab>` still expands/collapses the block under the cursor — the startup block, a compaction summary, a [grouped run](usage.md#grouped-assistant-rendering) of thinking/tool calls, a thinking block or a tool block — and outside π windows the key is unchanged. `gf` open-file-under-cursor (the file opens in its own tab, `:q` returns to the agent), `dd` delete-queued-message and `gy` copy-message in the history buffer.
 - `gy` on a message copies its **source** text (see [Usage → Copying messages](usage.md#copying-messages)); `[count]gy` copies that many consecutive messages, and in visual mode `gy` copies the selected range. `yy` is **not** remapped: it stays vim's yank (the line on screen, `[count]` lines), and [`:` `'<,'>PiCopy`](usage.md#copying-messages) does the source-text copy for a range from the command line. The key is configurable through `copy.key` (`gy` by default, see [Configuration](configuration.md)).
 - `[[` / `]]` turn navigation in the history buffer and in the prompt buffer (normal mode): previous / next turn, count-aware (`3]]`), and `]]` past the last turn returns to the live bottom and resumes following (see [Usage → Turn navigation](usage.md#turn-navigation)).
@@ -52,8 +53,10 @@ What π² does bind on its own:
 - The [background tasks](#background-tasks-panel-pitasks) panel keys inside the list.
 - The [compactions timeline](#compactions-panel-picompactions) keys inside the list.
 - The [Loops panel](#loops-panel-piloop) keys inside the list.
+- The [Loop Console](#loop-console-piloop-console) keys inside the console float.
 - The [Goal panel](#goal-panel-pigoal) keys inside the list, and the [Goal form](#goal-form-goal-edit-pigoal-edit) keys inside the form.
 - The [Loop builder](#loop-builder-loop-piloop-form) keys inside the form.
+- The [sub-session viewer](#sub-session-viewer) keys inside the read-only float (loop-round transcripts are read-only: `<CR>` only notifies and never promotes or rebinds the tab).
 
 ## Background tasks panel (`:PiTasks`)
 
@@ -89,22 +92,41 @@ The output and preview buffers are read-only (`pi-task-output` filetype) and car
 
 ## Loops panel (`:PiLoop`)
 
-`:PiLoop` with no arguments toggles the Loops panel for the current tab's session (see [Usage → The Loops panel](usage.md#the-loops-panel)). All mappings are **buffer-local** on the shared list buffer (filetype `pi-loops`):
+`:PiLoop` with no arguments toggles the compact live **Loops** panel for the current tab's session (see [Usage → The Loops panel](usage.md#the-loops-panel)). All mappings are **buffer-local** on the shared list buffer (filetype `pi-loops`, normal mode only):
 
 | Key | Action |
 | --- | --- |
-| `<CR>`, `o` | Return to this loop's session chat |
-| `a`, `i` | Return to chat and type at the prompt's end |
-| `<Space>` | Pause / resume the loop under the cursor |
+| `<CR>` | Open the [Loop Console](#loop-console-piloop-console) on the loop under the cursor |
+| `o` | Open the loop's current/latest round in the read-only sub-session viewer (`[r` / `]r` then page to its older/newer rounds) |
+| `a`, `i` | Close the panel, return to chat and type at the prompt's end |
+| `<Space>`, `p` | Pause / resume the loop under the cursor |
 | `e` | Run the loop under the cursor once now |
-| `n` | New loop (interactive form) |
-| `p` | Preview loop details (read-only float; `p` or `q` closes it) |
+| `n` | New loop (interactive Loop Builder form) |
 | `x` | Stop the loop under the cursor (confirms first; the current round continues) |
 | `R` | Refresh the list |
 | `q` | Close the panel |
-| `?` | Toggle the help overlay |
+| `?` | Toggle the help overlay listing these keys |
 
-The read-only preview float (filetype `pi-loops-preview`) carries buffer-local `p` and `q` mappings that close it.
+The current panel has no preview float: full task detail, the prompt and rounds live in the Loop Console (`:PiLoop console`).
+
+## Loop Console (`:PiLoop console`)
+
+`:PiLoop console` (or `<CR>` in the Loops panel, `gL` on a history loop card, `<CR>` on a loop row in `:PiSessions`) toggles the **Loop Console** task center, a centered float (filetype `pi-loop-console`) in normal mode only. All mappings are **buffer-local**:
+
+| Key | Action |
+| --- | --- |
+| `q`, `<Esc>` | Close the console; in narrow detail view return to the task list instead |
+| `<BS>` | In narrow detail view, return to the task list |
+| `<CR>` | List (wide layout: the left column): select the task and move the cursor onto its first round row in the detail — the round list is where the next `j`/`k` picks. Never opens a preview. Narrow layout: the same, after drilling into the detail. Detail / round row: open that round in the read-only sub-session viewer |
+| `o` | Open the selected round (current/latest when none is selected) read-only |
+| `p` | Pause / resume the selected loop |
+| `e` | Run the selected loop once now |
+| `x` | Stop the selected loop (asks for confirmation; the current round continues) |
+| `n` | New loop (interactive Loop Builder form) |
+| `R` | Refresh the console from the current projection |
+| `?`, `g?` | Toggle the help overlay |
+
+The cursor selects the task (and the round row on a detail pane); group headings are skipped so one `j`/`k` moves between tasks. In a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. `<CR>` on a task in the left column walks INTO the detail — it selects the task and drops the cursor on its first round row (the running round when there is one, else the newest) without opening anything, and tells you when that loop has no recorded rounds; `<CR>` on a round row opens it read-only, same as `o`. The selected task's highlight stays within the left list column and never tints the detail pane. Opening a round is read-only: it never revives or spawns a session.
 
 ## Goal panel (`:PiGoal`)
 
@@ -149,6 +171,21 @@ mode only:
 | `<CR>` | Edit the selected text field, open the select dialog for a choice field, or submit on the **Start loop** row |
 | `s` | Submit the form and start the loop |
 | `q`, `<Esc>` | Cancel and close the form with no side effects |
+
+## Sub-session viewer
+
+The read-only sub-session viewer float (`p` on a `:PiSessions` row, `o` in the Loops panel, `o`/`<CR>` in the Loop Console, or `:PiSubView`) binds its keys **buffer-local** in normal mode on the viewer's history buffer:
+
+| Key | Action |
+| --- | --- |
+| `q`, `<Esc>` | Close the viewer |
+| `<CR>` | On a sub-agent child: promote that child into the tab's chat. On a parent/tab row: jump to its tab's chat. On a loop-round transcript (read-only): notify only — never close, promote, revive or rebind the tab |
+| `[r` / `]r` | Loop-round previews with more than one round: view the **older** / **newer** round in place (same float). Stops at either end instead of wrapping, and the title's left/right edges name the adjacent rounds (`‹ R1` … `R3 ›`) |
+| `<Tab>` | Toggle the block under the cursor (startup, compaction, run, thinking or tool block) |
+| `gf` | Open the file under the cursor |
+| `T` | Toggle the viewed session's todo list panel |
+
+`gp` in the history buffer returns from a sub-session view to its parent (see [Sessions → Sub-sessions](sessions.md#sub-sessions)).
 
 ## Ask float
 
@@ -207,7 +244,7 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-tasks` | The [background tasks](#background-tasks-panel-pitasks) panel (`:PiTasks`) |
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
 | `pi-loops` | The [Loops panel](#loops-panel-piloop) list (`:PiLoop`) |
-| `pi-loops-preview` | The read-only loop details preview float (`p` in the Loops panel) |
+| `pi-loop-console` | The [Loop Console](#loop-console-piloop-console) task center float (`:PiLoop console`) |
 | `pi-goal` | The [Goal panel](#goal-panel-pigoal) (`:PiGoal`) |
 | `pi-goal-form` | The [Goal form](#goal-form-goal-edit-pigoal-edit) float (`/goal edit`, `:PiGoal edit`, `e` in the Goal panel) |
 | `pi-loop-form` | The interactive [Loop builder](#loop-builder-loop-piloop-form) form float (bare `/loop`, `:PiLoop form`, `n` in the Loops panel) |

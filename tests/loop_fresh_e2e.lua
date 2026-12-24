@@ -370,19 +370,19 @@ local ok_body, err = pcall(function()
         string.format("triggers=%d unexpected=%d", title_triggers, #unexpected_parent_prompts)
     )
     check(
-        "parent history gained the UI-only started notice",
+        "parent history renders the loop task card",
         wait_until(function()
-            return history_compact():find(
-                ("Loop " .. id .. " round #1 started in fresh session round-child-1"):gsub("%s+", ""),
-                1,
-                true
-            ) ~= nil
+            local compact = history_compact()
+            return compact:find("freshroundsentineltask147", 1, true) ~= nil
+                and compact:find("running", 1, true) ~= nil
+                and compact:find("R1/2", 1, true) ~= nil
         end),
         history_flat()
     )
     check(
-        "parent history never rendered the loop task as a user message",
-        history_flat():find(task, 1, true) == nil,
+        "parent history uses a task card instead of flat lifecycle notices",
+        history_flat():find("round #1 started in fresh session", 1, true) == nil
+            and history_flat():find("round #1 started", 1, true) == nil,
         history_flat()
     )
 
@@ -435,9 +435,9 @@ local ok_body, err = pcall(function()
                 return false
             end
             for _, row in ipairs(Loops._rows(tab)) do
-                if row.loop and row.loop.id == id then
+                if row.view and row.view.loop_id == id then
                     panel_row = row
-                    return row.loop.round_status == "running" and row.loop.round_session_id == first.id
+                    return row.view.phase == "running" and row.view.iteration == 1
                 end
             end
             return false
@@ -445,62 +445,56 @@ local ok_body, err = pcall(function()
     )
     local panel_win = Loops.win(tab)
     local panel_width = panel_win and vim.api.nvim_win_get_width(panel_win) or 0
-    local formatted_real = panel_row and panel_width > 0 and Loops.format_line(panel_row, 0, panel_width, clock) or ""
+    local formatted_real = panel_row and panel_width > 0 and Loops.format_line(panel_row.view, 0, panel_width, clock)
+        or ""
     check(
-        "panel row keeps id and prompt at real panel width",
+        "panel row keeps title and progress at real panel width",
         panel_width >= 40
-            and formatted_real:find(id, 1, true) ~= nil
-            and formatted_real:find("fresh round", 1, true) ~= nil,
+            and formatted_real:find("fresh round", 1, true) ~= nil
+            and formatted_real:find("R1/2", 1, true) ~= nil
+            and vim.fn.strdisplaywidth("  " .. formatted_real) <= panel_width,
         ("width=%d line=%s"):format(panel_width, formatted_real)
     )
     local rendered_real = ""
     if panel_win then
         local panel_buf = vim.api.nvim_win_get_buf(panel_win)
-        local row_index
-        for i, row in ipairs(Loops._rows(tab)) do
-            if row.loop and row.loop.id == id then
-                row_index = i
+        for _, line in ipairs(vim.api.nvim_buf_get_lines(panel_buf, 0, -1, false)) do
+            if line:find("fresh round", 1, true) ~= nil then
+                rendered_real = line
                 break
             end
         end
-        if row_index then
-            local lnum = Loops._header_lines() + row_index - 1
-            rendered_real = vim.api.nvim_buf_get_lines(panel_buf, lnum, lnum + 1, false)[1] or ""
-        end
     end
     check(
-        "rendered panel row contains id and prompt at real width",
-        rendered_real:find(id, 1, true) ~= nil and rendered_real:find("fresh round", 1, true) ~= nil,
+        "rendered panel row shows the task title at real width",
+        rendered_real:find("fresh round", 1, true) ~= nil and vim.fn.strdisplaywidth(rendered_real) <= panel_width,
         ("width=%d line=%s"):format(panel_width, rendered_real)
     )
-    local formatted = panel_row and Loops.format_line(panel_row, 0, 160, clock) or ""
+    local formatted = panel_row and Loops.format_line(panel_row.view, 0, 160, clock) or ""
     check(
-        "panel row shows id, prompt and context=fresh/round/round_id at wide width",
-        formatted:find(id, 1, true) ~= nil
-            and formatted:find("fresh round", 1, true) ~= nil
-            and formatted:find("context=fresh", 1, true) ~= nil
-            and formatted:find("round=running", 1, true) ~= nil
-            and formatted:find("round_id=" .. first.id:sub(1, 8), 1, true) ~= nil,
+        "panel row shows title, running state and round at wide width",
+        formatted:find("fresh round", 1, true) ~= nil
+            and formatted:find("running", 1, true) ~= nil
+            and formatted:find("R1/2", 1, true) ~= nil,
         formatted
     )
     local prev_win = vim.api.nvim_get_current_win()
     if panel_win then
         vim.api.nvim_set_current_win(panel_win)
         vim.api.nvim_win_set_cursor(panel_win, { Loops._header_lines() + 1, 0 })
-        local key = vim.api.nvim_replace_termcodes("p", true, false, true)
+        local key = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
         vim.api.nvim_feedkeys(key, "x", false)
-        local preview_buf = find_win_buf("pi-loops-preview")
-        check("preview opens for the fresh loop", preview_buf ~= nil)
-        if preview_buf then
-            local preview_text = buffer_text(preview_buf)
+        local console_buf = find_win_buf("pi-loop-console")
+        check("Loop Console opens for the fresh loop", console_buf ~= nil)
+        if console_buf then
+            local console_text = buffer_text(console_buf)
             check(
-                "preview shows context, full round session and round file",
-                preview_text:find("context: fresh", 1, true) ~= nil
-                    and preview_text:find("round session: " .. first.id, 1, true) ~= nil
-                    and preview_text:find("round file: " .. first.file, 1, true) ~= nil,
-                preview_text
+                "Loop Console shows the task prompt and round state",
+                console_text:find("fresh round sentinel task 147", 1, true) ~= nil
+                    and console_text:find("fresh", 1, true) ~= nil,
+                console_text
             )
-            vim.api.nvim_feedkeys(key, "x", false)
+            pcall(require("pi.ui.loop_console").close)
         end
         if vim.api.nvim_win_is_valid(prev_win) then
             pcall(vim.api.nvim_set_current_win, prev_win)
@@ -528,11 +522,12 @@ local ok_body, err = pcall(function()
         "closed=" .. table.concat(closed_ids, ",")
     )
     check(
-        "round 1 UI-only completed notice appended",
+        "round 1 card updates in place with the completed result",
         wait_until(function()
             local compact = history_compact()
-            return compact:find(("Loop " .. id .. " round #1 completed"):gsub("%s+", ""), 1, true) ~= nil
-                and compact:find("ROUND_ONE_RESULT", 1, true) ~= nil
+            return compact:find("ROUND_ONE_RESULT", 1, true) ~= nil
+                and compact:find("finished", 1, true) ~= nil
+                and compact:find("waiting", 1, true) ~= nil
         end),
         history_flat()
     )

@@ -699,6 +699,43 @@ export function pickSiblingNames(
  * code-point clamp is the documented `title.max_chars` contract that must not
  * silently change meaning. The hard cut keeps one column for its own "…".
  */
+/**
+ * Deterministic fallback title for a fresh-context loop's parent session.
+ *
+ * The parent never completes a turn, so the bundled title extension's AI
+ * phases may never run (or may be disabled). A local fallback derived from the
+ * resolved loop prompt keeps the parent nameable and non-empty while AI naming
+ * (when enabled) still refines it afterwards. Mirrors `pi.loop_present`'s
+ * prompt-title extraction closely enough for a stable `Loop: …` label.
+ */
+export function loopFallbackTitle(prompt: string, maxWidth = 40): string {
+	let text = stripUserPreamble(prompt, 800);
+	const lines = text
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line !== "");
+	let line = lines.length > 0 ? lines[0] : "";
+	if (/^\/loop\b/i.test(line)) {
+		const tokens = line
+			.split(/\s+/)
+			.slice(1)
+			.filter(
+				(token) =>
+					!/^(?:start|status|list|stop|pause|resume|run)$/i.test(token) &&
+					!/^(?:\d+(?:\.\d+)?[smhd]|(?:cron|at|tz|max|for|until|pace|context|interval)=)/i.test(token),
+			);
+		line = tokens.join(" ");
+	}
+	line = line
+		.replace(/^[#>*\-\s]+/, "")
+		.replace(/[`*_~]/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (line === "") return "Fresh loop";
+	const width = Number.isFinite(maxWidth) && maxWidth > 0 ? Math.floor(maxWidth) : 40;
+	return truncateWidth(`Loop: ${line}`, Math.max(8, width));
+}
+
 export function finalizeTitle(raw: string, cfg: TitleConfig): string {
 	const parsed = parseTitleReply(raw);
 	if (parsed === null) return "";

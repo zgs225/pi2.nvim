@@ -58,6 +58,8 @@ local MANAGEMENT_COMMANDS = {
 
 ---@class pi.Loop
 ---@field id string 8-char lowercase hex, unique among active loops in a session
+---@field title? string Deterministic display title derived from the prompt
+---@field title_source? "prompt"|"user"|"auto" Where `title` came from
 ---@field prompt string
 ---@field prompt_source "literal"|"project"|"user"|"builtin"
 ---@field prompt_path? string
@@ -87,6 +89,13 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_delay_reason? string Reason reported with the last marker delay
 ---@field last_paced_at? integer Monotonic ms when the last self-paced delay was recorded
 ---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
+---@field workspace? string Project working directory the loop was started from
+
+---@class pi.LoopSummaryActiveRound
+---@field iteration integer
+---@field status string
+---@field started_at? integer Monotonic loop clock ms when the round started
+---@field title? string
 
 ---@class pi.LoopSummary
 ---@field total integer
@@ -94,9 +103,12 @@ local MANAGEMENT_COMMANDS = {
 ---@field running integer
 ---@field paused integer
 ---@field next_due_at? integer Earliest waiting due time
+---@field active_round? pi.LoopSummaryActiveRound Active fresh-context round, when one is running
 
 ---@class pi.LoopInternal
 ---@field id string
+---@field title? string
+---@field title_source? "prompt"|"user"|"auto"
 ---@field prompt string
 ---@field prompt_source "literal"|"project"|"user"|"builtin"
 ---@field prompt_path? string
@@ -125,6 +137,7 @@ local MANAGEMENT_COMMANDS = {
 ---@field last_delay_reason? string
 ---@field last_paced_at? integer
 ---@field last_delay_source? "marker"|"clamp"|"fallback"|"extra"
+---@field workspace? string Project working directory the loop was started from
 ---@field _self_paced_warn_source? "marker"|"clamp"|"fallback"
 ---@field _seq integer
 ---@field pending_extra boolean
@@ -134,6 +147,9 @@ local MANAGEMENT_COMMANDS = {
 
 ---@class pi.LoopActiveRun
 ---@field loop_id string
+---@field iteration? integer
+---@field title? string
+---@field started_at_wall? integer
 ---@field token integer
 ---@field kind "scheduled"|"extra"
 ---@field context "reuse"|"fresh"
@@ -310,6 +326,448 @@ local function get_subsessions()
         return Sub
     end
     return nil
+end
+
+--- Lazily loaded presentation helpers (`pi.loop_present`); never loaded at
+--- module load or from the setup path.
+---@return table?
+local function get_present()
+    local ok, Present = pcall(require, "pi.loop_present")
+    if ok and type(Present) == "table" then
+        return Present
+    end
+    return nil
+end
+
+--- Lazily loaded history journal (`pi.loop_history`).
+---@return table?
+local function get_history()
+    local ok, History = pcall(require, "pi.loop_history")
+    if ok and type(History) == "table" then
+        return History
+    end
+    return nil
+end
+
+--- Lazily loaded read-only loop projection (`pi.loop_view`); never loaded at
+--- module load or from the setup path.
+---@return table?
+local function get_view()
+    local ok, View = pcall(require, "pi.loop_view")
+    if ok and type(View) == "table" then
+        return View
+    end
+    return nil
+end
+
+--- Persistence enabled check from the loop store (read lazily).
+---@return boolean
+local function history_enabled()
+    local ok, Store = pcall(require, "pi.loop_store")
+    if not ok or type(Store) ~= "table" then
+        return false
+    end
+    if type(Store.enabled) == "function" then
+        local ok_en, enabled = pcall(Store.enabled)
+        if not ok_en or not enabled then
+            return false
+        end
+    end
+    return true
+end
+
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@return string?
+local function history_key(session, state)
+    local ok, Store = pcall(require, "pi.loop_store")
+    if ok and type(Store) == "table" and type(Store.key_for_session) == "function" and session ~= nil then
+        local ok_key, key = pcall(Store.key_for_session, session)
+        if ok_key and type(key) == "string" and key ~= "" then
+            return key
+        end
+    end
+    if state and type(state.owner_key) == "string" and state.owner_key ~= "" then
+        return state.owner_key
+    end
+    return nil
+end
+
+---@param state pi.LoopSessionState?
+---@param method string
+---@param payload table
+local function queue_history(state, method, payload)
+    if not state then
+        return
+    end
+    state.pending_history = state.pending_history or {}
+    state.pending_history[#state.pending_history + 1] = { method = method, payload = payload }
+    if #state.pending_history > 64 then
+        table.remove(state.pending_history, 1)
+    end
+end
+
+--- Record one fact in the per-owner history journal. Fails softly (returns
+--- false) and queues until an owner key is known (a brand-new session may only
+--- report its `session_file` after `get_state`).
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@param method string
+---@param payload table
+---@return boolean
+local function history_record(session, state, method, payload)
+    if not history_enabled() then
+        return false
+    end
+    local History = get_history()
+    if not History or type(History[method]) ~= "function" then
+        return false
+    end
+    local key = history_key(session, state)
+    if not key then
+        queue_history(state, method, payload)
+        return false
+    end
+    local ok, result = pcall(History[method], key, payload)
+    return ok and result == true
+end
+
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+local function flush_pending_history(session, state)
+    if not state or type(state.pending_history) ~= "table" or #state.pending_history == 0 then
+        return
+    end
+    if not history_enabled() then
+        return
+    end
+    local History = get_history()
+    if not History then
+        return
+    end
+    local key = history_key(session, state)
+    if not key then
+        return
+    end
+    local pending = state.pending_history
+    state.pending_history = {}
+    for _, item in ipairs(pending) do
+        local fn = type(item) == "table" and History[item.method] or nil
+        if type(fn) == "function" then
+            pcall(fn, key, item.payload)
+        end
+    end
+end
+
+---@param loop table
+---@param fallback? string
+---@return string
+local function loop_title(loop, fallback)
+    if type(loop) == "table" and type(loop.title) == "string" and loop.title ~= "" then
+        return loop.title
+    end
+    if type(fallback) == "string" and fallback ~= "" then
+        return fallback
+    end
+    local Present = get_present()
+    if Present and type(Present.title_from_prompt) == "function" and type(loop) == "table" then
+        local ok, title = pcall(Present.title_from_prompt, loop.prompt or "", 48)
+        if ok and type(title) == "string" and title ~= "" then
+            return title
+        end
+    end
+    return "Fresh loop"
+end
+
+---@param ms integer
+---@return string
+local function short_duration(ms)
+    local Present = get_present()
+    if Present and type(Present.format_duration) == "function" then
+        local ok, text = pcall(Present.format_duration, ms)
+        if ok and type(text) == "string" and text ~= "" then
+            return text
+        end
+    end
+    if type(ms) ~= "number" or ms < 0 or ms ~= ms then
+        ms = 0
+    end
+    local total = math.floor(ms / 1000)
+    if total < 60 then
+        return tostring(total) .. "s"
+    end
+    local minutes = math.floor(total / 60)
+    if minutes < 60 then
+        return tostring(minutes) .. "m"
+    end
+    local hours = math.floor(minutes / 60)
+    local rem = minutes % 60
+    if hours < 24 then
+        return rem > 0 and (tostring(hours) .. "h" .. tostring(rem) .. "m") or (tostring(hours) .. "h")
+    end
+    return tostring(math.floor(hours / 24)) .. "d" .. tostring(hours % 24) .. "h"
+end
+
+---@param text any
+---@param kind "headline"|"excerpt"
+---@return string?
+local function present_text(text, kind)
+    if type(text) ~= "string" or vim.trim(text) == "" then
+        return nil
+    end
+    local Present = get_present()
+    if Present and type(Present[kind]) == "function" then
+        local ok, value = pcall(Present[kind], text)
+        if ok and type(value) == "string" and value ~= "" then
+            return value
+        end
+    end
+    local flat = vim.trim(text:gsub("[\r\n]+", " "))
+    if flat == "" then
+        return nil
+    end
+    if #flat > 160 then
+        flat = flat:sub(1, 160) .. "…"
+    end
+    return flat
+end
+
+--- Record and render one fresh-loop lifecycle event. The chat gets a
+--- structured event through `chat.add_loop_event` when available (falling back
+--- to a plain notice only for test doubles/old chat layers).
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@param loop pi.LoopInternal|table
+---@param kind string
+---@param severity "info"|"ok"|"warn"|"error"
+---@param message string
+---@param extra? table
+local function emit_loop_event(session, state, loop, kind, severity, message, extra)
+    if not loop or loop.context ~= "fresh" then
+        return
+    end
+    local event = {
+        at = wall_now_ms(),
+        loop_id = loop.id,
+        kind = kind,
+        severity = severity,
+        message = message,
+        title = loop.title,
+    }
+    if type(extra) == "table" then
+        for k, v in pairs(extra) do
+            if event[k] == nil then
+                event[k] = v
+            end
+        end
+    end
+    history_record(session, state, "record_event", event)
+    local chat = session and session.chat
+    if not chat then
+        return
+    end
+    if type(chat.add_loop_event) == "function" then
+        pcall(chat.add_loop_event, chat, event)
+    elseif type(chat.add_notice) == "function" then
+        pcall(chat.add_notice, chat, message)
+    end
+end
+
+--- Number of rounds currently recorded for one fresh loop in the journal.
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@param loop_id string
+---@return integer
+local function history_round_count(session, state, loop_id)
+    if not history_enabled() then
+        return 0
+    end
+    local key = history_key(session, state)
+    local History = get_history()
+    if not key or not History or type(History.read) ~= "function" then
+        return 0
+    end
+    local ok, snapshot = pcall(History.read, key)
+    if not ok or type(snapshot) ~= "table" then
+        return 0
+    end
+    local list = type(snapshot.rounds) == "table" and snapshot.rounds[loop_id] or nil
+    return type(list) == "table" and #list or 0
+end
+
+---@param session pi.Session?
+---@return string?
+local function session_model(session)
+    if type(session) ~= "table" then
+        return nil
+    end
+    ---@param ref any
+    ---@return string?
+    local function ref_text(ref)
+        if type(ref) == "table" and type(ref.provider) == "string" and type(ref.id) == "string" then
+            if ref.provider ~= "" and ref.id ~= "" then
+                return ref.provider .. "/" .. ref.id
+            end
+        end
+        return nil
+    end
+    local pin = type(session.pinned_config) == "table" and session.pinned_config or nil
+    local label = pin and ref_text(pin.model) or nil
+    if label then
+        return label
+    end
+    local state = type(session.model_state) == "table" and session.model_state or nil
+    if state then
+        label = ref_text(state.model)
+        if label then
+            return label
+        end
+        if type(state.model) == "string" and state.model ~= "" then
+            return state.model
+        end
+    end
+    return nil
+end
+
+---@param session pi.Session?
+---@return string?
+local function session_thinking(session)
+    if type(session) ~= "table" then
+        return nil
+    end
+    local pin = type(session.pinned_config) == "table" and session.pinned_config or nil
+    if pin and type(pin.thinking_level) == "string" and pin.thinking_level ~= "" then
+        return pin.thinking_level
+    end
+    local state = type(session.model_state) == "table" and session.model_state or nil
+    if state and type(state.thinkingLevel) == "string" and state.thinkingLevel ~= "" then
+        return state.thinkingLevel
+    end
+    return nil
+end
+
+--- Ledger context a round record keeps so its descriptor stays openable and
+--- readable after `keep_rounds` trimmed the sub-session manifest.
+---@param session pi.Session?
+---@return table
+local function round_scope(session)
+    local scope = {}
+    if type(session) == "table" and type(session.cwd) == "string" and session.cwd ~= "" then
+        scope.workspace = session.cwd
+    end
+    scope.model = session_model(session)
+    scope.thinking_level = session_thinking(session)
+    return scope
+end
+
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@param loop table
+---@param opts? { iteration?: integer, round_session_id?: string, round_session_file?: string, started_at?: integer }
+local function record_round_started(session, state, loop, opts)
+    opts = type(opts) == "table" and opts or {}
+    local iteration = tonumber(opts.iteration) or (type(loop) == "table" and tonumber(loop.iterations)) or 0
+    if type(loop) ~= "table" or type(loop.id) ~= "string" or iteration <= 0 then
+        return false
+    end
+    local scope = round_scope(session)
+    local session_id = type(opts.round_session_id) == "string" and opts.round_session_id ~= "" and opts.round_session_id
+        or nil
+    local session_file = nil
+    if type(opts.round_session_file) == "string" and opts.round_session_file ~= "" then
+        session_file = opts.round_session_file
+    end
+    return history_record(session, state, "record_round", {
+        loop_id = loop.id,
+        iteration = iteration,
+        status = "running",
+        title = loop_title(loop),
+        session_id = session_id,
+        session_file = session_file,
+        round_session_id = session_id,
+        round_session_file = session_file,
+        started_at = opts.started_at or wall_now_ms(),
+        workspace = scope.workspace,
+        model = scope.model,
+        thinking_level = scope.thinking_level,
+    })
+end
+
+---@param session pi.Session?
+---@param state pi.LoopSessionState?
+---@param loop_id string
+---@param iteration integer
+---@param status "completed"|"failed"|"aborted"|"interrupted"
+---@param opts? table
+---@return string? headline
+---@return string? excerpt
+local function record_round_settled(session, state, loop_id, iteration, status, opts)
+    opts = type(opts) == "table" and opts or {}
+    if type(loop_id) ~= "string" or loop_id == "" or type(iteration) ~= "number" or iteration <= 0 then
+        return nil, nil
+    end
+    local headline = opts.headline or present_text(opts.final_text, "headline")
+    local excerpt = opts.excerpt or present_text(opts.final_text, "excerpt")
+    local error_text = opts.error
+    if type(error_text) == "string" and error_text ~= "" then
+        local flat = vim.trim(error_text:gsub("[\r\n]+", " "))
+        error_text = #flat > 240 and (flat:sub(1, 240) .. "…") or flat
+    else
+        error_text = nil
+    end
+    history_record(session, state, "record_round", {
+        loop_id = loop_id,
+        iteration = iteration,
+        status = status,
+        title = opts.title,
+        session_id = opts.round_session_id,
+        session_file = opts.round_session_file,
+        round_session_id = opts.round_session_id,
+        round_session_file = opts.round_session_file,
+        started_at = opts.started_at,
+        settled_at = opts.settled_at or wall_now_ms(),
+        duration_ms = opts.duration_ms,
+        headline = headline,
+        excerpt = excerpt,
+        error = error_text,
+        usage = opts.usage,
+        backfilled = opts.backfilled,
+        workspace = opts.workspace or round_scope(session).workspace,
+        model = opts.model or round_scope(session).model,
+        thinking_level = opts.thinking_level or round_scope(session).thinking_level,
+    })
+    return headline, excerpt
+end
+
+--- Replay the most recent stored loop events into a freshly loaded chat.
+--- Callers pass the folded event map from `pi.loop_history.read` so this is a
+--- pure render step (no extra disk read, no duplicate recording).
+---@param session pi.Session?
+---@param events table[]
+---@param limit? integer
+local function replay_loop_events(session, events, limit)
+    local chat = session and session.chat
+    if not chat or type(events) ~= "table" or #events == 0 then
+        return
+    end
+    table.sort(events, function(a, b)
+        local aa = type(a) == "table" and tonumber(a.at) or 0
+        local bb = type(b) == "table" and tonumber(b.at) or 0
+        if aa ~= bb then
+            return aa < bb
+        end
+        return tostring(a.id or "") < tostring(b.id or "")
+    end)
+    limit = tonumber(limit) or 8
+    local start = math.max(1, #events - limit + 1)
+    for i = start, #events do
+        local event = events[i]
+        if type(chat.add_loop_event) == "function" then
+            pcall(chat.add_loop_event, chat, event)
+        elseif type(chat.add_notice) == "function" and type(event.message) == "string" then
+            pcall(chat.add_notice, chat, event.message)
+        end
+    end
 end
 
 ---@param session pi.Session
@@ -861,6 +1319,8 @@ end
 local function snapshot(loop)
     local result = {
         id = loop.id,
+        title = loop_title(loop),
+        title_source = type(loop.title_source) == "string" and loop.title_source ~= "" and loop.title_source or nil,
         prompt = loop.prompt,
         prompt_source = prompt_source_of(loop),
         created_at = loop.created_at,
@@ -916,6 +1376,9 @@ local function snapshot(loop)
     if loop.prompt_truncated == true then
         result.prompt_truncated = true
     end
+    if type(loop.workspace) == "string" and loop.workspace ~= "" then
+        result.workspace = loop.workspace
+    end
     return result
 end
 
@@ -959,6 +1422,26 @@ local function remove_loop_internal(state, loop)
             state.running_loop_id = nil
         end
     end
+end
+
+--- Close a fresh loop with a recorded reason before dropping it from memory.
+--- Every removal path that used to just drop a loop goes through here, so the
+--- ledger always explains why a loop ended (never a silent disappearance).
+---@param state pi.LoopSessionState
+---@param session pi.Session?
+---@param loop pi.LoopInternal
+---@param reason "max_iterations"|"until_met"|"expired"|"stopped"|"failed"|"finished"|"self_paced"
+local function close_loop(state, session, loop, reason)
+    if type(loop) == "table" and loop.context == "fresh" then
+        history_record(session, state, "record_loop_closed", {
+            loop_id = loop.id,
+            closed_at = wall_now_ms(),
+            close_reason = reason,
+            state = "closed",
+            title = loop_title(loop),
+        })
+    end
+    remove_loop_internal(state, loop)
 end
 
 ---@param state pi.LoopSessionState
@@ -1223,22 +1706,6 @@ local function goal_is_active(session)
     return ok and active == true
 end
 
---- Whether the user's config allows automatic session titles (default: on).
----
---- Read at call time like every other config value, so a live `setup()` call
---- applies to loops started afterwards without a restart.
----@return boolean
-local function title_enabled()
-    local ok, Config = pcall(require, "pi.config")
-    if ok and type(Config) == "table" and type(Config.options) == "table" then
-        local title = Config.options.title
-        if type(title) == "table" and title.enabled == false then
-            return false
-        end
-    end
-    return true
-end
-
 --- Ask the bundled title extension to name this session from a loop prompt.
 ---
 --- Why: under `context=fresh` every round runs in a child session, so the
@@ -1259,9 +1726,9 @@ local function request_loop_title(session, prompt)
     if type(prompt) ~= "string" or prompt == "" then
         return false
     end
-    if not title_enabled() then
-        return false
-    end
+    -- Always send the private trigger: the bundled title extension consumes it
+    -- (never a user message), writes the deterministic fallback name even when
+    -- AI titles are disabled, and still attempts AI naming when enabled.
     local rpc = session and session.rpc
     if type(rpc) ~= "table" or type(rpc.send) ~= "function" or type(rpc.is_running) ~= "function" then
         return false
@@ -1486,6 +1953,10 @@ local function build_persist_record(Store, state, session, m0, w0)
         if type(loop.round_status) == "string" and loop.round_status ~= "" then
             item.round_status = loop.round_status
         end
+        if type(loop.title) == "string" and loop.title ~= "" then
+            item.title = loop.title
+            item.title_source = type(loop.title_source) == "string" and loop.title_source or "prompt"
+        end
         if is_cron then
             item.cron = loop.cron
             if type(loop.tz) == "string" and loop.tz ~= "" then
@@ -1511,6 +1982,9 @@ local function build_persist_record(Store, state, session, m0, w0)
         end
         if loop.prompt_truncated == true then
             item.prompt_truncated = true
+        end
+        if type(loop.workspace) == "string" and loop.workspace ~= "" then
+            item.workspace = loop.workspace
         end
         if loop.max_iterations ~= nil then
             item.max_iterations = loop.max_iterations
@@ -1632,6 +2106,7 @@ local function save_persisted_impl(state, session)
     end
     local previous_owner = state.owner_key
     state.owner_key = key
+    flush_pending_history(session, state)
     if
         type(current_key) == "string"
         and current_key ~= ""
@@ -1785,6 +2260,15 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
             return nil
         end
         round_session_file = raw.round_session_file
+    end
+    local workspace = nil
+    if raw.workspace ~= nil then
+        if type(raw.workspace) ~= "string" then
+            return nil
+        end
+        if raw.workspace ~= "" then
+            workspace = raw.workspace
+        end
     end
     local round_status = nil
     if raw.round_status ~= nil then
@@ -2044,10 +2528,18 @@ local function decode_persisted_loop(Store, id, raw, m1, w1)
     end
     local loop = {
         id = id,
+        title = type(raw.title) == "string" and vim.trim(raw.title) ~= "" and vim.trim(raw.title) or nil,
+        title_source = (
+            type(raw.title_source) == "string"
+            and (raw.title_source == "prompt" or raw.title_source == "user" or raw.title_source == "auto")
+        )
+                and raw.title_source
+            or nil,
         prompt = raw.prompt,
         prompt_source = prompt_source,
         prompt_path = prompt_path,
         prompt_truncated = prompt_truncated,
+        workspace = workspace,
         interval_ms = interval_ms,
         pace = pace,
         context = context,
@@ -2262,10 +2754,11 @@ local function expire_loops(state, now)
     for _, entry in ipairs(entries) do
         local loop = entry.loop
         if state.loops[loop.id] == loop then
-            remove_loop_internal(state, loop)
             if entry.reason == "expired" then
+                close_loop(state, state.session, loop, "expired")
                 notify("warn", "Loop " .. loop.id .. " expired")
             else
+                close_loop(state, state.session, loop, "max_iterations")
                 notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
             end
         end
@@ -2323,12 +2816,12 @@ local function complete_success(state, session, loop, ar, now)
     loop.consecutive_failures = 0
     loop.round_status = "completed"
     if loop.max_iterations and loop.iterations >= loop.max_iterations then
-        remove_loop_internal(state, loop)
+        close_loop(state, session, loop, "max_iterations")
         notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
         return
     end
     if now >= loop.expires_at then
-        remove_loop_internal(state, loop)
+        close_loop(state, session, loop, "expired")
         notify("warn", "Loop " .. loop.id .. " expired")
         return
     end
@@ -2532,6 +3025,41 @@ end
 ---@param reason string
 ---@param now integer
 local function fail_start(state, loop, reason, now)
+    local session = state.session
+    local ar = state.active_run
+    local text = tostring(reason or "loop round failed")
+    if type(loop) == "table" and loop.context == "fresh" then
+        local round_iteration = (ar and tonumber(ar.iteration)) or loop.iterations
+        local title = (ar and type(ar.title) == "string" and ar.title ~= "" and ar.title) or loop_title(loop)
+        local started_mono = loop.last_started_at
+        local duration_ms = started_mono and math.max(0, now - started_mono) or nil
+        local round_session_id = (ar and ar.round_session_id) or loop.round_session_id
+        local round_session_file = loop.round_session_file
+        record_round_settled(session, state, loop.id, round_iteration, "failed", {
+            title = title,
+            round_session_id = round_session_id,
+            round_session_file = round_session_file,
+            started_at = ar and ar.started_at_wall or nil,
+            settled_at = wall_now_ms(),
+            duration_ms = duration_ms,
+            error = text,
+        })
+        local kind = round_session_id and "round_failed" or "start_failed"
+        local message = round_session_id
+                and string.format(
+                    "%s · Round #%d failed after %s: %s",
+                    title,
+                    round_iteration,
+                    short_duration(duration_ms or 0),
+                    text
+                )
+            or string.format("%s · failed to start: %s", title, text)
+        emit_loop_event(session, state, loop, kind, "error", message, {
+            iteration = round_iteration,
+            session_id = round_session_id,
+            title = title,
+        })
+    end
     state.active_run = nil
     state.running_loop_id = nil
     state.dirty = true
@@ -2553,10 +3081,10 @@ start_loop = function(state, session, loop, kind, now)
     end
     if not can_run_more(loop, now) then
         if now >= loop.expires_at then
-            remove_loop_internal(state, loop)
+            close_loop(state, session, loop, "expired")
             notify("warn", "Loop " .. loop.id .. " expired")
         else
-            remove_loop_internal(state, loop)
+            close_loop(state, session, loop, "max_iterations")
             notify("info", "Loop " .. loop.id .. " finished (max iterations reached)")
         end
         return
@@ -2608,6 +3136,9 @@ start_loop = function(state, session, loop, kind, now)
     state.running_loop_id = loop.id
     state.active_run = {
         loop_id = loop.id,
+        iteration = loop.iterations,
+        title = loop_title(loop),
+        started_at_wall = wall_now_ms(),
         token = token,
         kind = kind,
         context = context,
@@ -2656,9 +3187,20 @@ start_loop = function(state, session, loop, kind, now)
             ar.round_session_id = child_id
             state.dirty = true
             commit(state, session, current_ms())
-            add_ui_notice(
+            record_round_started(session, state, current, {
+                iteration = iteration,
+                round_session_id = child_id,
+                round_session_file = child_file,
+                started_at = ar.started_at_wall or wall_now_ms(),
+            })
+            emit_loop_event(
                 session,
-                string.format("Loop %s round #%d started in fresh session %s", loop_id, iteration, tostring(child_id))
+                state,
+                current,
+                "round_started",
+                "info",
+                string.format("%s · Round #%d started", loop_title(current), iteration),
+                { iteration = iteration, session_id = child_id }
             )
         end
 
@@ -2670,28 +3212,35 @@ start_loop = function(state, session, loop, kind, now)
             if not ar or ar.token ~= token or ar.loop_id ~= loop_id or ar.context ~= "fresh" then
                 return
             end
-            local current = state.loops[loop_id]
-            if not current then
-                state.active_run = nil
-                state.running_loop_id = nil
-                state.dirty = true
-                after_run_transition(state, session, current_ms())
-                return
-            end
             if type(info) ~= "table" then
                 info = {}
-            end
-            if type(info.session_id) == "string" and info.session_id ~= "" then
-                current.round_session_id = info.session_id
-                ar.round_session_id = info.session_id
-            end
-            if type(info.session_file) == "string" and info.session_file ~= "" then
-                current.round_session_file = info.session_file
             end
             local aborted = info.aborted == true or info.status == "aborted"
             local is_error = info.error == true or info.status == "failed"
             local status = aborted and "aborted" or (is_error and "failed" or "completed")
-            current.round_status = status
+            local current = state.loops[loop_id]
+            local round_iteration = tonumber(ar.iteration) or iteration
+            local title = type(ar.title) == "string" and ar.title ~= "" and ar.title or loop_title(current or loop)
+            local round_session_id = (type(info.session_id) == "string" and info.session_id ~= "" and info.session_id)
+                or (current and current.round_session_id)
+                or ar.round_session_id
+            local round_session_file = (
+                type(info.session_file) == "string"
+                and info.session_file ~= ""
+                and info.session_file
+            )
+                or (current and current.round_session_file)
+                or nil
+            if current then
+                if type(info.session_id) == "string" and info.session_id ~= "" then
+                    current.round_session_id = info.session_id
+                    ar.round_session_id = info.session_id
+                end
+                if type(info.session_file) == "string" and info.session_file ~= "" then
+                    current.round_session_file = info.session_file
+                end
+                current.round_status = status
+            end
             local normalized = {}
             for key, value in pairs(info) do
                 normalized[key] = value
@@ -2700,22 +3249,108 @@ start_loop = function(state, session, loop, kind, now)
             normalized.error = is_error
             normalized.status = status
             local now2 = current_ms()
+            local started_mono = (current and current.last_started_at) or loop.last_started_at
+            local duration_ms = started_mono and math.max(0, now2 - started_mono) or nil
+            local settled_wall = wall_now_ms()
+            local headline = record_round_settled(session, state, loop_id, round_iteration, status, {
+                title = title,
+                round_session_id = round_session_id,
+                round_session_file = round_session_file,
+                started_at = ar.started_at_wall,
+                settled_at = settled_wall,
+                duration_ms = duration_ms,
+                final_text = info.final_text,
+                error = info.error_message,
+            })
+            local dur = short_duration(duration_ms or 0)
+            local event_loop = current or { id = loop_id, context = "fresh", title = title }
+            local kind, severity, message
+            if status == "completed" then
+                kind = current and "round_finished" or "finished_after_stop"
+                severity = "ok"
+                message = string.format("%s · Round #%d finished in %s", title, round_iteration, dur)
+                if headline then
+                    message = message .. " — " .. headline
+                end
+            elseif status == "failed" then
+                kind = current and "round_failed" or "failed_after_stop"
+                severity = "error"
+                local err = type(info.error_message) == "string" and vim.trim(info.error_message:gsub("[\r\n]+", " "))
+                    or ""
+                message = string.format(
+                    "%s · Round #%d failed after %s%s%s",
+                    title,
+                    round_iteration,
+                    dur,
+                    err ~= "" and (": " .. err) or "",
+                    current and "" or " (loop stopped)"
+                )
+            else
+                kind = current and "round_aborted" or "aborted_after_stop"
+                severity = "warn"
+                message = string.format(
+                    "%s · Round #%d aborted after %s%s",
+                    title,
+                    round_iteration,
+                    dur,
+                    current and "" or " (loop stopped)"
+                )
+            end
+            if not current then
+                state.active_run = nil
+                state.running_loop_id = nil
+                state.dirty = true
+                emit_loop_event(session, state, event_loop, kind, severity, message, {
+                    iteration = round_iteration,
+                    session_id = round_session_id,
+                    title = title,
+                })
+                after_run_transition(state, session, now2)
+                return
+            end
             finish_settled_run(state, session, current, ar, normalized, now2)
             trim_loop_rounds(session, loop_id)
-            local notice = string.format("Loop %s round #%d %s", loop_id, iteration, status)
-            if type(info.error_message) == "string" and info.error_message ~= "" then
-                local raw_error = info.error_message:gsub("[\r\n]+", " ")
-                notice = notice .. ": " .. raw_error
-            end
-            if type(info.final_text) == "string" and vim.trim(info.final_text) ~= "" then
-                local flat = info.final_text:gsub("%s+", " ")
-                local summary = vim.trim(flat)
-                if #summary > 160 then
-                    summary = summary:sub(1, 160) .. "…"
+            emit_loop_event(session, state, current, kind, severity, message, {
+                iteration = round_iteration,
+                session_id = round_session_id,
+            })
+            if state.loops[loop_id] == nil then
+                local reason, close_kind, close_severity = "finished", "finished", "ok"
+                if
+                    status == "completed"
+                    and type(current.until_marker) == "string"
+                    and current.until_marker ~= ""
+                    and type(info.final_text) == "string"
+                    and string.find(info.final_text, current.until_marker, 1, true)
+                then
+                    reason, close_kind = "completion condition met", "until_met"
+                elseif current.max_iterations and round_iteration >= current.max_iterations then
+                    reason, close_kind = "max iterations reached", "max_iterations"
+                elseif now2 >= current.expires_at then
+                    reason, close_kind, close_severity = "expired", "expired", "warn"
+                elseif current.pace == "auto" then
+                    reason, close_kind = "self-paced stop", "finished"
                 end
-                notice = notice .. " — " .. summary
+                history_record(session, state, "record_loop_closed", {
+                    loop_id = loop_id,
+                    closed_at = settled_wall,
+                    close_reason = close_kind,
+                    state = "finished",
+                    title = title,
+                })
+                emit_loop_event(
+                    session,
+                    state,
+                    event_loop,
+                    close_kind,
+                    close_severity,
+                    string.format("%s finished (%s)", title, reason),
+                    {
+                        iteration = round_iteration,
+                        title = title,
+                    }
+                )
             end
-            add_ui_notice(session, notice)
             after_run_transition(state, session, now2)
         end
 
@@ -2727,15 +3362,28 @@ start_loop = function(state, session, loop, kind, now)
             if not ar or ar.token ~= token or ar.loop_id ~= loop_id or ar.context ~= "fresh" then
                 return
             end
+            local text = tostring(err or "fresh round failed")
+            local lower = text:lower()
             local current = state.loops[loop_id]
-            if not current then
-                state.active_run = nil
-                state.running_loop_id = nil
-                state.dirty = true
-                after_run_transition(state, session, current_ms())
-                return
-            end
-            if type(child) == "table" then
+            local round_iteration = tonumber(ar.iteration) or iteration
+            local title = type(ar.title) == "string" and ar.title ~= "" and ar.title or loop_title(current or loop)
+            local round_session_id = (
+                type(child) == "table"
+                and type(child.id) == "string"
+                and child.id ~= ""
+                and child.id
+            )
+                or (current and current.round_session_id)
+                or ar.round_session_id
+            local round_session_file = (
+                type(child) == "table"
+                and type(child.session_file) == "string"
+                and child.session_file ~= ""
+                and child.session_file
+            )
+                or (current and current.round_session_file)
+                or nil
+            if current and type(child) == "table" then
                 if type(child.id) == "string" and child.id ~= "" then
                     current.round_session_id = child.id
                     ar.round_session_id = child.id
@@ -2744,23 +3392,61 @@ start_loop = function(state, session, loop, kind, now)
                     current.round_session_file = child.session_file
                 end
             end
-            local text = tostring(err or "fresh round failed")
-            local lower = text:lower()
-            if lower:find("abort", 1, true) or lower:find("cancel", 1, true) then
-                current.round_status = "aborted"
+            local is_abort = lower:find("abort", 1, true) or lower:find("cancel", 1, true)
+            if is_abort then
                 local now2 = current_ms()
-                finish_settled_run(state, session, current, ar, {
-                    aborted = true,
-                    error = false,
-                    status = "aborted",
-                }, now2)
-                trim_loop_rounds(session, loop_id)
-                add_ui_notice(session, string.format("Loop %s round #%d aborted", loop_id, iteration))
+                local started_mono = (current and current.last_started_at) or loop.last_started_at
+                local duration_ms = started_mono and math.max(0, now2 - started_mono) or nil
+                record_round_settled(session, state, loop_id, round_iteration, "aborted", {
+                    title = title,
+                    round_session_id = round_session_id,
+                    round_session_file = round_session_file,
+                    started_at = ar.started_at_wall,
+                    settled_at = wall_now_ms(),
+                    duration_ms = duration_ms,
+                    error = text,
+                })
+                local event_loop = current or { id = loop_id, context = "fresh", title = title }
+                local message = string.format(
+                    "%s · Round #%d aborted after %s%s",
+                    title,
+                    round_iteration,
+                    short_duration(duration_ms or 0),
+                    current and "" or " (loop stopped)"
+                )
+                if current then
+                    current.round_status = "aborted"
+                    finish_settled_run(state, session, current, ar, {
+                        aborted = true,
+                        error = false,
+                        status = "aborted",
+                    }, now2)
+                    trim_loop_rounds(session, loop_id)
+                else
+                    state.active_run = nil
+                    state.running_loop_id = nil
+                    state.dirty = true
+                end
+                emit_loop_event(
+                    session,
+                    state,
+                    event_loop,
+                    current and "round_aborted" or "aborted_after_stop",
+                    "warn",
+                    message,
+                    {
+                        iteration = round_iteration,
+                        session_id = round_session_id,
+                        title = title,
+                    }
+                )
                 after_run_transition(state, session, now2)
                 return
             end
-            current.round_status = "failed"
-            fail_start(state, current, text, current_ms())
+            if current then
+                current.round_status = "failed"
+            end
+            fail_start(state, current or loop, text, current_ms())
             after_run_transition(state, session, current_ms())
         end
 
@@ -3826,8 +4512,25 @@ function M.start(session, opts)
         now = current_ms()
     end
     local id = generate_id(state)
+    local title = nil
+    local Present = get_present()
+    if Present and type(Present.title_from_prompt) == "function" then
+        local ok_title, value = pcall(Present.title_from_prompt, prompt, 48)
+        if ok_title and type(value) == "string" and value ~= "" then
+            title = value
+        end
+    end
+    if not title then
+        title = "Fresh loop"
+    end
+    local launch_workspace = round_scope(session).workspace
+    if type(launch_workspace) ~= "string" or launch_workspace == "" then
+        launch_workspace = nil
+    end
     local loop = {
         id = id,
+        title = title,
+        title_source = "prompt",
         prompt = prompt,
         prompt_source = prompt_source,
         prompt_path = prompt_path,
@@ -3849,6 +4552,7 @@ function M.start(session, opts)
         last_settled_at = nil,
         consecutive_failures = 0,
         until_marker = until_marker,
+        workspace = launch_workspace,
         _self_paced_warn_source = nil,
         _seq = state.next_seq,
         pending_extra = false,
@@ -3863,6 +4567,33 @@ function M.start(session, opts)
         notify("warn", warning)
     end
     notify("info", "Loop " .. id .. " started")
+    if context == "fresh" then
+        local scope = round_scope(session)
+        history_record(session, state, "record_loop_meta", {
+            loop_id = id,
+            title = title,
+            prompt = prompt,
+            prompt_source = prompt_source,
+            prompt_path = prompt_path,
+            prompt_truncated = prompt_truncated,
+            context = context,
+            pace = pace,
+            interval_ms = interval_ms,
+            cron = cron_expr,
+            tz = cron_tz,
+            max_iterations = max_iterations,
+            until_marker = until_marker,
+            iterations = 0,
+            created_at = wall_now_ms(),
+            expires_at = wall_now_ms() + expires_in_ms,
+            next_wall_ms = cron_target,
+            state = "waiting",
+            workspace = scope.workspace,
+            model = scope.model,
+            thinking_level = scope.thinking_level,
+        })
+        emit_loop_event(session, state, loop, "started", "info", string.format("%s started", title), { iteration = 0 })
+    end
     if is_cron then
         commit(state, session, now)
     else
@@ -3892,6 +4623,156 @@ function M.list(session)
         result[#result + 1] = snapshot(loop)
     end
     return result
+end
+
+--- Read the persisted history journal for `session` (rounds + events for all
+--- loops ever recorded under this session identity, including closed loops).
+---@param session pi.Session
+---@return { loops: table<string, table>, rounds: table<string, table[]>, events: table<string, table[]> }
+function M.history(session)
+    local state = get_state(session)
+    local key = history_key(session, state)
+    local History = get_history()
+    if not key or not History or type(History.read) ~= "function" then
+        return { loops = {}, rounds = {}, events = {} }
+    end
+    local ok, snapshot = pcall(History.read, key)
+    if ok and type(snapshot) == "table" then
+        snapshot.loops = type(snapshot.loops) == "table" and snapshot.loops or {}
+        snapshot.rounds = type(snapshot.rounds) == "table" and snapshot.rounds or {}
+        snapshot.events = type(snapshot.events) == "table" and snapshot.events or {}
+        return snapshot
+    end
+    return { loops = {}, rounds = {}, events = {} }
+end
+
+--- Rounds recorded for `session` (optionally one loop), newest first.
+---@param session pi.Session
+---@param loop_id? string
+---@return pi.LoopHistoryRound[]
+function M.rounds(session, loop_id)
+    local snapshot = M.history(session)
+    local rounds = {}
+    if type(loop_id) == "string" and loop_id ~= "" then
+        local list = snapshot.rounds[loop_id] or {}
+        for _, round in ipairs(list) do
+            rounds[#rounds + 1] = vim.deepcopy(round)
+        end
+        return rounds
+    end
+    for _, list in pairs(snapshot.rounds) do
+        if type(list) == "table" then
+            for _, round in ipairs(list) do
+                rounds[#rounds + 1] = vim.deepcopy(round)
+            end
+        end
+    end
+    table.sort(rounds, function(a, b)
+        local ai = tonumber(a.iteration) or 0
+        local bi = tonumber(b.iteration) or 0
+        if ai ~= bi then
+            return ai > bi
+        end
+        return tostring(a.loop_id or "") < tostring(b.loop_id or "")
+    end)
+    return rounds
+end
+
+---@param snap pi.Loop?
+---@param session pi.Session?
+---@return pi.Loop?
+local function enrich_snapshot(snap, session)
+    if type(snap) ~= "table" then
+        return nil
+    end
+    local scope = round_scope(session)
+    -- The workspace a loop was launched from is part of the loop's identity, so
+    -- a live snapshot (or the ledger meta) wins over the session's current cwd,
+    -- which may have moved after the loop started. Only fall back to the
+    -- session scope when the snapshot carries no workspace at all.
+    if type(snap.workspace) ~= "string" or snap.workspace == "" then
+        snap.workspace = scope.workspace
+    end
+    snap.model = scope.model
+    snap.thinking_level = scope.thinking_level
+    return snap
+end
+
+--- Projected read-only view for ONE loop: the live snapshot (when present)
+--- merged with its ledger rounds/events. History-only loops (closed or known
+--- only from the ledger) are found by exact id. Returns nil when unknown.
+---@param session pi.Session
+---@param id? string
+---@return pi.LoopView|nil
+function M.view(session, id)
+    local View = get_view()
+    if not View or session == nil then
+        return nil
+    end
+    local state = get_state(session)
+    local found = nil
+    if state then
+        if id ~= nil then
+            found = resolve_loop(state, id)
+        else
+            local count = 0
+            for _, candidate in pairs(state.loops) do
+                count = count + 1
+                found = candidate
+            end
+            if count ~= 1 then
+                found = nil
+            end
+        end
+    end
+    local loop_id = found and found.id or (type(id) == "string" and id ~= "" and id or nil)
+    if loop_id == nil then
+        return nil
+    end
+    local history = M.history(session)
+    local meta = type(history.loops[loop_id]) == "table" and history.loops[loop_id] or nil
+    if not found and not meta then
+        return nil
+    end
+    local wall = wall_now_ms()
+    local mono = current_ms()
+    return View.build({
+        live = found ~= nil,
+        loop = found and enrich_snapshot(snapshot(found), session) or nil,
+        meta = meta,
+        rounds = history.rounds[loop_id],
+        events = history.events[loop_id],
+        truncated = rawget(history, "truncated"),
+        now = wall,
+    }, { wall_now = wall, mono_now = mono })
+end
+
+--- Project every loop this session knows about: live loops first (running,
+--- waiting, paused), then loops that exist only in the ledger (closed).
+---@param session pi.Session
+---@param opts? { now?: integer, max_events?: integer }
+---@return pi.LoopView[]
+function M.views(session, opts)
+    local View = get_view()
+    if not View or session == nil then
+        return {}
+    end
+    opts = type(opts) == "table" and opts or {}
+    local list = {}
+    local state = get_state(session)
+    if state then
+        for _, loop in ipairs(sorted_loops(state)) do
+            list[#list + 1] = enrich_snapshot(snapshot(loop), session)
+        end
+    end
+    local history = M.history(session)
+    local wall = wall_now_ms()
+    local mono = current_ms()
+    return View.views(
+        list,
+        history,
+        { now = opts.now or wall, wall_now = wall, mono_now = mono, max_events = opts.max_events }
+    )
 end
 
 --- Get one loop (by id/prefix) or an overview when id is omitted.
@@ -3957,6 +4838,11 @@ function M.pause(session, id)
     loop.pending_extra_at = nil
     state.dirty = true
     notify("info", "Loop " .. loop.id .. " paused")
+    if loop.context == "fresh" then
+        emit_loop_event(session, state, loop, "paused", "info", string.format("%s paused", loop_title(loop)), {
+            iteration = loop.iterations,
+        })
+    end
     commit(state, session, now)
     return snapshot(loop), nil
 end
@@ -4019,6 +4905,11 @@ function M.resume(session, id)
     loop.pending_extra_at = nil
     state.dirty = true
     notify("info", "Loop " .. loop.id .. " resumed")
+    if loop.context == "fresh" then
+        emit_loop_event(session, state, loop, "resumed", "info", string.format("%s resumed", loop_title(loop)), {
+            iteration = loop.iterations,
+        })
+    end
     process_session(state, session, now)
     commit(state, session, now)
     return snapshot(loop), nil
@@ -4045,6 +4936,19 @@ function M.run_now(session, id)
     end
     if loop.max_iterations and loop.iterations >= loop.max_iterations then
         return nil, "loop has reached max iterations"
+    end
+    if loop.context == "fresh" then
+        emit_loop_event(
+            session,
+            state,
+            loop,
+            "run_now",
+            "info",
+            string.format("%s · Round #%d run requested", loop_title(loop), loop.iterations + 1),
+            {
+                iteration = loop.iterations + 1,
+            }
+        )
     end
     if not state.active_run and is_idle(session) then
         start_loop(state, session, loop, "extra", now)
@@ -4078,8 +4982,33 @@ function M.stop(session, id)
     if not state then
         return nil, "no loops"
     end
+    local continues = state.active_run ~= nil
+        and state.active_run.context == "fresh"
+        and state.active_run.loop_id == loop.id
     clear_loop_schedule_fields(loop, false)
     local removed = snapshot(loop)
+    if loop.context == "fresh" then
+        emit_loop_event(
+            session,
+            state,
+            loop,
+            "stopped",
+            "warn",
+            string.format(
+                "%s stopped%s",
+                loop_title(loop),
+                continues and "; current round continues in background" or ""
+            ),
+            { iteration = loop.iterations }
+        )
+        history_record(session, state, "record_loop_closed", {
+            loop_id = loop.id,
+            closed_at = wall_now_ms(),
+            close_reason = "stopped",
+            state = "stopped",
+            title = loop_title(loop),
+        })
+    end
     remove_loop_internal(state, loop)
     if loop.context == "fresh" then
         trim_loop_rounds(session, loop.id)
@@ -4101,6 +5030,7 @@ function M.summary(session)
     end
     local total, waiting, running, paused = 0, 0, 0, 0
     local earliest = nil
+    local active_round = nil
     for _, loop in pairs(state.loops) do
         total = total + 1
         if loop.state == "waiting" then
@@ -4113,8 +5043,29 @@ function M.summary(session)
         else
             paused = paused + 1
         end
+        if loop.context == "fresh" and loop.state == "running" then
+            active_round = {
+                iteration = loop.iterations,
+                status = loop.round_status or "running",
+                started_at = loop.last_started_at,
+                title = loop_title(loop),
+            }
+        end
     end
-    if total == 0 then
+    if not active_round and state.active_run and state.active_run.context == "fresh" then
+        local ar = state.active_run
+        if ar then
+            local ar_id = type(ar.loop_id) == "string" and ar.loop_id or nil
+            local ar_loop = ar_id and state.loops and state.loops[ar_id] or nil
+            active_round = {
+                iteration = tonumber(ar.iteration) or (ar_loop and ar_loop.iterations) or 0,
+                status = (ar_loop and ar_loop.round_status) or "running",
+                started_at = ar_loop and ar_loop.last_started_at or nil,
+                title = ar.title or (ar_loop and loop_title(ar_loop)) or nil,
+            }
+        end
+    end
+    if total == 0 and not active_round then
         return nil
     end
     local result = {
@@ -4122,6 +5073,7 @@ function M.summary(session)
         waiting = waiting,
         running = running,
         paused = paused,
+        active_round = active_round,
     }
     if earliest ~= nil then
         result.next_due_at = earliest
@@ -4413,6 +5365,27 @@ function M.discard(session, old_keys)
         combined[owner_key] = true
     end
     local key_list = sorted_persist_keys(combined)
+    local History = get_history()
+    if had_fresh and history_enabled() and History and type(History.cleanup) == "function" then
+        local hist_keys = {}
+        for _, key in ipairs(key_list) do
+            hist_keys[#hist_keys + 1] = key
+        end
+        local Store = get_store()
+        if session ~= nil and Store and type(Store.keys_for_session) == "function" then
+            local ok_keys, session_keys = pcall(Store.keys_for_session, session)
+            if ok_keys and type(session_keys) == "table" then
+                for _, value in pairs(session_keys) do
+                    if type(value) == "string" and value ~= "" then
+                        hist_keys[#hist_keys + 1] = value
+                    end
+                end
+            end
+        end
+        if #hist_keys > 0 then
+            pcall(History.cleanup, hist_keys)
+        end
+    end
     if session ~= nil or #key_list > 0 then
         delete_persisted(session, nil, key_list)
     end
@@ -4520,12 +5493,66 @@ function M.restore(session, record, key)
     state.next_seq = restored + 1
     state.owner_key = type(key) == "string" and key ~= "" and key or nil
     state.dirty = true
+    -- Reconcile fresh rounds whose parent closed while the child was running:
+    -- decode_persisted_loop marks them `interrupted`; reflect that in the
+    -- history journal so both the round list and event replay tell the truth.
+    for loop_id, loop in pairs(state.loops) do
+        if
+            loop.context == "fresh"
+            and loop.round_status == "interrupted"
+            and type(loop.round_session_id) == "string"
+            and loop.round_session_id ~= ""
+        then
+            record_round_settled(session, state, loop_id, loop.iterations, "interrupted", {
+                title = loop_title(loop),
+                round_session_id = loop.round_session_id,
+                round_session_file = loop.round_session_file,
+                settled_at = wall_now_ms(),
+                error = "session closed before the round settled",
+                backfilled = true,
+            })
+            history_record(session, state, "record_event", {
+                loop_id = loop_id,
+                kind = "round_interrupted",
+                severity = "warn",
+                message = string.format(
+                    "%s · Round #%d interrupted while the session was closed",
+                    loop_title(loop),
+                    loop.iterations
+                ),
+                iteration = loop.iterations,
+                session_id = loop.round_session_id,
+                title = loop_title(loop),
+            })
+        end
+    end
     M._sync_ui(session, { no_auto_open = true })
     local message = string.format("Restored %d loop(s)", restored)
     if dropped > 0 then
         message = message .. string.format("; dropped %d invalid/expired", dropped)
     end
     notify("info", message)
+    -- Rebuild the parent chat's recent loop event cards from the persistent
+    -- journal (bounded to the most recent 8), so reopening a session does not
+    -- lose the failure/completion context that used to live only in memory.
+    local History = get_history()
+    if History and type(History.read) == "function" then
+        local hkey = history_key(session, state)
+        if hkey then
+            local ok_read, snapshot = pcall(History.read, hkey)
+            if ok_read and type(snapshot) == "table" and type(snapshot.events) == "table" then
+                local all_events = {}
+                for _, list in pairs(snapshot.events) do
+                    if type(list) == "table" then
+                        for _, event in ipairs(list) do
+                            all_events[#all_events + 1] = event
+                        end
+                    end
+                end
+                replay_loop_events(session, all_events, 8)
+            end
+        end
+    end
     -- A restored fresh-context loop will again run its rounds in child sessions,
     -- so the parent still never completes a turn: ask the title extension to
     -- name it from the loop prompt at the first clean point (after the replay,
@@ -4641,6 +5668,10 @@ function M._reset()
     local ok_store, LoopStore = pcall(require, "pi.loop_store")
     if ok_store and type(LoopStore) == "table" and type(LoopStore._reset) == "function" then
         pcall(LoopStore._reset)
+    end
+    local ok_history, LoopHistory = pcall(require, "pi.loop_history")
+    if ok_history and type(LoopHistory) == "table" and type(LoopHistory._reset) == "function" then
+        pcall(LoopHistory._reset)
     end
     local Tz = package.loaded["pi.tz"]
     if type(Tz) == "table" and type(Tz._reset) == "function" then

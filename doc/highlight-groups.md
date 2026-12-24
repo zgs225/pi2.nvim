@@ -167,8 +167,8 @@ Inspect what a block actually uses with `:Inspect` over the coloured text, or li
 | `PiStatusLineAttention` | Attention component highlight |
 | `PiStatusLineWarning` | `warn`-threshold highlight for `context` / `cost` components |
 | `PiStatusLineError` | `error`-threshold highlight for `context` / `cost` components |
-| `PiLoopStatus` | Statusline `loop` component while any loop is running or waiting |
-| `PiLoopStatusPaused` | Statusline `loop` component when every loop is paused (`⏸ N paused`) |
+| `PiLoopStatus` | Legacy statusline `loop` summary group (retained for compatibility; the current statusline emits `PiLoopRoundRunning`, `PiLoopRoundFailed`, `PiLoopRoundAborted`, `PiLoopRoundInterrupted`, `PiLoopCardMeta` or `PiLoopCardWarn` — see [Loop task views](#loop-task-views)) |
+| `PiLoopStatusPaused` | Legacy statusline `loop` all-paused group (retained for compatibility; the current statusline emits `PiLoopCardWarn` when every loop is paused) |
 | `PiThinkingOff` | Statusline thinking indicator: `off` level |
 | `PiThinkingMinimal` | Statusline thinking indicator: `minimal` level |
 | `PiThinkingLow` | Statusline thinking indicator: `low` level |
@@ -232,14 +232,37 @@ The shared container of the side panels (`:PiTodo`, `:PiTasks`, `:PiCompactions`
 
 | Group | Role |
 | --- | --- |
-| `PiLoopsListRunning` | Status dot of a running loop row (animated) |
-| `PiLoopsListWaiting` | Status dot of a waiting/scheduled loop row |
-| `PiLoopsListPaused` | Status dot of a paused loop row |
-| `PiLoopsListFailure` | Failure marker / failure reason on a loop with consecutive error turns |
-| `PiLoopsListDotDim` | Dim phase of blinking dots and subdued secondary text in the Loops panel |
-| `PiLoopsListCurrent` | Window-local current-row marker under the status dot in the Loops panel |
-| `PiLoopsListFloatTitle` | Float title for the Loops panel window |
-| `PiLoopsPreviewMeta` | Dimmed metadata header of the loop preview float (`p` in the Loops panel) |
+| `PiLoopsListRunning` | Status dot and braille spinner of a running loop row in the Loops panel (animated; links to `DiagnosticInfo`) |
+| `PiLoopsListWaiting` | Status dot of a waiting/scheduled loop row (links to `DiagnosticInfo`) |
+| `PiLoopsListPaused` | Status dot of a paused loop row (links to `DiagnosticWarn`) |
+| `PiLoopsListFailure` | Failure dot and error summary of a loop with consecutive error turns (links to `DiagnosticError`) |
+| `PiLoopsListDotDim` | Dim iteration `R<n>[/<m>]` and secondary summary text in the Loops panel (links to `Comment`) |
+| `PiLoopsListCurrent` | Window-local background marker under the status dot of a running loop row in the Loops panel (cursorline background + bold) |
+| `PiLoopsListFloatTitle` | Legacy Loops float-title group (retained for compatibility; the current panel shares `PiDialogTitle` through `Highlights.DIALOG_WINHIGHLIGHT`) |
+| `PiLoopsPreviewMeta` | Legacy Loop preview metadata group (retained for compatibility; the current task UI has no preview float — details live in the Loop Console) |
+
+## Loop task views
+
+Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessions`, the statusline `loop` component and the Loop Console (`:PiLoop console`) share one fixed vocabulary:
+
+| Group | Role |
+| --- | --- |
+| `PiLoopCardTitle` | Task title on a chat loop card, console list row/detail header, loop prompt body and `:PiSessions` loop row title |
+| `PiLoopCardMeta` | Card and loop-row metadata (`R<n>/<m>`, phase, elapsed/countdown), console detail metadata and statusline waiting/compact summaries |
+| `PiLoopCardResult` | Neutral result/headline summary of a round and the selected round's headline in the console detail |
+| `PiLoopCardError` | Failure/error summary and failed detail in a card, grouped loop row or console detail |
+| `PiLoopCardWarn` | Paused/aborted/interrupted warning state in a card, grouped loop row, console list or statusline all-paused summary |
+| `PiLoopCardMuted` | Muted notes and hints (`<CR> expand`, ledger-truncated hint, unknown state) |
+| `PiLoopRoundRunning` | Running round outcome glyph/label (`↻`; links to `DiagnosticInfo`) in statusline, cards, `:PiSessions` and console |
+| `PiLoopRoundSuccess` | Completed round outcome (`✓`/`⏵`; links to `DiagnosticOk`) in statusline, `:PiSessions`, console and ok event rows |
+| `PiLoopRoundFailed` | Failed round outcome (`✗`; links to `DiagnosticError`) in statusline, `:PiSessions` and console |
+| `PiLoopRoundAborted` | Aborted round outcome (`⚠`/`⏹`; links to `DiagnosticWarn`) in statusline, `:PiSessions` and console |
+| `PiLoopRoundInterrupted` | Interrupted/stale-running round outcome (`⚠`/`⊘`, warning hue italic) in statusline, `:PiSessions` and console |
+| `PiLoopConsoleTitle` | Loop Console header (`Loop Console · <session>`) and empty-state headline |
+| `PiLoopConsoleMuted` | Loop Console chrome, column separator, hints, footer and secondary detail |
+| `PiLoopConsoleSection` | Loop Console group headings (`Running`, `Waiting · Paused`, `Closed`, `task`, `rounds`, `activity`) |
+| `PiLoopConsoleSelected` | Selection bar on the selected console task row, confined to the left list column (never the detail pane), or the selected-round slot marker (cursorline background + bold; reverse fallback) |
+| `PiLoopConsoleError` | Error detail in the Loop Console (`error:` line and failed-round detail) |
 
 ## Goal panel
 

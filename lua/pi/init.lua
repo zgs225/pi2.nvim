@@ -746,6 +746,39 @@ function M.loop_stop(id)
     return loop_action("stop", id)
 end
 
+--- List recorded rounds for the current session's loops (optionally one
+--- loop), newest first. Backed by the persistent loop history journal.
+---@param loop_id? string
+---@return pi.LoopHistoryRound[]
+function M.loop_rounds(loop_id)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return {}
+    end
+    return require("pi.loop").rounds(session, loop_id) or {}
+end
+
+--- Folded persistent history for the current session's loops: loop metadata,
+--- rounds and lifecycle events (including closed loops).
+---@param loop_id? string
+---@return table|nil snapshot
+---@return string|nil err
+function M.loop_history(loop_id)
+    local session = require("pi.sessions.manager").get()
+    if not session then
+        return nil, "No active session"
+    end
+    local snapshot = require("pi.loop").history(session)
+    if type(loop_id) == "string" and loop_id ~= "" then
+        return {
+            loops = { [loop_id] = snapshot.loops[loop_id] },
+            rounds = { [loop_id] = snapshot.rounds[loop_id] or {} },
+            events = { [loop_id] = snapshot.events[loop_id] or {} },
+        }
+    end
+    return snapshot
+end
+
 --- Toggle the Loops panel (`:PiLoop` with no arguments).
 function M.loops()
     require("pi.ui.loops").toggle()

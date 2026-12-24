@@ -58,6 +58,7 @@ import {
 	buildPrompt,
 	finalizeTitle,
 	goalObjectiveBasis,
+	loopFallbackTitle,
 	parseLoopTitleTrigger,
 	pickSiblingNames,
 	stripUserPreamble,
@@ -666,9 +667,19 @@ export default function autoTitle(pi: ExtensionAPI): void {
 			return { action: "handled" };
 		}
 		const cfg = readConfig();
-		if (!cfg.enabled) return { action: "handled" };
 		if (readName(pi) !== "") return { action: "handled" };
 		if (!canWrite(pi, ctx)) return { action: "handled" };
+		// Deterministic fallback first: even with AI titles disabled or the
+		// model failing, a fresh-loop parent is never left `(unnamed)`.
+		// When AI generation runs it reads this as its startName and may
+		// refine it afterwards (a later user rename still wins).
+		const fallback = loopFallbackTitle(loopPrompt, cfg.maxWidth);
+		try {
+			pi.setSessionName(fallback);
+		} catch {
+			// Naming API absent/throwing must never disturb the handled trigger.
+		}
+		if (!cfg.enabled) return { action: "handled" };
 		if (pending) return { action: "handled" };
 		const basis = userTextBasis(ctx, cfg, loopPrompt);
 		if (basis === "") return { action: "handled" };

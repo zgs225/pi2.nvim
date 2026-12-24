@@ -282,8 +282,8 @@ local function run()
         after and tostring(after.messageCount) or "no state"
     )
     check(
-        "A2 the session stays unnamed (no generation ran with title disabled)",
-        after ~= nil and (after.sessionName == nil or after.sessionName == ""),
+        "A2 the deterministic fallback names the session without an AI generation",
+        after ~= nil and type(after.sessionName) == "string" and vim.startswith(after.sessionName, "Loop: "),
         after and vim.inspect(after.sessionName) or "no state"
     )
 

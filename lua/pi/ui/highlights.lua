@@ -306,10 +306,11 @@ local function set_defaults()
     -- Preview float: the command/metadata header lines stay dim so the output
     -- tail below them reads as the content.
     vim.api.nvim_set_hl(0, "PiTasksPreviewMeta", { default = true, link = "Comment" })
-    -- Timed loops: statusline summary, history loop-message label and the Loops
-    -- panel rows/preview. Running/active maps to the info hue, paused to warn,
-    -- failures to error; the current-row and float-title groups mirror the
-    -- tasks panel so both panels read alike.
+    -- Timed loops: legacy statusline summary groups (retained for compatibility;
+    -- the current statusline emits PiLoopRound*/PiLoopCard*), the history
+    -- loop-message label and the Loops panel rows. Running/active maps to the
+    -- info hue, paused to warn, failures to error; the current-row groups
+    -- mirror the tasks panel so both panels read alike.
     vim.api.nvim_set_hl(0, "PiLoopStatus", { default = true, link = "DiagnosticInfo" })
     vim.api.nvim_set_hl(0, "PiLoopStatusPaused", { default = true, link = "DiagnosticWarn" })
     vim.api.nvim_set_hl(0, "PiLoopMessageLabel", { default = true, link = "DiagnosticInfo" })
@@ -323,6 +324,9 @@ local function set_defaults()
     else
         vim.api.nvim_set_hl(0, "PiLoopsListCurrent", { default = true, bold = true })
     end
+    -- Compatibility groups from the old Loops preview float (the current task
+    -- UI uses the Loop Console instead; retained so existing overrides/tests
+    -- keep resolving).
     vim.api.nvim_set_hl(0, "PiLoopsListFloatTitle", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiLoopsPreviewMeta", { default = true, link = "Comment" })
     -- Session goal: statusline summary, message label and Goal panel section
@@ -350,6 +354,37 @@ local function set_defaults()
         vim.api.nvim_set_hl(0, "PiGoalFormSelected", { default = true, bold = true, reverse = true })
     end
     vim.api.nvim_set_hl(0, "PiLoopFormTitle", { default = true, fg = title.fg, bold = true })
+    -- Loop task cards in the chat history and grouped loop rows in :PiSessions:
+    -- one fixed card vocabulary (title/meta/result/error/warn/muted) plus the
+    -- round outcome groups below. Running/info, completed/ok, failed/error,
+    -- aborted/warn and interrupted/dim-warn stay distinct, and every row keeps
+    -- its own text glyph so state never depends on colour alone.
+    vim.api.nvim_set_hl(0, "PiLoopCardTitle", { default = true, fg = title.fg, bold = true })
+    vim.api.nvim_set_hl(0, "PiLoopCardMeta", { default = true, fg = comment.fg })
+    vim.api.nvim_set_hl(0, "PiLoopCardResult", { default = true, fg = normal.fg })
+    vim.api.nvim_set_hl(0, "PiLoopCardError", { default = true, fg = diagnostic_error.fg, bold = true })
+    vim.api.nvim_set_hl(0, "PiLoopCardWarn", { default = true, fg = warning.fg })
+    vim.api.nvim_set_hl(0, "PiLoopCardMuted", { default = true, fg = comment.fg, italic = true })
+    vim.api.nvim_set_hl(0, "PiLoopRoundRunning", { default = true, link = "DiagnosticInfo" })
+    vim.api.nvim_set_hl(0, "PiLoopRoundSuccess", { default = true, link = "DiagnosticOk" })
+    vim.api.nvim_set_hl(0, "PiLoopRoundFailed", { default = true, link = "DiagnosticError" })
+    vim.api.nvim_set_hl(0, "PiLoopRoundAborted", { default = true, link = "DiagnosticWarn" })
+    vim.api.nvim_set_hl(0, "PiLoopRoundInterrupted", {
+        default = true,
+        fg = diag_warn.fg or warning.fg,
+        italic = true,
+    })
+    -- Loop Console (:PiLoop console) task center: header/section chrome,
+    -- selection bar, muted hints and error detail.
+    vim.api.nvim_set_hl(0, "PiLoopConsoleTitle", { default = true, fg = title.fg, bold = true })
+    vim.api.nvim_set_hl(0, "PiLoopConsoleMuted", { default = true, fg = comment.fg })
+    vim.api.nvim_set_hl(0, "PiLoopConsoleSection", { default = true, fg = func.fg, bold = true })
+    if cursorline.bg then
+        vim.api.nvim_set_hl(0, "PiLoopConsoleSelected", { default = true, bg = cursorline.bg, bold = true })
+    else
+        vim.api.nvim_set_hl(0, "PiLoopConsoleSelected", { default = true, bold = true, reverse = true })
+    end
+    vim.api.nvim_set_hl(0, "PiLoopConsoleError", { default = true, fg = diagnostic_error.fg, bold = true })
     -- Loop Builder form (lua/pi/ui/loop_form.lua): the label column is dim
     -- chrome, the value column carries the normal foreground, the selected row
     -- gets the cursorline background, hints/examples recede like a comment,

@@ -221,6 +221,31 @@ A backend process cannot change cwd mid-flight, so such a resume **restarts** it
 
 Ownership is now a property of the tab: once the agent took a tab over, the recorded window is taken over again by the next chat in that tab as long as it is the tab's only **non-panel** window (opening your own second window hands the tab back for good). `tests/workspace_spec.lua` pins both halves. If you are on an older version, the tab recovers by closing the stray window once (or `:PiStop` then `:PiNewTab`); the layout is remembered per tab, so a restart is only needed for the pre-fix code.
 
+## Loop rounds and loop history
+
+- **A loop's task card is missing or only one notice line appears.** Chat task cards and the
+  round ledger cover **fresh-context** loops (`context=fresh` / `loop.context = "fresh"`); a
+  `reuse` loop runs its turns in the session conversation itself and renders as a tagged user
+  message (`PiLoopMessageLabel`), not a card. A card is rebuilt only from events recorded in this
+  version — older manifests or transcripts are not backfilled into the ledger.
+- **The Loop Console says `history truncated` or rounds are missing.** Ledger reads fold only the
+  last 4 MiB of the journal and cap at 200 rounds per loop / 500 events per session; the console
+  shows how many dropped (`N round(s), M event(s) dropped`). Nothing is secretly recovered or
+  backfilled from the session files. `pi.loop_history()` exposes `truncated.bytes` / `.rounds` /
+  `.events` and the dropped counts.
+- **A loop or round shows `interrupted` instead of `running`.** A ledger round still marked
+  `running` has no live owner (the editor closed mid-round, or the loop is history-only/closed), so
+  the projection marks it `interrupted`; stopped fresh loops whose round still runs in the
+  background read `stopped — round continues in background` until it settles.
+- **A loop round opens read-only and `<CR>` in the viewer only notifies.** That is deliberate:
+  `loop_round` transcripts are read-only records, never revived, spawned, promoted or counted as
+  sub-agents; open them from the Loop Console, the Loops panel's `o`, a loop row's `o`/`p` in
+  `:PiSessions`, or `pi.loop_rounds` / `pi.loop_history`. `loop.keep_rounds` trims only the
+  session-tree manifest rows — the ledger descriptor keeps the round openable.
+- **A fresh loop's parent session is named `Loop: …` even with AI titles off.** That is the
+  deterministic fallback written from the loop prompt (so the parent is never `(unnamed)`); AI
+  titles (`title.enabled = true`) may refine it, and your own rename always wins.
+
 ## What to check when something's wrong
 
 A rough triage checklist for common symptoms:
