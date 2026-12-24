@@ -367,9 +367,14 @@ local function format_meta(view, now)
             end
         end
     elseif view.phase == "waiting" then
-        local due = tonumber(view.next_due_at)
-        if due then
-            parts[#parts + 1] = due <= now and "due now" or ("next in " .. format_duration(due - now))
+        local remaining = tonumber(view.next_due_in_ms)
+        if remaining ~= nil then
+            parts[#parts + 1] = remaining <= 0 and "due now" or ("next in " .. format_duration(remaining))
+        else
+            local due = tonumber(view.next_due_at)
+            if due then
+                parts[#parts + 1] = due <= now and "due now" or ("next in " .. format_duration(due - now))
+            end
         end
     elseif view.phase == "paused" then
         if type(view.paused_reason) == "string" and view.paused_reason ~= "" then

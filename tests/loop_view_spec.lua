@@ -270,4 +270,70 @@ describe("pi.loop_view", function()
         assert.are.equal("stopped", views[5].close_reason)
         assert.is_true(views[4].truncated)
     end)
+
+    it("computes running elapsed and waiting countdown in their own clock domains", function()
+        local wall = 1700000000000
+        local mono = 5000000
+
+        local running = V.build({
+            live = true,
+            loop = {
+                id = "r",
+                state = "running",
+                iterations = 2,
+                max_iterations = 5,
+                round_status = "running",
+                last_started_at = mono - 192000,
+            },
+            rounds = {
+                { loop_id = "r", iteration = 2, status = "running", started_at = wall - 192000 },
+            },
+        }, { now = wall, wall_now = wall, mono_now = mono })
+        assert.are.equal(192000, running.active_elapsed_ms, "wall-clock round start vs wall now")
+        assert.is_nil(running.next_due_in_ms)
+
+        local waiting = V.build({
+            live = true,
+            loop = {
+                id = "w",
+                state = "waiting",
+                iterations = 1,
+                max_iterations = 3,
+                next_due_at = mono + 150000,
+            },
+            rounds = {},
+        }, { now = wall, wall_now = wall, mono_now = mono })
+        assert.are.equal(150000, waiting.next_due_in_ms, "monotonic due vs monotonic now")
+
+        -- A cron-style wall schedule uses the wall clock instead.
+        local cron = V.build({
+            live = true,
+            loop = { id = "c", state = "waiting", iterations = 1, next_wall_ms = wall + 60000 },
+            rounds = {},
+        }, { now = wall, wall_now = wall, mono_now = mono })
+        assert.are.equal(60000, cron.next_due_in_ms)
+
+        -- A synthetic live round (no ledger row yet) measures from the snapshot's monotonic start.
+        local synthetic = V.build({
+            live = true,
+            loop = {
+                id = "s",
+                state = "running",
+                iterations = 1,
+                round_status = "running",
+                last_started_at = mono - 5000,
+            },
+            rounds = {},
+        }, { now = wall, wall_now = wall, mono_now = mono })
+        assert.is_true(synthetic.current_round.synthetic)
+        assert.are.equal(5000, synthetic.active_elapsed_ms)
+
+        -- Without the domain clocks nothing is invented (callers fall back).
+        local bare = V.build({
+            live = true,
+            loop = { id = "b", state = "waiting", iterations = 1, next_due_at = mono + 150000 },
+            rounds = {},
+        }, { now = wall })
+        assert.is_nil(bare.next_due_in_ms)
+    end)
 end)

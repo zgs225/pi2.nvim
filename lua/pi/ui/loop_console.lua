@@ -383,6 +383,10 @@ local function when_text(view, now)
         return ""
     end
     if view.phase == "waiting" then
+        local remaining = tonumber(view.next_due_in_ms)
+        if remaining ~= nil then
+            return remaining <= 0 and "due now" or ("next in " .. format_duration(remaining))
+        end
         local due = tonumber(view.next_due_at)
         if due then
             return due <= now and "due now" or ("next in " .. format_duration(due - now))
