@@ -5019,10 +5019,64 @@ function History:_render_loop_card(event, view, expanded)
     return applied
 end
 
+--- Resolve the buffer row a card currently starts at (0-based), or nil.
+---
+--- The anchor extmark is the fast path, but it is not trustworthy on its own:
+--- a card rendered while the startup block is still present gets an anchor at
+--- the pre-removal row, and later prose/tool rows above the card move the card
+--- without moving the anchor's row number. A wrong anchor silently breaks the
+--- cursor->card lookup (`<CR>`, `gL`), so any anchor that no longer sits on its
+--- card's first line is re-located by scanning for that exact line (nearest to
+--- the stale row first) and the anchor is moved back onto the card.
+---@param card table? Card record from `self._loop_cards`
+---@return integer? start 0-based first row of the card
+function History:_loop_card_start(card)
+    if type(card) ~= "table" or not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return nil
+    end
+    local first_line = card.first_line
+    local row = nil
+    if card.mark then
+        local ok_pos, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, self._buf, ns, card.mark, {})
+        if ok_pos and type(pos) == "table" and type(pos[1]) == "number" then
+            row = pos[1]
+        end
+    end
+    local function line_at(r)
+        if type(r) ~= "number" or r < 0 then
+            return nil
+        end
+        local ok, lines = pcall(vim.api.nvim_buf_get_lines, self._buf, r, r + 1, false)
+        return ok and type(lines) == "table" and lines[1] or nil
+    end
+    if row and (first_line == nil or line_at(row) == first_line) then
+        return row
+    end
+    if type(first_line) ~= "string" then
+        return nil
+    end
+    local total = vim.api.nvim_buf_line_count(self._buf)
+    local best = nil
+    for r = 0, total - 1 do
+        if line_at(r) == first_line then
+            if not best or (row and math.abs(r - row) < math.abs(best - row)) then
+                best = r
+            end
+            if not row then
+                break
+            end
+        end
+    end
+    if best and card.mark then
+        pcall(vim.api.nvim_buf_set_extmark, self._buf, ns, best, 0, { id = card.mark, right_gravity = false })
+    end
+    return best
+end
+
 --- Place one loop card in the buffer: replace the anchored rows in place
 --- when the card exists, otherwise append it at the buffer end. The anchor
 --- extmark (right-gravity off) travels with content inserted at its row, and
---- the first-line check drops anchors that no longer sit on their card.
+--- the first-line check re-locates an anchor that no longer sits on its card.
 --- Other content and extmarks are untouched; a cursor below the card keeps
 --- its row when the card grows or shrinks.
 ---@param card table? Existing card record (nil on the first render)
@@ -5034,14 +5088,7 @@ end
 function History:_apply_loop_card(card, lines, rows, signature, expanded)
     local start = nil
     if card and card.mark and card.count then
-        local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, card.mark, {})
-        local row = type(pos) == "table" and pos[1] or nil
-        if row then
-            local existing = vim.api.nvim_buf_get_lines(self._buf, row, row + 1, false)[1]
-            if existing == card.first_line then
-                start = row
-            end
-        end
+        start = self:_loop_card_start(card)
     end
     local win, cursor = self._win, nil
     if win and vim.api.nvim_win_is_valid(win) then
@@ -5109,8 +5156,7 @@ function History:loop_card_loop_id_at(row)
     end
     for loop_id, card in pairs(self._loop_cards) do
         if type(card) == "table" and card.mark and card.count then
-            local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, card.mark, {})
-            local start = type(pos) == "table" and pos[1] or nil
+            local start = self:_loop_card_start(card)
             if start and row >= start and row < start + card.count then
                 return loop_id
             end

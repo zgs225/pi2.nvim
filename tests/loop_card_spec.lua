@@ -418,4 +418,40 @@ describe("loop card history wiring", function()
         pcall(vim.api.nvim_buf_delete, chat._attachments:buf(), { force = true })
         assert.is_true(ok, tostring(err))
     end)
+
+    it("re-locates a card whose anchor drifted above it (cursor lookup and toggle)", function()
+        local now = wall_ms()
+        local v1 = View.build({
+            live = true,
+            loop = running_loop(),
+            rounds = {
+                { loop_id = "card1", iteration = 1, status = "completed", duration_ms = 1200, headline = "done" },
+            },
+        }, { now = now })
+        h:add_loop_event(
+            { at = 1, loop_id = "card1", kind = "started", severity = "info", message = "x" },
+            { view = v1 }
+        )
+        pump()
+        local card = h._loop_cards.card1
+        assert.is_not_nil(card)
+        local start = h:_loop_card_start(card)
+        assert.is_not_nil(start)
+        assert.are.equal("card1", h:loop_card_loop_id_at(start))
+
+        -- Simulate the startup-block removal path: the card is pushed down by
+        -- content inserted above it while its extmark keeps the old row.
+        h:_with_modifiable(function()
+            vim.api.nvim_buf_set_lines(h:buf(), 0, 0, false, { "preamble one", "preamble two" })
+        end)
+        assert.are.equal("card1", h:loop_card_loop_id_at(start + 2), "the card is found at its real row")
+        assert.is_nil(h:loop_card_loop_id_at(start), "the stale anchor row no longer claims the card")
+
+        local ok, expanded = h:toggle_loop_card("card1", v1)
+        assert.is_true(ok)
+        assert.is_true(expanded)
+        pump()
+        assert.is_not_nil(row_with(h, "R1 finished in 1s"), "toggling rewrites the same card in place")
+        assert.are.equal(1, count_of(h, "Deploy checks"), "the drifted anchor never appends a duplicate card")
+    end)
 end)
