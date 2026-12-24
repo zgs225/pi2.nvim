@@ -26,6 +26,7 @@
 ---@field _is_thinking boolean
 ---@field _needs_separator boolean (dead: written by legacy renderers, never read)
 ---@field _needs_breathing_line boolean last-event hint that the buffer ends on a structural block's tail row
+---@field _caption? { id: integer, text: string } the system-note caption the next block may glue to (see `_caption_ends_content`)
 ---@field _tool_seq integer monotonic tool-block emission sequence (start arrival order)
 ---@field _thinking_accum pi.ThinkingAccum?
 ---@field _thinking_blocks pi.ThinkingBlock[]
@@ -141,6 +142,7 @@ History._stream_flush_ms = 30
 ---@field buf_lines integer
 ---@field virt_id? integer extmark id of the streaming thinking preview
 ---@field header_text? string rendered header text of the thinking block
+---@field leading_blank boolean whether the block starts with a blank row above its header
 ---@field member? pi.HistoryRunMember deferred member owning this accumulator
 
 ---@class pi.ThinkingBlock
@@ -150,6 +152,7 @@ History._stream_flush_ms = 30
 ---@field line_count integer
 ---@field visible boolean
 ---@field expanded? boolean
+---@field leading_blank? boolean nil/true = a blank row sits above the header; false = header is the anchor row
 ---@field run? pi.HistoryRun grouped mode: the run this block is a member of
 
 --- One member of a run: a thinking block or a tool call, in render order.
@@ -861,6 +864,7 @@ function History.new(tab)
     self._is_thinking = false
     self._needs_separator = false
     self._needs_breathing_line = false
+    self._caption = nil
     self._thinking_accum = nil
     self._thinking_blocks = {}
     self._tool_blocks = {}
@@ -1404,6 +1408,27 @@ function History:_with_pending_stripped(fn)
         fn()
     end)
     self:_update_status_extmark()
+end
+
+--- True only while this caption is still the last content row. A caption that
+--- any later content has pushed away no longer tightens anything, so the hint
+--- cannot leak and needs no explicit clearing.
+---@return boolean
+function History:_caption_ends_content()
+    local c = self._caption
+    if type(c) ~= "table" or type(c.id) ~= "number" then
+        return false
+    end
+    local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, self._buf, ns, c.id, {})
+    if not ok or type(pos) ~= "table" or not pos[1] then
+        self._caption = nil
+        return false
+    end
+    if pos[1] ~= self:_content_end_row() then
+        return false
+    end
+    local text = vim.api.nvim_buf_get_lines(self._buf, pos[1], pos[1] + 1, false)[1] or ""
+    return text == c.text
 end
 
 --- Row of the last content line, excluding the pending-queue block.
@@ -2176,10 +2201,11 @@ function History:_run_open(opts)
     -- Set before the summary text is built: an open live run's row omits the
     -- duration (the animated tail ticks it), and `_run_is_live` reads identity.
     self._run = run
+    local tight = self:_caption_ends_content()
     local last_row = self:_content_end_row()
     local cur = vim.api.nvim_buf_get_lines(self._buf, last_row, last_row + 1, false)[1] or ""
     local summary_text = self:_run_summary_text(run)
-    local lines = cur == "" and { summary_text } or { "", summary_text }
+    local lines = (cur == "" or tight) and { summary_text } or { "", summary_text }
     local start = self:_append_lines(lines)
     local row = lines[1] == "" and start + 1 or start
     run.summary_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
@@ -2458,7 +2484,8 @@ function History:_run_scratch_replay(run, opts)
                         local block = scratch._thinking_blocks[#scratch._thinking_blocks]
                         if block and block.visible then
                             local pos = vim.api.nvim_buf_get_extmark_by_id(scratch._buf, ns, block.anchor, {})
-                            local header_row = pos and pos[1] and (pos[1] + 1) or nil
+                            local header_offset = block.leading_blank == false and 0 or 1
+                            local header_row = pos and pos[1] and (pos[1] + header_offset) or nil
                             if header_row then
                                 local label = sanitize_line(Config.options.labels.thinking)
                                 local header_text = sanitize_line(label .. " " .. thought.header)
@@ -3236,11 +3263,28 @@ function History:_render_stream_text(delta, row)
     -- blocks the hint can still be true when the adjacent row is already plain
     -- text (or a row the block no longer owns), and splicing a newline into
     -- text would show as a stray blank. Both conditions must hold.
+    local tight = self:_caption_ends_content()
     local breathes = false
     if self._needs_breathing_line then
         self._needs_breathing_line = false
         local check_row = row and (row - 1) or self:_content_end_row()
         if self:_text_follows_block_tail_at(check_row) then
+            body = "\n" .. body
+            breathes = true
+        end
+    end
+    if tight then
+        -- Suppress the leading blank: land the text on the row directly below
+        -- the preceding content (reusing it when it is already blank, or
+        -- starting a fresh row under a non-blank caption such as the goal note).
+        local prev_row = row and (row - 1) or self:_content_end_row()
+        local prev_text = vim.api.nvim_buf_get_lines(self._buf, prev_row, prev_row + 1, false)[1] or ""
+        if prev_text == "" then
+            if breathes then
+                body = body:sub(2)
+                breathes = false
+            end
+        elseif not breathes then
             body = "\n" .. body
             breathes = true
         end
@@ -3532,7 +3576,8 @@ function History:_flush_stream_thinking()
     -- Single-line: keep the header row fixed, roll the latest thinking
     -- through its inline preview (tail window) so the block stays one line.
     local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
-    local header_row = pos[1] and (pos[1] + 1) or nil
+    local header_offset = self._thinking_accum.leading_blank == false and 0 or 1
+    local header_row = pos[1] and (pos[1] + header_offset) or nil
     if header_row then
         local flat = sanitize_line(Text.thinking_flat(self._thinking_accum.lines))
         local pw = self:_thinking_preview_width(self._thinking_accum.header_text or "")
@@ -3737,11 +3782,16 @@ end
 
 ---@param header string
 ---@param content string[]
+---@param leading_blank? boolean nil/true adds the leading blank row above the header
 ---@return string[]
-function History:_build_thinking_block(header, content)
+function History:_build_thinking_block(header, content, leading_blank)
     local label = sanitize_line(Config.options.labels.thinking)
     local indent = "  "
-    local result = { "", sanitize_line(label .. " " .. header) }
+    local result = {} ---@type string[]
+    if leading_blank ~= false then
+        result[#result + 1] = ""
+    end
+    result[#result + 1] = sanitize_line(label .. " " .. header)
     for _, line in ipairs(content) do
         result[#result + 1] = indent .. sanitize_line(line)
     end
@@ -4665,18 +4715,22 @@ function History:on_agent_start(timestamp)
             end
             self._agent_label_rendered = true
         end
+        local tight = self:_caption_ends_content()
         local icon = sanitize_line(Config.options.labels.agent_response)
         local time = timestamp or (os.time() * 1000)
         local time_str = format_time(time)
         local time_sep = " "
         local label_line = icon .. time_sep .. time_str
         local turn_gap = (had_content and Config.options.turn_separator) and "" or nil
+        if tight then
+            turn_gap = nil
+        end
         -- If the buffer already ends with a blank line (e.g. a thinking block's
         -- trailing margin, or a tool block's footer), skip one leading blank so
         -- we don't double up (#48).  tool_start / bash_start do the same check.
         local last_line = self:_content_end_row()
         local last_text = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
-        local ends_blank = last_text == ""
+        local ends_blank = tight or last_text == ""
         -- End the label block exactly like a tool block's end (#48): one
         -- trailing blank + the breathing-line flag. A following text delta
         -- prepends a newline in _render_text_deltas, so one blank remains
@@ -6053,8 +6107,16 @@ end
 --- not assume the conversation has started: a background-task note can be the
 --- very FIRST content in a fresh history (the extension's startup orphan
 --- summary), so the note finalizes the placeholder itself.
+---
+--- `opts.gap_above` prepends exactly one blank line when the history already
+--- has content and its last content line is non-blank (never a second blank and
+--- never on an empty history). `opts.tight_below` records the note row as the
+--- tight caption (`_caption`) the next leading-blank decision may glue to; the
+--- goal-turn note renders as a caption glued to the assistant turn, and later
+--- content that pushes the caption away ends the effect on its own.
 ---@param chunks table[] list of `{text, hl?}` pairs for one line
-function History:append_system_note(chunks)
+---@param opts? { gap_above?: boolean, tight_below?: boolean }
+function History:append_system_note(chunks, opts)
     self:_finish_loop_stream(false)
     self:_seal_stream_text()
     vim.schedule(function()
@@ -6069,6 +6131,7 @@ function History:append_system_note(chunks)
         if self:_grouped() then
             self:_run_seal()
         end
+        local had_content = self._has_conversation_content
         -- No-op once the history has conversation content; on an empty history
         -- it marks the first content and drops the loading placeholder.
         self:_begin_conversation_content()
@@ -6077,7 +6140,17 @@ function History:append_system_note(chunks)
         for _, chunk in ipairs(chunks) do
             parts[#parts + 1] = sanitize_line(chunk[1] or "")
         end
-        local row = self:_append_lines({ table.concat(parts) })
+        local text = table.concat(parts)
+        local lines = { text }
+        if opts and opts.gap_above == true and had_content then
+            local last_row = self:_content_end_row()
+            local last_text = vim.api.nvim_buf_get_lines(self._buf, last_row, last_row + 1, false)[1] or ""
+            if last_text ~= "" then
+                lines = { "", text }
+            end
+        end
+        local start = self:_append_lines(lines)
+        local row = lines[1] == "" and start + 1 or start
 
         local col = 0
         for _, chunk in ipairs(chunks) do
@@ -6090,6 +6163,10 @@ function History:append_system_note(chunks)
                 })
             end
             col = col + #chunk_text
+        end
+        if opts and opts.tight_below == true then
+            local id = vim.api.nvim_buf_set_extmark(self._buf, ns, row, 0, {})
+            self._caption = { id = id, text = text }
         end
     end)
 end
@@ -6232,6 +6309,7 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
     self:_begin_conversation_content()
     self._needs_separator = false
     self._needs_breathing_line = false
+    local tight = self:_caption_ends_content()
     local icon = Tools.get_tool_icon(tool_name)
     local renderer = Tools.get_renderer(tool_name)
     local use_inline = Tools.is_inline(renderer, tool_input)
@@ -6248,7 +6326,7 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
         local need_gap = not self:_last_row_is_inline_tool()
         local last_line = self:_content_end_row()
         local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
-        local lines = (cur == "" or not need_gap) and { line } or { "", line }
+        local lines = (cur == "" or not need_gap or tight) and { line } or { "", line }
         local start = self:_append_lines(lines)
         local row = lines[1] == "" and start + 1 or start
         if self:_grouped() then
@@ -6315,7 +6393,7 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
     local last_line = self:_content_end_row()
     local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
     -- Ensure exactly one blank line before block tool header
-    local lines = cur == "" and { header } or { "", header }
+    local lines = (cur == "" or tight) and { header } or { "", header }
     local start = self:_append_lines(lines)
     local header_row = lines[1] == "" and start + 1 or start
     Tools.set_line_bg(self, header_row)
@@ -7145,7 +7223,8 @@ function History:set_blocks_expanded(expanded)
                         pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.virt_id)
                         block.virt_id = nil
                     end
-                    local block_lines = self:_build_thinking_block(block.header, block.lines)
+                    local header_offset = block.leading_blank == false and 0 or 1
+                    local block_lines = self:_build_thinking_block(block.header, block.lines, block.leading_blank)
                     self:_with_modifiable(function()
                         vim.api.nvim_buf_set_lines(
                             self._buf,
@@ -7155,7 +7234,7 @@ function History:set_blocks_expanded(expanded)
                             block_lines
                         )
                     end)
-                    self:_apply_thinking_hl(anchor_row + 1, #block_lines - 2)
+                    self:_apply_thinking_hl(anchor_row + header_offset, #block_lines - 1 - header_offset)
                     block.line_count = #block_lines
                     block.expanded = true
                     changed = true
@@ -7163,21 +7242,26 @@ function History:set_blocks_expanded(expanded)
                     -- Collapse
                     local label = sanitize_line(Config.options.labels.thinking)
                     local header_text = label .. " " .. block.header
+                    local header_offset = block.leading_blank == false and 0 or 1
+                    local collapsed = block.leading_blank == false and { header_text } or { "", header_text }
                     self:_with_modifiable(function()
                         vim.api.nvim_buf_set_lines(
                             self._buf,
                             anchor_row,
                             anchor_row + block.line_count,
                             false,
-                            { "", header_text }
+                            collapsed
                         )
                     end)
-                    self:_apply_thinking_hl(anchor_row + 1, 1)
+                    self:_apply_thinking_hl(anchor_row + header_offset, 1)
                     local flat = sanitize_line(Text.thinking_flat(block.lines))
                     local pw = self:_thinking_preview_width(header_text)
-                    block.virt_id =
-                        self:_set_thinking_preview(anchor_row + 1, Text.thinking_head(flat, pw), block.virt_id)
-                    block.line_count = 2
+                    block.virt_id = self:_set_thinking_preview(
+                        anchor_row + header_offset,
+                        Text.thinking_head(flat, pw),
+                        block.virt_id
+                    )
+                    block.line_count = block.leading_blank == false and 1 or 2
                     block.expanded = false
                     changed = true
                 end
@@ -7607,6 +7691,7 @@ function History:on_bash_start(id, command, exclude_from_context)
         self:_begin_conversation_content()
         self._needs_separator = false
         self._needs_breathing_line = false
+        local tight = self:_caption_ends_content()
 
         local fold = Tools.GLYPHS.FOLD_OPEN
         local cmd_lines = vim.split(Tools.sanitize_text(command), "\n", { plain = true })
@@ -7615,7 +7700,7 @@ function History:on_bash_start(id, command, exclude_from_context)
         local last_line = self:_content_end_row()
         local cur = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
         -- Ensure exactly one blank line before the block header
-        local lines = cur == "" and { header } or { "", header }
+        local lines = (cur == "" or tight) and { header } or { "", header }
         local start = self:_append_lines(lines)
         local header_row = lines[1] == "" and start + 1 or start
         Tools.set_line_bg(self, header_row)
@@ -8000,6 +8085,7 @@ function History:on_thinking_start(opts)
                 anchor = nil,
                 start_time = vim.uv.hrtime() / 1e9,
                 buf_lines = 0,
+                leading_blank = true,
                 member = member,
             }
             local anchor_row = self:_content_end_row()
@@ -8023,6 +8109,13 @@ function History:on_thinking_start(opts)
             local label = sanitize_line(Config.options.labels.thinking)
             local last_line = self:_content_end_row()
             local last_text = vim.api.nvim_buf_get_lines(self._buf, last_line, last_line + 1, false)[1] or ""
+            -- Read the tight hint only when a visible block is actually
+            -- rendered: hidden thinking decides no leading blank and leaves the
+            -- caption for the next visible block.
+            local tight = false
+            if self._show_thinking then
+                tight = self:_caption_ends_content()
+            end
             -- The thinking block is placed as [blank breathing line, header]. Anchor
             -- it after all existing content so it renders in stream order. Normally
             -- the buffer ends with a blank breathing line, so anchor there and insert
@@ -8043,11 +8136,13 @@ function History:on_thinking_start(opts)
                 anchor = anchor,
                 start_time = vim.uv.hrtime() / 1e9,
                 buf_lines = 0,
+                leading_blank = not tight,
             }
             if self._show_thinking then
                 -- Single-line presentation: a blank breathing line + one header line.
                 -- The streaming preview is drawn as end-of-line virtual text on the
                 -- header (a rolling tail window), so thinking never grows vertically.
+                local header_offset = tight and 0 or 1
                 local header_text = label .. " Thinking…"
                 local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, anchor, {})
                 local row = pos[1]
@@ -8063,21 +8158,21 @@ function History:on_thinking_start(opts)
                 -- the one trailing line (insert none); after real content (e.g. an
                 -- inline tool) we insert it.
                 local margin = last_text == "" and 0 or 1
-                local block = { "", header_text }
+                local block = tight and { header_text } or { "", header_text }
                 for _ = 1, margin do
                     block[#block + 1] = ""
                 end
                 self:_with_modifiable(function()
                     vim.api.nvim_buf_set_lines(self._buf, row, row, false, block)
                 end)
-                self:_apply_thinking_hl(row + 1, 1)
+                self:_apply_thinking_hl(row + header_offset, 1)
                 self._needs_breathing_line = true
-                self._thinking_accum.buf_lines = 2
+                self._thinking_accum.buf_lines = tight and 1 or 2
                 self._thinking_accum.header_text = header_text
                 if self:_grouped() then
-                    self:_open_agent_segment(row + 1)
+                    self:_open_agent_segment(row + header_offset)
                     if not self._agent_text_start_row then
-                        self._agent_text_start_row = row + 1
+                        self._agent_text_start_row = row + header_offset
                     end
                 end
             elseif self:_grouped() then
@@ -8217,8 +8312,9 @@ function History:on_thinking_end()
             -- this block was streaming); pos[1] is then nil and the block must be
             -- recorded as an empty one instead of indexing a missing row.
             local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, self._thinking_accum.anchor, {})
+            local leading_blank = self._thinking_accum.leading_blank ~= false
             if visible and pos[1] then
-                local header_row = pos[1] + 1
+                local header_row = pos[1] + (leading_blank and 1 or 0)
                 local label = sanitize_line(Config.options.labels.thinking)
                 local header_text = label .. " " .. header
                 self:_with_modifiable(function()
@@ -8229,7 +8325,7 @@ function History:on_thinking_end()
                 local flat = sanitize_line(Text.thinking_flat(self._thinking_accum.lines))
                 local pw = self:_thinking_preview_width(header_text)
                 virt_id = self:_set_thinking_preview(header_row, Text.thinking_head(flat, pw), virt_id)
-                line_count = 2
+                line_count = leading_blank and 2 or 1
             else
                 line_count = 0
             end
@@ -8241,6 +8337,7 @@ function History:on_thinking_end()
                 line_count = line_count,
                 visible = visible,
                 expanded = false,
+                leading_blank = leading_blank,
                 virt_id = virt_id,
                 run = run,
             }
@@ -8269,14 +8366,18 @@ function History:toggle_thinking()
                 local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.anchor, {})
                 local row = pos[1]
                 if row then
+                    local leading_blank = block.leading_blank ~= false
+                    local header_offset = leading_blank and 1 or 0
+                    local shown = leading_blank and { "", header_text } or { header_text }
                     self:_with_modifiable(function()
-                        vim.api.nvim_buf_set_lines(self._buf, row, row, false, { "", header_text })
+                        vim.api.nvim_buf_set_lines(self._buf, row, row, false, shown)
                     end)
-                    self:_apply_thinking_hl(row + 1, 1)
+                    self:_apply_thinking_hl(row + header_offset, 1)
                     local flat = sanitize_line(Text.thinking_flat(block.lines))
                     local pw = self:_thinking_preview_width(header_text)
-                    block.virt_id = self:_set_thinking_preview(row + 1, Text.thinking_head(flat, pw), block.virt_id)
-                    block.line_count = 2
+                    block.virt_id =
+                        self:_set_thinking_preview(row + header_offset, Text.thinking_head(flat, pw), block.virt_id)
+                    block.line_count = leading_blank and 2 or 1
                     block.visible = true
                     block.expanded = false
                 end
@@ -8318,20 +8419,17 @@ function History:toggle_thinking_block()
                 -- Collapse: replace multi-line with single-line + preview
                 local label = sanitize_line(Config.options.labels.thinking)
                 local header_text = label .. " " .. block.header
+                local header_offset = block.leading_blank == false and 0 or 1
+                local collapsed = block.leading_blank == false and { header_text } or { "", header_text }
                 self:_with_modifiable(function()
-                    vim.api.nvim_buf_set_lines(
-                        self._buf,
-                        anchor_row,
-                        anchor_row + block.line_count,
-                        false,
-                        { "", header_text }
-                    )
+                    vim.api.nvim_buf_set_lines(self._buf, anchor_row, anchor_row + block.line_count, false, collapsed)
                 end)
-                self:_apply_thinking_hl(anchor_row + 1, 1)
+                self:_apply_thinking_hl(anchor_row + header_offset, 1)
                 local flat = sanitize_line(Text.thinking_flat(block.lines))
                 local pw = self:_thinking_preview_width(header_text)
-                block.virt_id = self:_set_thinking_preview(anchor_row + 1, Text.thinking_head(flat, pw), block.virt_id)
-                block.line_count = 2
+                block.virt_id =
+                    self:_set_thinking_preview(anchor_row + header_offset, Text.thinking_head(flat, pw), block.virt_id)
+                block.line_count = block.leading_blank == false and 1 or 2
                 block.expanded = false
             else
                 -- Expand: replace single-line with multi-line block
@@ -8339,11 +8437,12 @@ function History:toggle_thinking_block()
                     pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, block.virt_id)
                     block.virt_id = nil
                 end
-                local block_lines = self:_build_thinking_block(block.header, block.lines)
+                local header_offset = block.leading_blank == false and 0 or 1
+                local block_lines = self:_build_thinking_block(block.header, block.lines, block.leading_blank)
                 self:_with_modifiable(function()
                     vim.api.nvim_buf_set_lines(self._buf, anchor_row, anchor_row + block.line_count, false, block_lines)
                 end)
-                self:_apply_thinking_hl(anchor_row + 1, #block_lines - 2)
+                self:_apply_thinking_hl(anchor_row + header_offset, #block_lines - 1 - header_offset)
                 block.line_count = #block_lines
                 block.expanded = true
             end
@@ -8631,6 +8730,7 @@ function History:clear()
     self._placeholder_mode = nil
     self._agent_text_start_row = nil
     self._agent_label_rendered = false
+    self._caption = nil
     self._pending_agent_segment = false
     self._segment_start_row = nil
     self._run = nil

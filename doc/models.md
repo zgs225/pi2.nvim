@@ -201,7 +201,9 @@ lose. `:checkhealth pi` reports the resolved version against every floor below.
 | Vision fallback (`vision.model`) | 0.81.0 | Every image submission fast-fails with a `[pi-vision]` error and the prompt is restored |
 | Model-scope mirroring (`--models` / `enabledModels`) | 0.83.0 | `:PiSelectModel` cannot mirror the scope; it falls back to your shortlist or all models |
 | Background bash tasks (`:PiTasks`) | 0.85.1 | Sessions keep stock bash, `:PiTasks` stays empty, no `run_in_background` |
+| Progress-update reminders (`extensions/progress-updates.ts`) | 0.87.0 | No transient tail reminders (they need the `context_with_system` hook); long runs stay one collapsed group until the final answer, while the static prompt guideline still applies |
 | Compaction extension, ask tool | 1.6.0 | Stock compaction (no bounded file lists, no `[pi2 state]` snapshot), and ask questions degrade to a plain `vim.ui.select` per question |
+| Goal (`/goal`, `:PiGoal`) | 1.10.0 | The extension fails to load: `/goal` and the Goal panel are unavailable — no crash |
 | Last validated | **1.1.0** | Newer versions are reported as *not validated yet* — a warning, not a failure |
 
 Run `pi --version` to check, and `:checkhealth pi` to see which floor each feature hits.

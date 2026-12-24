@@ -30,7 +30,7 @@ require("pi").setup({
 })
 ```
 
-`keymaps.global = false` skips all six and leaves registration entirely to you — the [Recommended extras](#recommended-extras) below are a starting point for that. The keys are documented in [Configuration](configuration.md).
+`keymaps.global = false` skips all seven and leaves registration entirely to you — the [Recommended extras](#recommended-extras) below are a starting point for that. The keys are documented in [Configuration](configuration.md).
 
 ## Inside π windows
 
@@ -54,6 +54,7 @@ What π² does bind on its own:
 - The [compactions timeline](#compactions-panel-picompactions) keys inside the list.
 - The [Loops panel](#loops-panel-piloop) keys inside the list.
 - The [Loop Console](#loop-console-piloop-console) keys inside the console float.
+- The [Goal panel](#goal-panel-pigoal) keys inside the list, and the [Goal form](#goal-form-goal-edit-pigoal-edit) keys inside the form.
 - The [Loop builder](#loop-builder-loop-piloop-form) keys inside the form.
 - The [sub-session viewer](#sub-session-viewer) keys inside the read-only float (loop-round transcripts are read-only: `<CR>` only notifies and never promotes or rebinds the tab).
 
@@ -126,6 +127,36 @@ The current panel has no preview float: full task detail, the prompt and rounds 
 | `?`, `g?` | Toggle the help overlay |
 
 The cursor line selects the task (and the round row on a detail pane); in a window at least 120 columns wide the list and detail render side by side, below that `q`/`<Esc>`/`<BS>` walk back to the list. Opening a round is read-only: it never revives or spawns a session.
+
+## Goal panel (`:PiGoal`)
+
+`:PiGoal` with no arguments toggles the Goal panel for the current tab's session (see
+[Usage → Goal](usage.md#goal) and [UI → Goal](ui.md#goal-pigoal)). All mappings are **buffer-local**
+on the shared panel buffer (filetype `pi-goal`):
+
+| Key | Action |
+| --- | --- |
+| `<Space>` | Pause / resume the current goal |
+| `e` | Open the Goal form (`/goal edit`) |
+| `x` | Clear the goal (confirms first) |
+| `q` | Close the panel |
+| `<Esc>` | Close the panel |
+| `?` | Toggle a help overlay listing these keys |
+
+A dim `PiPanelTitle` hint line under the title reads `? help · q close`.
+
+## Goal form (`/goal edit`, `:PiGoal edit`)
+
+`/goal edit`, `:PiGoal edit`, and `e` in the Goal panel open the Goal form (see
+[Goal → Form](goal.md#form-goal-edit) and [Interface → Goal](ui.md#goal-pigoal)). All mappings are
+**buffer-local** on the read-only form float (filetype `pi-goal-form`) and normal mode only:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the rows, without wrapping |
+| `<CR>` | Edit the selected field in an input dialog (multiline for Objective), or submit on the **Save goal** row |
+| `s` | Submit the form |
+| `q`, `<Esc>` | Cancel and close the form with no change to the goal |
 
 ## Loop builder (`/loop`, `:PiLoop form`)
 
@@ -213,6 +244,8 @@ Every π buffer gets a stable filetype, so you can target them from your own `Fi
 | `pi-compactions` | The [compaction timeline](usage.md#compaction-timeline-picompactions) panel (`:PiCompactions`) |
 | `pi-loops` | The [Loops panel](#loops-panel-piloop) list (`:PiLoop`) |
 | `pi-loop-console` | The [Loop Console](#loop-console-piloop-console) task center float (`:PiLoop console`) |
+| `pi-goal` | The [Goal panel](#goal-panel-pigoal) (`:PiGoal`) |
+| `pi-goal-form` | The [Goal form](#goal-form-goal-edit-pigoal-edit) float (`/goal edit`, `:PiGoal edit`, `e` in the Goal panel) |
 | `pi-loop-form` | The interactive [Loop builder](#loop-builder-loop-piloop-form) form float (bare `/loop`, `:PiLoop form`, `n` in the Loops panel) |
 | `pi-diff-review` | The `:PiDiff` session diff review file list (left area of the panel) |
 

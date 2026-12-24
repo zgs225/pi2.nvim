@@ -41,6 +41,7 @@
 ---@field aborted_notice string? Transient "Aborted" confirmation
 ---@field queue_count integer Number of pending (steer/follow-up) queue entries
 ---@field loop_summary pi.LoopSummary? Timed-loop summary for the loop statusline component (`nil` = no loops)
+---@field goal_summary pi.GoalSummary? Session-goal summary for the goal statusline component (`nil` = no goal)
 ---@field compaction_budget pi.CompactionBudget? Distance to pi's automatic compaction threshold (nil = unknown). Shape: `{ window, reserve, keep, threshold, pathological, enabled, invalid? }` — only threshold/enabled/pathological/invalid change the countdown
 
 ---@class pi.StatusLine
@@ -575,6 +576,45 @@ function builtin.loop(state)
     return text, "PiLoopCardMeta"
 end
 
+--- Session-goal summary: `◎ 3/100` (or `◎ 3` when the budget is unlimited),
+--- `◎ 3/100 ⏸` paused (with a short `budget_hit` suffix when present, e.g.
+--- `◎ 3/100 ⏸ tokens`), `◎ done` achieved, or `◎ blocked`. Hidden without a goal.
+function builtin.goal(state)
+    local summary = state.goal_summary
+    if type(summary) ~= "table" then
+        return nil
+    end
+    local info = summary --[[@as table]]
+    local status = info.status
+    if type(status) ~= "string" or status == "" then
+        return nil
+    end
+    local glyph = tostring(Config.options.labels.goal_message or "◎")
+    local turns_used = tonumber(info.turns_used) or 0
+    local max_turns = tonumber(info.max_turns) or 0
+    local turns_text = tostring(turns_used)
+    if max_turns > 0 then
+        turns_text = turns_text .. "/" .. tostring(max_turns)
+    end
+    if status == "active" then
+        return glyph .. " " .. turns_text, "PiGoalStatus"
+    elseif status == "paused" then
+        local text = glyph .. " " .. turns_text .. " ⏸"
+        if type(info.budget_hit) == "string" then
+            local dimension = vim.trim(info.budget_hit:gsub("[%s%z\1-\31]+", " "))
+            if dimension ~= "" then
+                text = text .. " " .. dimension
+            end
+        end
+        return text, "PiGoalStatusPaused"
+    elseif status == "achieved" then
+        return glyph .. " done", "PiGoalAchieved"
+    elseif status == "blocked" then
+        return glyph .. " blocked", "PiGoalBlocked"
+    end
+    return nil
+end
+
 --- off / minimal / low / medium / high / xhigh / max
 function builtin.thinking(state)
     if not state.model_reasoning or not state.thinking_level or state.thinking_level == "" then
@@ -607,6 +647,7 @@ local function new_state()
         aborted_notice = nil,
         queue_count = 0,
         loop_summary = nil,
+        goal_summary = nil,
         compaction_budget = nil,
     }
 end
@@ -834,6 +875,46 @@ function StatusLine:set_loop_summary(summary)
         return
     end
     self._state.loop_summary = summary
+    self:render()
+end
+
+--- Whether two goal summaries carry the same displayed fields.
+---@param a pi.GoalSummary?
+---@param b pi.GoalSummary?
+---@return boolean
+local function goal_summary_equal(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    local ta = a --[[@as table]]
+    local tb = b --[[@as table]]
+    if
+        ta.status ~= tb.status
+        or ta.turns_used ~= tb.turns_used
+        or ta.max_turns ~= tb.max_turns
+        or ta.paused_reason ~= tb.paused_reason
+    then
+        return false
+    end
+    -- `budget_hit` is optional and may not exist yet on one side: compare it
+    -- only when either summary carries the field (forward-compatible).
+    if (ta.budget_hit ~= nil or tb.budget_hit ~= nil) and ta.budget_hit ~= tb.budget_hit then
+        return false
+    end
+    return true
+end
+
+--- Set or clear the session-goal summary shown by the goal component.
+---@param summary pi.GoalSummary?
+function StatusLine:set_goal_summary(summary)
+    if goal_summary_equal(self._state.goal_summary, summary) then
+        self._state.goal_summary = summary
+        return
+    end
+    self._state.goal_summary = summary
     self:render()
 end
 

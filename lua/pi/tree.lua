@@ -7,6 +7,22 @@ local M = {}
 
 local Notify = require("pi.notify")
 
+--- Call an optional hook on the goal module (nil-safe and pcall'd, like the
+--- session manager's goal hooks). A raising hook is surfaced without breaking
+--- tree navigation.
+---@param hook string
+---@param session pi.Session
+local function call_goal_hook(hook, session)
+    local ok, Goal = pcall(require, "pi.goal")
+    if not ok or type(Goal) ~= "table" or type(Goal[hook]) ~= "function" then
+        return
+    end
+    local call_ok, err = pcall(Goal[hook], session)
+    if not call_ok then
+        Notify.warn("goal " .. hook .. " failed: " .. tostring(err))
+    end
+end
+
 -- Optional: reuse the chat's per-tool nerd-font icons as a lightweight marker so
 -- a tool-only turn reads as "the agent called <tool>", not as an empty line or
 -- as prose. pcall because the picker must still work if the chat UI module is
@@ -446,6 +462,10 @@ end
 function M._navigate(session, item, mode, instructions)
     local command = M.build_command(item.id, mode, instructions)
     session.chat:set_status({ type = "agent", text = mode == "none" and "Navigating…" or "Summarizing branch…" })
+    -- Bump the goal replacement epoch BEFORE the branch-changing RPC request,
+    -- so a digest the backend emits on session_tree is stamped at the NEW epoch
+    -- and therefore survives the reload's on_conversation_replaced.
+    call_goal_hook("on_conversation_started", session)
 
     local sent = session.rpc:send({ type = "prompt", message = command }, function(res)
         vim.schedule(function()

@@ -8,6 +8,7 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | --- | --- |
 | `PiUserMessageLabel` | Inline label in front of a user message |
 | `PiLoopMessageLabel` | Tag in front of a user message submitted by a timed loop (`  ↻ loop <id> · #<iteration>`; glyph from `labels.loop_message`) |
+| `PiGoalMessageLabel` | UI-only tag for a goal-driven turn (`◎ Goal · turn <n>/<max>`, or `◎ Goal · turn <n>` without a budget; glyph from `labels.goal_message`) and the `#<turn> <verdict>` prefix in the Goal panel's history (from `DiagnosticInfo`) |
 | `PiUserBody` | Body text of user messages |
 | `PiAgentResponseLabel` | Inline label in front of an agent response |
 | `PiDebugLabel` | Inline label for debug entries |
@@ -262,6 +263,31 @@ Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessi
 | `PiLoopConsoleSection` | Loop Console group headings (`Running`, `Waiting · Paused`, `Closed`, `task`, `rounds`, `activity`) |
 | `PiLoopConsoleSelected` | Selection bar on the selected console task or round row (cursorline background + bold; reverse fallback) and the cursor slot marker |
 | `PiLoopConsoleError` | Error detail in the Loop Console (`error:` line and failed-round detail) |
+
+## Goal panel
+
+| Group | Role |
+| --- | --- |
+| `PiGoalStatus` | Active goal status and `continue` verdicts in the Goal panel, and the active statusline `goal` component (from `DiagnosticInfo`) |
+| `PiGoalStatusPaused` | Paused goal status in the Goal panel and the paused statusline `goal` component (`⏸`) (from `DiagnosticWarn`) |
+| `PiGoalAchieved` | Achieved goal status and `done` verdicts in the Goal panel, and the statusline `◎ done` (from `DiagnosticOk`) |
+| `PiGoalBlocked` | Blocked goal status and `blocked` verdicts in the Goal panel, and the statusline `◎ blocked` (from `DiagnosticError`) |
+| `PiGoalSection` | Dimmed field labels in the Goal panel — status, objective, done when, verify command, turns, evaluator usage, latest verdict fields and history labels (from `Comment`) |
+
+The Goal panel reuses `PiPanelTitle` for its panel chrome (title, the `? help · q close` hint line and the empty-state detail).
+
+## Goal form
+
+| Group | Role |
+| --- | --- |
+| `PiGoalFormTitle` | Float title (`Edit goal`) of the Goal form window |
+| `PiGoalFormLabel` | Label column (`Objective:`, `Done when:`, `Turns:`, `Verify:`) of the form rows |
+| `PiGoalFormValue` | Value column of the form rows and the `Save goal` action label |
+| `PiGoalFormHint` | Hint/example line for the selected row and the key-hint line |
+| `PiGoalFormSelected` | Line background of the selected row in the form |
+| `PiGoalFormError` | Validation/submit error line in the form |
+
+The Goal form's float window uses `PiGoalFormTitle` as its `FloatTitle`.
 
 ## Loop Builder
 

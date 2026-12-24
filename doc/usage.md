@@ -280,7 +280,7 @@ Task state changes (`started`, `completed`, …) and every other custom extensio
 
 ## Loops
 
-A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes — at wall-clock times with a cron expression or `at=HH:MM`, or with `pace=auto` on a dynamic interval chosen by the model within configured bounds. By default (`context=reuse`) the loop submits the prompt as an ordinary user message to the session conversation; with `context=fresh` each round instead runs in its own clean-context `loop_round` child session (see [Context modes](#context-modes)). Loops are local to π² (no extension, no model tool): the plugin only submits the prompt to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool.
+A **loop** repeats a saved prompt in the current session on an interval — for example "check the test failures and fix one" every 10 minutes — at wall-clock times with a cron expression or `at=HH:MM`, or with `pace=auto` on a dynamic interval chosen by the model within configured bounds. By default (`context=reuse`) the loop submits the prompt as an ordinary user message to the session conversation; with `context=fresh` each round instead runs in its own clean-context `loop_round` child session (see [Context modes](#context-modes)). Loops are local to π² (no extension, no model tool): the plugin only submits the prompt to the session when it is idle, so the session's model, thinking level, tools, extensions, diff review and permission interception all apply unchanged — loops add no bypass and no LLM-facing tool. For an objective that should keep being pursued and evaluated until it is done, see [Goal](#goal).
 
 `/loop` appears in the prompt's `/` completion alongside the backend commands and the other [frontend-local commands](#slash-commands), with source metadata `local`. After `/loop ` on the first line, its arguments also complete in both completion paths — see [Prompt argument completion](#commands) under Commands.
 
@@ -426,6 +426,7 @@ Every loop has a `context` mode: `reuse` (the default, from `loop.context`) or `
 - **Expiry and max iterations.** A loop expires 30 days after creation by default (or sooner with `for=`); reaching expiry or `max=N` removes the loop with a notice. For a cron/at loop the default expiry still applies and may arrive before a far next occurrence, so the loop can expire without running again.
 - **Completion condition.** With `until=TEXT`, each round that settles without error and was not aborted is checked: if the visible text of the round's last assistant message contains `TEXT` (case-sensitive substring), the loop is removed with the notice `Loop <id> finished (completion condition met)`. Error and aborted rounds do not trigger it, and extra rounds from `/loop run` are checked the same way.
 - **No token or cost budget.** Loops do not meter tokens or cost; pause or stop them yourself.
+- **Deferred while a goal is active.** While the current session has an [active goal](#goal), the frontend defers timed loop rounds; loops resume once the goal pauses, finishes or is cleared.
 - **Persistent by default.** Loops are saved per session under `loop.persist_dir` (default `stdpath("data")/pi/loops`) and restored when that session is reopened, including after a Neovim restart: closing the session/tab, stopping its RPC process (`:PiStop`) or quitting preserves them. Saved records keep `context` and the recent fresh-round references (including `round_session_id`/`round_session_file`/`round_status`), and cron/at records keep their schedule fields (`cron`, optional `tz` and next wall time) with missed occurrences while closed not replayed; self-paced records keep `pace`/`self_paced`, their base interval, and `last_delay_ms`/`last_delay_reason`/`last_paced_at`/`last_delay_source`. Restoring revalidates every record — paused loops stay paused, a saved running loop returns waiting, a saved `running` round is marked `interrupted`, an overdue interval loop runs at most one catch-up round once the session is idle, future due times keep their remaining delay, and expired or `max=N`-reached loops are dropped. A restored loop still submits through the normal prompt path and obeys the same permissions and limits. Restoring does not auto-open the Loops panel; a notification reports the restored count (invalid or over-limit entries are dropped with a warning). Per-session files untouched for 30 days are pruned by a deferred, bounded sweep; `setup()` never reads or scans the loop directory. Stopping a loop saves the remaining list (stopping the last one deletes the saved record), and replacing the current conversation (`/new`, `:PiFork`, `:PiClone`, a `:PiTree` branch switch, or resuming another session into the tab) discards the current conversation's saved loops; resuming a session restores that session's own record. `loop.persist = false` disables all loop disk persistence (no reads or writes). Hiding the chat/UI (`:PiToggleChat`, closing the Loops panel) keeps them running.
 - **Corrupt records are isolated.** A damaged or unknown-version loop file warns once and is quarantined next to the original as `<key>.json.corrupt`, never crashing or blocking other sessions; invalid entries are dropped and the rest restored.
 - **No new permission model.** Each loop turn is a normal prompt submission through the session's chat path; it inherits the session's model/thinking/tools and any installed diff-review/permission extension. No LLM tool is registered; the model cannot create, list or manage loops.
@@ -450,7 +451,7 @@ Colours follow the round outcome (`PiLoopRoundRunning` / `PiLoopRoundSuccess` /
 `PiLoopRoundFailed` / `PiLoopRoundAborted` / `PiLoopRoundInterrupted`), a paused state
 `PiLoopCardWarn` and a waiting/compact summary `PiLoopCardMeta`; the count glyph comes from
 `labels.loop_message` (default `↻`). The default layout is `context`, `attention`, `queue`,
-`loop`, `compaction` on the left; configure it under `statusline.layout` (see
+`goal`, `loop`, `compaction` on the left; configure it under `statusline.layout` (see
 [Configuration](configuration.md#statusline)).
 
 ### Read-only rounds and history
@@ -579,6 +580,65 @@ bounded summary (`✓`, `✗`, `⚠` or `↻`), and a footer hints `<CR> expand`
 expanded it lists one row per ledger round (newest first, capped at 20). Long summaries wrap within
 the history width with a two-space continuation indent. `gL` on a card opens the Loop Console at
 that loop. See [Highlight groups → Loop task views](highlight-groups.md#loop-task-views).
+
+## Goal
+
+A **goal** is a single session-level objective that keeps being pursued until it is genuinely done. `/goal <objective> [--done <text>] [--turns N] [--tokens N] [--cost X] [--time <dur>] [--verify <cmd>]` sets it and starts the first goal turn immediately; an **independent evaluator model** (no tools) judges every goal-driven turn's evidence, an optional `--verify` shell command is the final completion gate, and guardrails pause the goal on no progress, evaluator failures, budget exhaustion (turns, tokens, cost or active time), abort/error, or a branch switch. The complete guide is [Goal](goal.md).
+
+| Command | Action |
+| --- | --- |
+| `/goal <objective> [--done <text>] [--turns N] [--tokens N] [--cost X] [--time <dur>] [--verify <cmd>]` | Set the session goal (asks before replacing an existing one) and start the first goal turn. `--turns` defaults to `goal.default_turns` (100); any non-negative integer within the JavaScript safe-integer range is accepted and `--turns 0` means no budget. `--tokens`/`--cost`/`--time` add token, USD and active-wall-clock budgets (`0`/absent = unlimited); `--done`/`--verify` are optional; without `--done`, the objective is the acceptance bar. |
+| `/goal` | Open/focus the [Goal panel](ui.md#goal-pigoal) and show the current status. |
+| `/goal edit` | Open the read-only Goal form (Objective / Done when / Turns / Tokens / Cost / Time / Verify). `j` / `k` moves between rows, `<CR>` edits the selected field or submits on **Save goal**, `s` saves, `q` / `<Esc>` cancels, and a rejected submit stays open on the offending field. |
+| `/goal pause` / `resume` / `clear` | Pause, resume or clear the goal. |
+| `/goal history` | Open the [Goal panel](ui.md#goal-pigoal) showing the recent evaluator verdicts. |
+| `/goal status` | Show the current goal status. |
+| `:PiGoal` | Toggle the [Goal panel](ui.md#goal-pigoal). |
+| `:PiGoal pause` / `resume` / `clear` | Mirror the slash subcommands (sent to the goal extension). |
+| `:PiGoal edit` / `history` / `status` | Open the Goal form / open the panel on history / open the panel on status. |
+
+### Goal form
+
+`/goal edit`, `:PiGoal edit`, and `e` in the Goal panel open the **Goal form**: a read-only,
+single-screen modal float (title `Edit goal`, filetype `pi-goal-form`) that edits the current goal's
+definition. It needs an existing goal (otherwise it warns
+`No goal to edit; start one with /goal <objective> ...`). One form is open per tab: opening it
+again focuses the existing form.
+
+Fields, top to bottom: **Objective** (required, multiline), **Done when** (optional), **Turns**
+(non-negative integer; empty falls back to `goal.default_turns` and shows the placeholder
+`(default N)`), **Verify** (optional shell command), and **Save goal** — the action row at the
+bottom. Newlines in Objective are shown flattened on its row but preserved when saved. Below the
+rows the form shows the selected row's hint/example, an `Error: <message>` line when the current
+values are invalid or a submit failed, and the key hint line
+`j/k move · <CR> edit · s save · q cancel`. Validation runs live while editing for the two local
+rules (empty objective -> `objective is required`; turns must be a non-negative integer; the
+extension's own limits apply when the update is sent); a rejected submit keeps the form open,
+selects the offending field and shows the error line.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the rows, without wrapping |
+| `<CR>` | Edit the selected field in an input dialog (multiline for Objective), or submit when **Save goal** is selected |
+| `s` | Submit the form |
+| `q`, `<Esc>` | Cancel: close the form with no change to the goal |
+
+The form is normal-mode only (buffer-local keys on the `pi-goal-form` buffer; it is read-only and
+refuses insert mode). Cancelling restores insert mode if you were typing when it opened. Submitting
+sends the same `/goal __update <base64url(json)>` payload and preserves the goal's id, state,
+counters, history and evaluator usage; a successful submit closes the float and a failed send
+keeps it open with the error line.
+
+Goal lifecycle and rules in brief:
+
+- **One goal per session**, persisted branch-aware as session custom entries (`pi2_goal_state` / `pi2_goal_digest`, not in LLM context). Fork/clone/`/tree` inherit the branch's goal; reopening a session or switching branches turns an `active` goal into `paused(recovered)` until `/goal resume`.
+- **Turn counting** — `turns_used` counts only goal-initiated turns (the initial `/goal` turn plus automatic continuations). User interjections do not count, do not trigger evaluation, and an active goal continues after the session settles. A positive `max_turns` reaching its limit pauses with `budget_exhausted`; edit `turns` and resume. `max_turns = 0` is unlimited.
+- **Independent evaluator** — after each settled goal turn, an independent model (session model by default, or `goal.evaluator.model` as `provider/modelId`, thinking `goal.evaluator.thinking_level` default `low`; an unavailable configured model falls back to the session model with a warning) receives the goal brief, the turn's assistant text plus a tool summary (bounded by `goal.evaluator_max_chars`, default 20000) and recent verdicts, and returns JSON `{ verdict: done|continue|blocked, reason, evidence[], progress, next_step }`. `done` requires evidence. Each attempt has a deadline of `goal.evaluator_timeout_ms` (default 120000) and is aborted on expiry; a timeout counts as a failed evaluation. Its usage is recorded through `pi.appendUsage` as kind `goal-evaluator` and in the goal's `evaluator_usage`.
+- **Verify gate** — when the evaluator says `done` and `verify` is set, the harness runs `sh -c <verify>` in the session cwd with `goal.verify_timeout_ms` (default 120000). `goal.verify_max_output_bytes` (default 8192) bounds the tail kept for feedback — it is not a kill threshold, so a green command that prints a lot is not turned into a failure. Exit 0 → `achieved`; non-zero/timeout → treated as `continue` with that tail attached as evidence (the next goal turn's prompt carries its first 300 characters). Both verdicts are recorded (`source` = `evaluator` / `verify`) and the failed verification counts towards `no_progress_limit` instead of resetting the streak. A configured verify command has the final say; `blocked` does not run it.
+- **Guardrails** — `goal.no_progress_limit` (default 3; `0` disables) consecutive `continue` verdicts with `progress = false` → `paused(no_progress)`; failed evaluations retry once and two consecutive turn failures → `paused(evaluator_error)`; goal turn error/abort → `paused(error)` / `paused(aborted)`; resume resets the no-progress streak and evaluator failures. `achieved` is terminal; `blocked` is resumable.
+- **Visibility** — goal turns are persisted custom messages (`pi2_goal_turn`) shown in history with the UI-only tag `◎ Goal · turn <n>/<max>` (`◎ Goal · turn <n>` without a budget; `labels.goal_message`, default `◎`), rendered as a caption with one blank line above and no blank line before the assistant turn — its label row in classic mode, or its first content row in grouped mode. The statusline `goal` component sits after `queue` in the default left layout ([Usage → Statusline](#statusline)); the Goal panel shows status, objective/done-when/verify, turns, evaluator tokens/cost, latest verdict and verdict history. Goal turns inherit the session's permissions and diff review and add no LLM tool.
+
+Configuration (`goal.*` and `labels.goal_message`) is under [Configuration](configuration.md), the Lua API under [API → Goals](api.md#goals), and the Goal panel keys under [Keymaps](keymaps.md#goal-panel-pigoal).
 
 ## Prompt history
 
@@ -718,7 +778,7 @@ Arguments, if the command takes any, follow on the same line:
 
 Only the first line is recognized as a command — everything else in the same message is treated as plain prompt text. This is a [pi backend convention](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md#get_commands), not a pi2.nvim restriction. If you want a command and a regular prompt to take effect together, send them as two separate messages.
 
-Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, a bare `/loop` opens the interactive [Loop Builder](#loop-builder-form) form, and `/loop <args>` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`).
+Several commands are handled locally instead of being sent: a bare `/new` starts a fresh conversation, a bare `/tree` opens the [session tree navigator](sessions.md#session-tree-navigation-pitree) (`:PiTree`), a bare `/fork` opens the [fork picker](sessions.md#fork-and-clone) (new session from a past user message), a bare `/clone` duplicates the current branch into a new session, a bare `/loop` opens the interactive [Loop Builder](#loop-builder-form) form, and `/loop <args>` starts (with an optional prompt, or the project/user `.pi/loop.md` default when omitted) or manages [timed loops](#loops) (a prompt starting with a reserved `/loop` subcommand word must be started with `:PiLoop start`). `/goal` is registered by the bundled goal extension and integrated by π²'s frontend: bare `/goal` opens/focuses the Goal panel, `/goal edit` opens the Goal form, and the remaining forms manage the session's [goal](#goal) — see [Goal → Commands](goal.md#commands).
 
 All five are part of the prompt's `/` completion alongside the backend commands, with source metadata `local` and a one-line description. A backend command of the same name always wins the dedupe: `/tree` normally shows the bundled tree extension's own entry (`tree.enabled`, on by default), and the local entry is only the fallback for when that extension is disabled or the command cache is still empty. `/new` is recognized after trimming surrounding whitespace; the frontend intercepts `/tree`, `/fork` and `/clone` only as the bare command (so `/tree <entryId> ...` still reaches the backend extension when enabled), while `/loop` takes the arguments described under [Loops](#loops).
 
@@ -751,7 +811,7 @@ Note that `pi.invoke` requires an active session — if no chat is running for t
 
 ## Completion
 
-The π prompt buffer ships with completion for `@mentions`, `/commands` and `/loop` arguments out of the box. Two integrations are provided:
+The π prompt buffer ships with completion for `@mentions`, `/commands` and `/loop` / `/goal` arguments out of the box. Two integrations are provided:
 
 **1. Built-in `completefunc` (always on).** Every π prompt buffer has a `completefunc` set, so completion works without any extra configuration. If you don't use a completion plugin, trigger it manually in insert mode with:
 
@@ -762,12 +822,13 @@ The π prompt buffer ships with completion for `@mentions`, `/commands` and `/lo
 This is the default Vim user-defined completion key. It will:
 
 - Complete `@path` mentions against the project files of the session's workspace (resolved relative to the session cwd, so a [worktree session](worktrees.md) completes against its checkout), plus [dynamic mention providers](#dynamic-mentions) (`@git-diff`, `@git-log`, `@lsp-errors`, `@quickfix`, and any custom `mention_providers`) ahead of file matches.
-- Complete `/commands` against the backend's command list plus the frontend-local commands (`/new`, `/tree`, `/fork`, `/clone`, `/loop`) — but only when the cursor is on the first line of the prompt and that line starts with `/`.
+- Complete `/commands` against the backend's command list plus the frontend-local commands (`/new`, `/tree`, `/fork`, `/clone`, `/loop`) — but only when the cursor is on the first line of the prompt and that line starts with `/`. `/goal` is not a frontend-local command: it is registered by the bundled goal extension, so it arrives with the backend's command list.
 - Complete `/loop` arguments after `/loop ` on the first line when you invoke `<C-x><C-u>` — interval/duration presets, start-option prefixes and their values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — with short hints in the popup's `menu`/`info`. Already-used options and incompatible combinations are filtered out, and argument completion stops once the prompt text begins; `@mention` completion takes over there. See [Loops → Commands](#commands).
+- Complete `/goal` arguments after `/goal ` on the first line — the subcommands (`pause`, `resume`, `clear`, `edit`, `history`, `status`) and flags (`--done`, `--turns`, `--tokens`, `--cost`, `--time`, `--verify`) with short hints in the popup's `menu`/`info`; completion stops once objective text starts.
 
-The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available; `/loop` argument candidates also carry a short description/hint (the built-in popup's `menu`/`info`, blink.cmp's `labelDetails.description`). The frontend-local `/loop` command's description is `Start a timed loop (opens a form without arguments)`.
+The completion popup shows source metadata for `/commands` (`extension`, `prompt`, `skill`, `local`) and the command description when available; `/loop` and `/goal` argument candidates also carry a short description/hint (the built-in popup's `menu`/`info`, blink.cmp's `labelDetails.description`). The frontend-local `/loop` command's description is `Start a timed loop (opens a form without arguments)`.
 
-**2. `blink.cmp` source (optional).** If you use [blink.cmp](https://github.com/Saghen/blink.cmp), pi2.nvim ships a source at `pi.completion.blink` that integrates natively with the blink popup, including auto-trigger on `@`, `/`, and `.`. It provides the same `/loop` argument completion as the built-in `completefunc` — interval/duration presets, option prefixes and values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — showing hints via `labelDetails.description`, with the same used-option and incompatible-combination filtering and the same stop once the prompt text begins. After `/loop `, blink's menu appears when you keep typing keyword characters of an argument name (e.g. `pa`) or invoke its manual completion key (e.g. `<C-Space>`); after accepting an option such as `pace=`, keep typing value characters or trigger completion manually for value candidates. Scope it to the π prompt filetype with `per_filetype` so it doesn't interfere with completion in your regular files:
+**2. `blink.cmp` source (optional).** If you use [blink.cmp](https://github.com/Saghen/blink.cmp), pi2.nvim ships a source at `pi.completion.blink` that integrates natively with the blink popup, including auto-trigger on `@`, `/`, and `.`. It provides the same `/loop` argument completion as the built-in `completefunc` — interval/duration presets, option prefixes and values (including `context=fresh|reuse`, default from `loop.context` and marked in the hint), management subcommands and active loop ids — showing hints via `labelDetails.description`, with the same used-option and incompatible-combination filtering and the same stop once the prompt text begins. It also offers `/goal` argument candidates (subcommands and flags with descriptions). After `/loop `, blink's menu appears when you keep typing keyword characters of an argument name (e.g. `pa`) or invoke its manual completion key (e.g. `<C-Space>`); after accepting an option such as `pace=`, keep typing value characters or trigger completion manually for value candidates. Scope it to the π prompt filetype with `per_filetype` so it doesn't interfere with completion in your regular files:
 
 ```lua
 require("blink.cmp").setup({
@@ -942,8 +1003,9 @@ The **center** group is centered in the window and has placement priority: when 
 | `spinner` | `⠋ Working… 12s · Thinking` | The agent is busy. The elapsed figure counts from the start of the run (the first `agent_start`) and keeps counting across mid-run status changes — compaction, retries, and the resumed `agent_start` after compaction — resetting only when the run ends. Switching the tab UI to a session that is still running in the background (parent ↔ child, or sibling children) continues that same clock; it does not restart at the moment you switch. While two or more concurrent tool calls are running it appends `· N tools` (`⠋ Working… 12s · 2 tools`) and pushes the change promptly rather than waiting for the next spinner tick; a lone running tool is left unannotated. While the double-<Esc> abort gesture is armed, the hint temporarily replaces the spinner; an `Aborted` confirmation outranks both |
 | `queue` | `⏵ 2` | There are pending steer/follow-up messages |
 | `loop` | `↻ 2 active · running` / `↻ 2 active · 1 paused` / `⏸ 2 paused` | Active timed loops in the current session ([Loops](#loops)): running loops win the label, otherwise waiting loops (with paused count appended), otherwise all paused. Hidden when there are no loops; glyph from `labels.loop_message` (`↻`), all-paused uses `⏸`. |
+| `goal` | `◎ 3/100` / `◎ 3` / `◎ 3/100 ⏸` / `◎ 3/100 ⏸ tokens` / `◎ done` / `◎ blocked` | The current session's [goal](#goal). Hidden with no goal. Active shows the turn count (`turns_used/max_turns`; just `turns_used` when `max_turns = 0`), paused appends `⏸` (followed by the exhausted budget dimension when one is recorded), `achieved` shows `done`, `blocked` shows `blocked`; glyph from `labels.goal_message` (`◎`). Highlighted `PiGoalStatus` / `PiGoalStatusPaused` / `PiGoalAchieved` / `PiGoalBlocked`. |
 
-The default left layout is `context`, `attention`, `queue`, `loop`, `compaction`. Any component that has nothing to show returns `nil` and is silently skipped (along with its adjacent separator).
+The default left layout is `context`, `attention`, `queue`, `goal`, `loop`, `compaction`. Any component that has nothing to show returns `nil` and is silently skipped (along with its adjacent separator).
 
 ### Component config
 

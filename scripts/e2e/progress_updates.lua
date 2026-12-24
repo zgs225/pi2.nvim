@@ -1225,6 +1225,7 @@ local function group_p(port)
         "title.ts",
         "scoped-models.ts",
         "todo.ts",
+        "goal.ts",
         "ask.ts",
         "subagent.ts",
         "compaction.ts",

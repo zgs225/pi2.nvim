@@ -132,6 +132,23 @@ describe("stats.format_tokens", function()
         assert.are.equal("10M", Stats.format_tokens(9950000))
         assert.are.equal("123M", Stats.format_tokens(123000000))
     end)
+
+    it("formats billions with one decimal below 9.95B", function()
+        assert.are.equal("1.3B", Stats.format_tokens(1300000000))
+        assert.are.equal("9.9B", Stats.format_tokens(9900000000))
+    end)
+
+    it("rounds to whole B from 9.95B up", function()
+        assert.are.equal("10B", Stats.format_tokens(9950000000))
+        assert.are.equal("123B", Stats.format_tokens(123000000000))
+    end)
+
+    it("moves to the next unit before the mantissa can reach four digits", function()
+        assert.are.equal("999k", Stats.format_tokens(999499))
+        assert.are.equal("1.0M", Stats.format_tokens(999500))
+        assert.are.equal("999M", Stats.format_tokens(999499999))
+        assert.are.equal("1.0B", Stats.format_tokens(999500000))
+    end)
 end)
 
 describe("stats.first_user_message", function()

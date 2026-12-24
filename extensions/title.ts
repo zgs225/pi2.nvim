@@ -11,7 +11,8 @@
  * Two phases (see `doc/sessions.md#auto-session-titles`):
  *
  *  T1 `turn_end` with `turnIndex === 0` — a draft, built from the *cleaned user
- *  text only*. The first assistant turn is deliberately ignored: 28.5% of them
+ *  text only*, or from the `/goal` objective when the session has no user
+ *  message. The first assistant turn is deliberately ignored: 28.5% of them
  *  carry no text at all and 99% of the rest are `I'll start by…` narration, so
  *  it dilutes attention instead of adding signal.
  *
@@ -56,6 +57,7 @@ import {
 	buildBasis,
 	buildPrompt,
 	finalizeTitle,
+	goalObjectiveBasis,
 	loopFallbackTitle,
 	parseLoopTitleTrigger,
 	pickSiblingNames,
@@ -270,21 +272,37 @@ function userTextBasis(ctx: ExtensionContext, cfg: TitleConfig, rawText: string)
 }
 
 /**
- * T1 material: the cleaned first user message.
+ * T1 material: the cleaned first user message (or a `/goal` objective when the
+ * session has no user message).
  *
  * The first assistant turn is deliberately ignored (see the module comment).
  */
 function firstBasis(ctx: ExtensionContext, cfg: TitleConfig): string {
 	const entries = contextEntries(ctx);
+	let basisText = "";
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;
 		const message = entry.message as { role?: unknown; content?: unknown } | undefined;
 		if (message === null || typeof message !== "object" || message.role !== "user") continue;
 		const text = messageText(message);
 		if (text.trim() === "") continue;
-		return userTextBasis(ctx, cfg, text);
+		basisText = stripUserPreamble(text, USER_BUDGET);
+		break;
 	}
-	return "";
+	// A `/goal` session has no user message: its objective stands in for one.
+	if (basisText === "") basisText = goalObjectiveBasis(entries);
+	if (basisText === "") return "";
+	const avoidNames =
+		cfg.avoidSiblings > 0
+			? pickSiblingNames(ctx.sessionManager.getSessionDir(), {
+					limit: cfg.avoidSiblings,
+					excludeFile: ctx.sessionManager.getSessionFile(),
+				})
+			: [];
+	return buildBasis(
+		{ userText: basisText, assistantText: "", toolLines: [], avoidNames },
+		{ user: USER_BUDGET, assistant: 0, tools: 0, avoid: cfg.avoidSiblings },
+	);
 }
 
 /**

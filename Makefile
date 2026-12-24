@@ -47,6 +47,11 @@
 #   make e2e-search-tools — real-pi e2e: the bundled search-tools extension rewrites the bash snippet/description and adds grep/find/ls guidelines (needs pi + ripgrep + fd; fake provider, no account; local-only, not CI)
 #   make e2e-parallel-tools — real-pi e2e: two bash calls in ONE assistant message really overlap on the wire (plus an interleaved-streaming scenario), and the plugin keeps their blocks in emission order (needs pi; fake provider, no account)
 #   make e2e-progress-updates — real-pi e2e: recorded fake-provider wire proves every production prompt rule reaches the model, the L1 system prompt stays byte-constant, the L2 5-call trigger/reset/consecutive cap fire (the 120 s time trigger is unit-tested), the real todo extension's synthetic [todo] note is ignored, context_with_system keeps mid-conversation system patches and prefix intact, and reminders are never persisted (needs pi; fake provider, no account)
+#   make e2e-goal — real-pi e2e: the bundled `/goal` extension runs a real autonomous loop — a goal turn
+#                  calling a tool, independent tool-free evaluator calls, the verify gate rewriting
+#                  `done` (and accepting a verbose-but-green verify that exceeds the output cap),
+#                  budget/pause/resume/clear guardrails, persisted `pi2_goal_state` entries and a
+#                  `paused(recovered)` digest on resume (needs pi; fake provider, no account)
 #   make e2e-subagent-failure — real-pi e2e: a failed child run reaches the parent as a failed item (needs pi; not CI)
 #   make e2e-subagent-worktree — real-pi e2e: a spawn item's assigned worktree is the child's real cwd (needs pi; not CI)
 #   make test-ts — TypeScript pure-logic unit tests for `extensions/*.ts`
@@ -133,7 +138,7 @@ RUFF_BIN ?= ruff
 
 export LUAJIT_BIN
 
-.PHONY: test test-ts title-eval smoke bench bench-render format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools e2e-progress-updates
+.PHONY: test test-ts title-eval smoke bench bench-render format style lint docs-links check check-selftest gui-selftest check-list parse e2e e2e-reaper e2e-worktrees e2e-bg-delivery e2e-bg-stop e2e-bg-reconcile e2e-bg-stdin e2e-bg-report e2e-bg-panel e2e-bg-ownership e2e-subagent-failure e2e-subagent-worktree e2e-bg-fallback e2e-bg-wake e2e-bg-wake-gate e2e-bg-deadline e2e-bg-until e2e-bg-logs e2e-compaction e2e-search-tools e2e-parallel-tools e2e-progress-updates e2e-goal
 
 test:
 	PLENARY_PATH=$(PLENARY_PATH) RENDER_MARKDOWN_PATH=$(RENDER_MARKDOWN_PATH) \
@@ -143,7 +148,7 @@ test:
 # TS pure-logic unit tests (node:test, Node 22.6+ native type stripping).
 # Hermetic: no pi process, no provider, no network.
 test-ts:
-	$(NODE_BIN) --test extensions/title-core.test.ts extensions/progress-updates-core.test.ts
+	$(NODE_BIN) --test extensions/title-core.test.ts extensions/progress-updates-core.test.ts extensions/goal-core.test.ts
 
 # Offline title-quality eval gate: samples real sessions, regenerates titles with
 # the CURRENT prompt/basis code, and compares 6 metrics against the audited
@@ -323,6 +328,14 @@ e2e-parallel-tools:
 # runs in CI.
 e2e-progress-updates:
 	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/progress_updates.lua
+
+# Real-pi e2e for the bundled `/goal` extension: one objective, automatic goal
+# turns, an independent (tool-free) evaluator call per settled turn, the verify
+# gate that rewrites `done` into `continue`, the budget/pause/resume/clear
+# guardrails, and the `paused(recovered)` digest a resumed session re-emits.
+# Needs the pi binary only (fake provider, no account).
+e2e-goal:
+	$(NVIM_BIN) --headless -u $(MIN_INIT) -l scripts/e2e/goal.lua
 
 # Real-pi e2e for a failed child run (quota/auth/network error) surfacing as a
 # failed batch item with the provider reason instead of an empty `ok`. Uses a

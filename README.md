@@ -14,7 +14,7 @@
 [![Neovim](https://img.shields.io/badge/Neovim-0.10%2B-green.svg?logo=neovim)](https://neovim.io)
 [![pi](https://img.shields.io/badge/pi-0.65.2%2B-blue.svg)](https://pi.dev)
 
-**π²** (pi2.nvim) is a coding agent for Neovim, built on the [pi](https://pi.dev) engine. It drives `pi --mode rpc` and supplies what the engine leaves to the editor: the agent's own tab — it takes the tab over when you call it and hands your buffer back, cursor intact, when it hides — edits you approve in a two-way diff, sessions and sub-sessions per tab, and isolated git worktrees for parallel work. Code is something you look at on demand rather than something that holds half the screen: `gf` on a path in the conversation opens it in its own tab, and `:q` puts you back with the agent. The Lua namespace keeps the `pi` name for compatibility — you still `require("pi")` and use the `:Pi*` commands.
+**π²** (pi2.nvim) is a coding agent for Neovim, built on the [pi](https://pi.dev) engine. Hand it a goal and it pursues it autonomously across turns — an independent evaluator judges each turn's evidence, a verify command has the final say, and guardrails pause instead of burning budget — or put recurring work on a schedule with loops. Run sub-sessions in parallel in isolated git worktrees, steer them mid-run, and review an edit in a two-way diff before it lands. It takes the tab over when you call it and hands your buffer back, cursor intact, when it hides; `gf` opens a path from the conversation in its own tab and `:q` returns you to the agent. The Lua namespace keeps the `pi` name for compatibility — you still `require("pi")` and use the `:Pi*` commands.
 
 <!-- GitHub's Markdown sanitizer drops <video> and never embeds a repository-hosted
      .mp4, so the hero is an animated GIF committed to the repo and the mp4 is the
@@ -95,29 +95,32 @@ Hand this to your coding agent:
 
 ## What you get
 
-- **Agent-first by default** — `<leader>ap` takes over the current tab and gives it back, with your buffer and cursor, when the agent hides; on a tab with several windows the agent opens its own tab instead of squeezing into a split. Code is one `gf` away and opens in its own tab, so the agent column never shrinks. → [Interface](doc/ui.md)
-- **Ask with real context** — `@mentions` (files, `#L12-20` ranges, `@git-diff`, `@lsp-errors`, `@quickfix`, your own providers), slash commands, image attachments, and `!` direct bash. → [Usage](doc/usage.md#mentions)
-- **Review before it lands** — with the diff-review extension from [`contrib/permission/`](contrib/permission/README.md) installed, an `edit`/`write` is intercepted into a two-way diff you can edit, annotate with review notes, accept or reject — that interception is opt-in: π² ships no permission system, and without the extension edits land directly. `:PiDiff` needs no extension and reviews everything the session already changed. → [Diff review](doc/diff-review.md)
-- **Plan and track** — the agent keeps a `todo_write` checklist mirrored into the `:PiTodo` panel, and `:PiCompactions` gives every compaction a row with jump/diff/re-run. → [Todo list](doc/usage.md#todo-list)
-- **Loops on a schedule** — `/loop 10m [prompt]`, `/loop pace=auto 10m [prompt]`, `/loop cron="0 9 * * 1-5" tz=Asia/Shanghai [prompt]` or `/loop at=09:30 [prompt]` (or `:PiLoop start …`) repeats a prompt in the current session, with interval, self-paced `pace=auto` or strict cron/`at=HH:MM` schedules (optional IANA `tz=`, DST-aware, optional jitter), an optional `context=fresh` mode that runs each round in a clean `loop_round` child session, Claude-style safety limits (1-minute floor, 30-day expiry, 50 loops, one turn at a time, pause on abort/3 errors), and `until=TEXT`. The fresh loop UI is unified around a read-only task projection and a per-session ledger: **task cards** update in place in the chat history (`<CR>` expands the round list; `gL` opens the **Loop Console** task center at that task), `:PiLoop` toggles a compact live panel, `:PiLoop console` is the task center (`:PiLoop form` opens the Loop Builder), `:PiSessions` shows grouped loop rows with live progress, the statusline `loop` component shows the running task or active counts, and rounds open in the read-only viewer (never revived or promoted). `loop.keep_rounds` trims only session-tree manifest rows, not the ledger or read-only rounds; history caps (200 rounds/loop, 500 events, last 4 MiB) report truncation and older rounds are not backfilled; a fresh loop parent gets a deterministic `Loop: …` title fallback even with AI titles off. Loops are session-scoped and persisted per session by default (`loop.persist = false` disables persistence), and add no LLM tools. → [Loops](doc/usage.md#loops)
-- **Parallelise** — a parent session spawns sub-sessions with their own model and thinking level, watches them live in a read-only viewer, and steers them with `dispatch_subagents` / `wait_subagents`. → [Sessions](doc/sessions.md#sub-sessions)
-- **Isolate** — `:PiNewTab worktree=<name>` gives a conversation its own git checkout, with `pi.worktree_apply` / `worktree_ship` / `worktree_remove` for the git side. → [Worktrees](doc/worktrees.md)
-- **Stay in flow** — blocking requests land in an attention queue instead of stealing focus, a finished turn notifies you, queued steer and follow-up messages are labelled, and buffers the agent edits reload in place. The same attention and run state reaches your terminal tab — idle, working, done, blocked or failed — through OSC 7501, so you can watch it from outside Neovim. → [Attention](doc/attention.md), [Terminal status](doc/attention.md#terminal-status-osc-7501)
-- **Let the model ask you** — the `ask` tool poses up to four multiple-choice questions in a vim-keyed float, so a decision only you can make comes back as an answer. → [The ask tool](doc/ask.md)
-- **Extend the engine** — TypeScript extensions, twelve of them bundled (sub-agents, todo, background tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance, progress-update guidance). → [Extensions](doc/extensions.md)
+- **Pursue a goal autonomously** — `/goal <objective> [--done <text>] [--verify <cmd>]` keeps scheduling turns until an independent evaluator and your verify command agree it is done; guardrails pause instead of burning budget, a model-maintained `.pi/goal.md` plan steers the next turn, and the Goal panel (`:PiGoal`) keeps it supervised. → [Goal](doc/goal.md)
+- **Loop on a schedule** — `/loop 10m [prompt]`, five-field `cron` with `tz`, `at=HH:MM`, or self-paced `pace=auto` intervals, with `context=fresh` clean rounds and `until=TEXT` stops; bare `/loop` or `:PiLoop form` opens the interactive Loop Builder, and loops persist per session in the Loops panel (`:PiLoop`) and statusline `loop` component. The fresh loop UI is unified around a read-only task projection and a per-session ledger: **task cards** update in place in the chat history (`<CR>` expands the round list; `gL` opens the **Loop Console** task center at that task), `:PiLoop console` is the task center, `:PiSessions` shows grouped loop rows with live progress, and rounds open in the read-only viewer (never revived or promoted); `loop.keep_rounds` trims only session-tree manifest rows, not the ledger or read-only rounds, history caps (200 rounds/loop, 500 events, last 4 MiB) report truncation and older rounds are not backfilled, and a fresh loop parent gets a deterministic `Loop: …` title fallback even with AI titles off. → [Loops](doc/usage.md#loops), [Loop Builder](doc/usage.md#loop-builder-form)
+- **Parallelise and steer sub-sessions** — a parent spawns sub-sessions with their own model and thinking level, watches them stream read-only, waits on batches, and sends mid-run steering with `message_subagent`; per-child tool allowlists and optional worktrees keep parallel workers out of each other's files. → [Sessions](doc/sessions.md#sub-sessions), [Worktrees](doc/worktrees.md#sub-sessions)
+- **Review before it lands** — with the diff-review extension from [`contrib/permission/`](contrib/permission/README.md) installed, an `edit`/`write` is intercepted into a two-way diff you can edit, annotate with review notes, accept or reject; that interception is opt-in: π² ships no permission system, and without the extension edits land directly. `:PiDiff` needs no extension and reviews everything the session already changed. → [Diff review](doc/diff-review.md)
+- **Stay in flow** — blocking requests queue into an attention queue instead of stealing focus, a finished turn notifies you, the `ask` tool poses up to four multiple-choice questions in a vim-keyed float, and long commands can run as background bash tasks in `:PiTasks`. The same run state reaches your terminal tab — idle, working, done, blocked or failed — through OSC 7501. → [Attention](doc/attention.md), [Terminal status](doc/attention.md#terminal-status-osc-7501), [The ask tool](doc/ask.md), [Background tasks](doc/usage.md#background-tasks)
+- **Isolate** — `:PiNewTab worktree=<name>` gives a conversation its own git checkout at `<repo>/.worktrees/<name>`, with `pi.worktree_apply` / `worktree_ship` / `worktree_remove` for the git side; sub-session spawn items can borrow or create their own checkout. → [Worktrees](doc/worktrees.md)
+- **Editor-native, with grouped rendering** — `<leader>ap` takes the tab over and hands your buffer and cursor back; the default grouped layout folds a run of thinking and tool calls into one summary row with a live activity row while it executes and pinned failure rows plus a per-file edit ledger while collapsed (`<Tab>` expands, `gf` opens a path in its own tab, `:q` returns). Mentions (`@path#L12-20`, `@git-diff`, `@lsp-errors`, `@quickfix`), slash completion, the `:PiTodo` checklist, `:PiCompactions` and faithful transcript replay are built in. → [Grouped rendering](doc/usage.md#grouped-assistant-rendering), [Usage](doc/usage.md), [Interface](doc/ui.md)
+- **Extend the engine** — TypeScript extensions are first-class, with thirteen bundled: goal, sub-agents, todo, background bash tasks, ask, compaction, titles, vision, model scope, tree, search tools, parallel-tool guidance and progress-update guidance. → [Extensions](doc/extensions.md)
 
 ## Screenshots
 
 <table>
   <tr>
-    <td align="center"><img src="assets/chat.png" alt="three-column chat"><br><sub>Chat in the side layout: conversation, sessions on the left, todo and tasks on the right.</sub></td>
-    <td align="center"><img src="assets/tools.png" alt="tool and thinking blocks"><br><sub>Tool blocks, a thinking block and an inline tool in one turn.</sub></td>
-    <td align="center"><img src="assets/diff-review.png" alt="diff review"><br><sub>A proposed edit in the two-way diff review, with a review note.</sub></td>
+    <td align="center"><img src="assets/chat.png" alt="grouped chat, side layout"><br><sub>Grouped chat in the side layout: a turn folded into one run with its edit ledger, beside Todo and Tasks.</sub></td>
+    <td align="center"><img src="assets/tools.png" alt="expanded run with tool blocks"><br><sub>The same turn with its run expanded: thinking block, inline read and the edit diff.</sub></td>
+    <td align="center"><img src="assets/diff-review.png" alt="diff review"><br><sub>A proposed edit in the two-way diff review, with the keymap dialog open.</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="assets/subsessions.png" alt="sub-sessions viewer"><br><sub>The read-only sub-session viewer streaming a child, next to the background tasks panel.</sub></td>
-    <td align="center"><img src="assets/sessions.png" alt="sessions overview"><br><sub><code>:PiSessions</code>: every live session and its children in one tree.</sub></td>
+    <td align="center"><img src="assets/subsessions.png" alt="sub-session viewer"><br><sub>The read-only sub-session viewer showing the child's module explanation while the background task runs.</sub></td>
+    <td align="center"><img src="assets/sessions.png" alt="sessions overview"><br><sub><code>:PiSessions</code>: the parent session, its child and a second session in one tree.</sub></td>
     <td align="center"><img src="assets/model-picker.png" alt="model picker"><br><sub><code>:PiSelectModel</code> over the models your setup curates.</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="assets/goal.png" alt="goal panel"><br><sub>The Goal panel on an achieved goal: budget, usage, latest verdict and history beside the chat.</sub></td>
+    <td align="center"><img src="assets/loop-builder.png" alt="loop builder form"><br><sub>The Loop Builder form filled with a 15m interval, 5 max rounds and a custom prompt.</sub></td>
+    <td align="center"><img src="assets/ask.png" alt="ask float"><br><sub>The <code>ask</code> float on question 2 of 3, with the completed first question shown as a chip.</sub></td>
   </tr>
 </table>
 
@@ -182,7 +185,7 @@ Provider credentials, the model catalogue and `enabledModels` live on the engine
 ## Requirements
 
 - **Neovim 0.10+**
-- **`pi` CLI in `$PATH`** — **0.65.2+** overall. Per-feature floors: the [vision fallback](doc/usage.md#vision-fallback) needs **0.81.0+**, [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, [progress-update reminders](doc/extensions.md#bundled-progress-update-extension-extensionsprogress-updatests) **0.87.0+**, deleting a queued message **1.1.0+**
+- **`pi` CLI in `$PATH`** — **0.65.2+** overall, last validated against **1.1.0**. Per-feature floors: [auto session titles](doc/sessions.md#auto-session-titles) **0.44.0+**, the [vision fallback](doc/usage.md#vision-fallback) **0.81.0+**, [model-scope mirroring](doc/models.md#version-compatibility) **0.83.0+**, the [background tasks](doc/usage.md#background-tasks) extension **0.85.1+**, [progress-update reminders](doc/extensions.md#bundled-progress-update-extension-extensionsprogress-updatests) **0.87.0+**, the compaction extension and the [ask tool](doc/ask.md) **1.6.0+**, deleting a queued message **1.1.0+**, the [goal](doc/extensions.md#bundled-goal-extension-extensionsgoalts) extension **1.10.0+**; `cli.args` flags are version-gated separately (`--no-mcp` / `--tools` wildcards **1.0.4+**, `--tools` `+name`/`-name` **1.1.0+**).
 - **[`render-markdown.nvim`](https://github.com/MeanderingProgrammer/render-markdown.nvim)** — required by the default renderer (`render.engine = "render-markdown"`); `render.engine = "builtin"` is the treesitter fallback
 - Optional: `nvim-treesitter`'s `markdown` parser for nicer history highlighting, [`img-clip.nvim`](https://github.com/HakonHarnes/img-clip.nvim) for `:PiPasteImage`, `blink.cmp` for completion in the prompt buffer
 
@@ -192,7 +195,7 @@ Run `:checkhealth pi` to verify all of it.
 
 ### Commands
 
-Every `:Pi*` command is documented next to the feature it drives, and [API](doc/api.md) lists all of them with their Lua counterparts. The entry points you reach for first: `:Pi`, `:PiNewTab`, `:PiContinue`, `:PiResume`, `:PiSessions`, `:PiDiff`, `:PiTodo`, `:PiTasks`, `:PiLoop`, `:PiSelectModel`.
+Every `:Pi*` command is documented next to the feature it drives, and [API](doc/api.md) lists all of them with their Lua counterparts. The entry points you reach for first: `:Pi`, `:PiNewTab`, `:PiContinue`, `:PiResume`, `:PiSessions`, `:PiDiff`, `:PiTodo`, `:PiTasks`, `:PiLoop`, `:PiGoal`, `:PiSelectModel`.
 
 ### Guides
 
@@ -204,6 +207,7 @@ Every `:Pi*` command is documented next to the feature it drives, and [API](doc/
 | [Configuration](doc/configuration.md) | The full annotated `setup()` reference and project trust |
 | [Models](doc/models.md) | Model and thinking-level config, pickers, provider auth, version compatibility |
 | [Usage](doc/usage.md) | Prompt, mentions, slash commands, attachments, tool blocks, todo list, compaction, statusline |
+| [Goal](doc/goal.md) | Session goals: `/goal`, independent evaluator, verify gate, guardrails, panel/form, persistence and API |
 | [Sessions](doc/sessions.md) | One session per tab, continue/resume, sub-sessions, tree navigation, rewinding and cloning a conversation, compaction |
 | [Diff review](doc/diff-review.md) | The two-way review, review notes, `:PiDiff`, the permission-extension protocol |
 | [Attention](doc/attention.md) | The attention queue, dialogs, notifications, queue inspection |
@@ -222,4 +226,4 @@ Bug reports and pull requests are welcome. Before pushing, `make test`, `make sm
 
 ## Credits
 
-Powered by the [pi](https://pi.dev) engine. The visual foundation began as [`alex35mil/pi.nvim`](https://github.com/alex35mil/pi.nvim); π² has since grown into an independent agent. MIT licensed, upstream copyright retained.
+Powered by the [pi](https://pi.dev) engine. The visual foundation began as [`alex35mil/pi.nvim`](https://github.com/alex35mil/pi.nvim) by Alex Fedoseev; π² has since grown into an independent agent. MIT licensed, upstream copyright (Alex Fedoseev) retained alongside the project's own.

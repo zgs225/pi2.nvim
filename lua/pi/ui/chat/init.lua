@@ -1832,6 +1832,29 @@ function Chat:_send_message(queue_type)
         return
     end
 
+    -- `/goal ...` is dispatched locally: presentation commands open the panel
+    -- or edit form, while start/control subcommands go straight to the backend
+    -- extension command over RPC (no optimistic user message: an extension
+    -- command is consumed by pi and never becomes conversation content).
+    if trimmed == "/goal" or trimmed:match("^/goal%s") then
+        local session = require("pi.sessions.manager").get()
+        if not session then
+            Notify.warn("No active session")
+            self._prompt:clear_text()
+            return
+        end
+        local ok, Goal = pcall(require, "pi.goal")
+        local handled = false
+        if ok and type(Goal) == "table" and type(Goal.handle_slash) == "function" then
+            local handled_ok, result = pcall(Goal.handle_slash, session, trimmed)
+            handled = handled_ok and result == true
+        end
+        if handled then
+            self._prompt:clear_text()
+            return
+        end
+    end
+
     if text == "" and self._attachments:count() == 0 then
         return
     end
@@ -2155,6 +2178,18 @@ function Chat:set_loop_summary(summary)
     local statusline = self._prompt:statusline()
     if statusline then
         statusline:set_loop_summary(summary)
+    end
+end
+
+--- Push the current goal summary to the statusline; `nil` clears it.
+---@param summary pi.GoalSummary?
+function Chat:set_goal_summary(summary)
+    if not self._prompt or type(self._prompt.statusline) ~= "function" then
+        return
+    end
+    local statusline = self._prompt:statusline()
+    if statusline then
+        statusline:set_goal_summary(summary)
     end
 end
 
@@ -2604,8 +2639,9 @@ end
 --- Append ONE dim system-note line to the chat history (the UI-only mirror of
 --- a background-task report the model already received).
 ---@param chunks table[] list of `{text, hl?}` pairs for one line
-function Chat:append_system_note(chunks)
-    self._history:append_system_note(chunks)
+---@param opts? { gap_above?: boolean, tight_below?: boolean }
+function Chat:append_system_note(chunks, opts)
+    self._history:append_system_note(chunks, opts)
 end
 
 --- Append a compaction summary block to the chat history.

@@ -584,8 +584,9 @@ end
 
 --- Open the side panels configured to come up with the chat
 --- (`tasks_panel.open_with_chat` / `todo.panel.open_with_chat` /
---- `loop.panel.open_with_chat`) — the `:PiTasks` / `:PiTodo` / `:PiLoop`
---- counterpart of `sessions_list.auto_open`.
+--- `loop.panel.open_with_chat` / `goal.panel.open_with_chat`) — the
+--- `:PiTasks` / `:PiTodo` / `:PiLoop` / `:PiGoal` counterpart of
+--- `sessions_list.auto_open`.
 ---
 --- Deliberately called from `Layout:show()`, next to the sessions hook, so every
 --- path that makes the chat visible (initial open, `set_layout`, `set_mode`,
@@ -613,6 +614,13 @@ local function open_with_chat_panels()
     local loop_cfg = (Config.options.loop or {}).panel or {}
     if loop_cfg.open_with_chat then
         require("pi.ui.loops").open()
+        opened = true
+    end
+    local goal_cfg = (Config.options.goal or {}).panel or {}
+    if goal_cfg.open_with_chat then
+        -- Auto mode: a panel opened with the chat must never steal focus and
+        -- must not clear the user's closed-goal suppression.
+        require("pi.ui.goal").open("auto")
         opened = true
     end
     return opened

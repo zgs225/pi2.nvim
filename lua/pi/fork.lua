@@ -19,6 +19,22 @@ local M = {}
 local Notify = require("pi.notify")
 local Dialog = require("pi.ui.dialog")
 
+--- Call an optional hook on the goal module (nil-safe and pcall'd, like the
+--- session manager's goal hooks). A raising hook is surfaced without breaking
+--- fork/clone.
+---@param hook string
+---@param session pi.Session
+local function call_goal_hook(hook, session)
+    local ok, Goal = pcall(require, "pi.goal")
+    if not ok or type(Goal) ~= "table" or type(Goal[hook]) ~= "function" then
+        return
+    end
+    local call_ok, err = pcall(Goal[hook], session)
+    if not call_ok then
+        Notify.warn("goal " .. hook .. " failed: " .. tostring(err))
+    end
+end
+
 --- Max characters of a forkable message shown in the picker preview.
 local MAX_FRAG = 120
 
@@ -135,6 +151,10 @@ end
 ---@param entry_id string
 function M._do_fork(session, entry_id)
     session.chat:set_status({ type = "agent", text = "Forking…" })
+    -- Bump the goal replacement epoch BEFORE the fork RPC request, so a digest
+    -- the backend emits for the forked conversation is stamped at the NEW
+    -- epoch and therefore survives reload_messages' on_conversation_replaced.
+    call_goal_hook("on_conversation_started", session)
     local sent = session.rpc:send({ type = "fork", entryId = entry_id }, function(res)
         vim.schedule(function()
             session.chat:set_status(nil)
@@ -171,6 +191,10 @@ function M.clone()
     end
 
     session.chat:set_status({ type = "agent", text = "Cloning…" })
+    -- Bump the goal replacement epoch BEFORE the clone RPC request, so a digest
+    -- the backend emits for the cloned conversation is stamped at the NEW
+    -- epoch and therefore survives reload_messages' on_conversation_replaced.
+    call_goal_hook("on_conversation_started", session)
     local sent = session.rpc:send({ type = "clone" }, function(res)
         vim.schedule(function()
             session.chat:set_status(nil)

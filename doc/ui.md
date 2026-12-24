@@ -77,15 +77,15 @@ A session owns its tab, and the three columns fill it:
   switches to `panels.prompt.bash_title` (`bash`) while the prompt starts with `!`.
 - **Side columns** exist only while at least one panel holds them; a closing panel gives its width
   back to the chat column. Each panel picks its column with `position` (`sessions_list.position`,
-  `todo.panel.position`, `tasks_panel.position`, `loop.panel.position`); `"top"` / `"bottom"` are
+  `todo.panel.position`, `tasks_panel.position`, `loop.panel.position`, `goal.panel.position`); `"top"` / `"bottom"` are
   legacy rows, not columns.
 - **Stacking order** inside a column is `order`: `sessions_list.order = 1`, `loop.panel.order = 1`,
-  `todo.panel.order = 2`, `tasks_panel.order = 3`, `compaction.panel.order = 4`. Lower sits first
+  `todo.panel.order = 2`, `goal.panel.order = 2`, `tasks_panel.order = 3`, `compaction.panel.order = 4`. Lower sits first
   (the top of a left/right column), which is why the plan sits *above* the background tasks on the
   right.
 - **Column width** is owned by the first panel of that column in stacking order: the left column is
-  `sessions_list.width` (`0.2`), the right one is `todo.panel.width` (`0.2`), or `loop.panel.width`
-  (`0.2`) when the Loops panel is on top, because the first panel of a column owns it.
+  `sessions_list.width` (`0.2`), the right one is `todo.panel.width` (`0.2`), or `loop.panel.width` /
+  `goal.panel.width` (`0.2`) when that panel is on top, because the first panel of a column owns it.
   `0.55 + 0.2 + 0.2 = 0.95` leaves room for separators and winbars. Column height is shared among
   its panels proportionally; `todo.panel.height` (`0.5`) is the todo panel's share.
 
@@ -114,10 +114,10 @@ deliberate, and the answer is never to shrink the agent. Code comes to you when 
 
 ## Panels
 
-All five panels are toggled by their command and share one rule: `:PiToggleChat` hides and
+All six panels are toggled by their command and share one rule: `:PiToggleChat` hides and
 re-shows the chat *and* the panels that were open, and reopening is per panel — a panel you closed
 stays closed. Each panel is a window on a shared buffer with a stable filetype (`pi-sessions`,
-`pi-todo`, `pi-tasks`, `pi-compactions`, `pi-loops`) that your own `FileType` autocmds can target.
+`pi-todo`, `pi-tasks`, `pi-compactions`, `pi-loops`, `pi-goal`) that your own `FileType` autocmds can target.
 
 ### Sessions (`:PiSessions`)
 
@@ -261,6 +261,73 @@ bar (`PiLoopConsoleSelected`). Everything is read-only except those explicit con
 round calls the sub-session viewer's read-only `open_round`, and the console never spawns, revives
 or rebinds a session. The console loads lazily and refreshes when the loop projection changes.
 
+### Goal (`:PiGoal`)
+
+`:PiGoal` (no arguments) or `pi.goals()` toggles the **Goal** panel: a read-only view of the current
+tab session's single [goal](goal.md), in the shared side-panel container at the `goal.panel.*`
+options (defaults: right column, `width = 0.2`, `height = 0.4`, `order = 2`, `auto_open = true` —
+opens without stealing focus when the active session has an active goal — and `open_with_chat =
+false`). With no session it shows the panel's empty state; with no goal it shows
+`No goal in this session` (also when the tab has no session) with the detail `start one with /goal <objective> ...`. With a goal it
+shows the panel title `Goal · <status> (<paused_reason>) · <id>`, then rows for `Status`,
+`Objective`, `Done when`, `Verify command`, `Budget` (`turns 3/10 · tokens 1.2M/2.0M · cost $0.42/$5.00 ·
+wall 12m/2h`; a `0` limit renders as `unlimited`, and a dimension whose used value reached its limit is
+highlighted with `PiGoalStatusPaused`), `Usage` (`1.2M tok · $0.42 · 12m` for the goal's own turns,
+followed by `(evaluator 0.3M tok · $0.08)` for the evaluator calls; token figures are abbreviated as
+`1.2k`/`1.3B`, durations as `12m`/`2h 05m`), the latest evaluator verdict (reason, evidence, next step, progress),
+and the verdict history (newest first). Long field values soft-wrap at the panel width (the panel
+scrolls with the cursor keys when focused); the header chrome is clipped. Status and verdict rows use `PiGoalStatus` /
+`PiGoalStatusPaused` / `PiGoalAchieved` / `PiGoalBlocked`; field labels use `PiGoalSection`.
+Auto-open opens the panel for an active goal in the current tab without stealing focus and
+remembers a goal you closed, so the same goal does not pop open again. `goal.panel.open_with_chat`
+opens it through the same non-focusing auto mode, so showing the chat never steals the cursor or
+clears that closed-goal memory.
+
+| Key | Action |
+| --- | --- |
+| `<Space>` | Pause / resume the current goal |
+| `e` | Open the Goal form (`/goal edit`) |
+| `x` | Clear the goal (the backend shows its confirmation dialog first) |
+| `q` | Close the panel |
+| `<Esc>` | Close the panel |
+| `?` | Toggle the help overlay |
+
+All keys are buffer-local on the `pi-goal` panel buffer; a dim `PiPanelTitle` hint line under the
+title reads `? help · q close` (the rows start one line lower), and `?` opens a focusless help float
+titled ` goal ` listing `<Space>` pause/resume, `e` edit, `x` clear, `q` / `<Esc>` close and `?` help.
+The Goal form is a separate read-only, single-screen modal float (title `Edit goal`, filetype
+`pi-goal-form`) opened by `/goal edit`, `:PiGoal edit` or `e` in the Goal panel; it needs an existing
+goal (otherwise it warns `No goal to edit; start one with /goal <objective> ...`). One form is kept
+per tab: opening it again focuses the existing float. It is normal-mode only (the read-only buffer
+refuses insert mode), and cancelling restores insert mode when it was opened from insert mode.
+The rows are **Objective** (required, multiline), **Done when** (optional), **Turns** (non-negative
+integer; empty falls back to `goal.default_turns` and shows the placeholder `(default N)`),
+**Tokens** (non-negative integer token budget; empty = unlimited), **Cost** (non-negative USD amount,
+fractions allowed; empty = unlimited), **Time** (duration budget like `90s`, `10m`, `2h`, `1d`;
+empty = unlimited), **Verify** (optional shell command), and the **Save goal** action row. Newlines in Objective are
+shown flattened on its row but preserved when saved. Each row renders its label with
+`PiGoalFormLabel` and its value with `PiGoalFormValue`; the selected row gets a
+`PiGoalFormSelected` line highlight. Below the rows, in order, the selected row's hint/example and
+the key hint line `j/k move · <CR> edit · s save · q cancel` use `PiGoalFormHint`, and an
+`Error: <message>` line for invalid values or a failed submit uses `PiGoalFormError`; the float
+window uses `PiGoalFormTitle` as its `FloatTitle`. Validation runs live while editing (empty
+objective -> `objective is required`; turns and tokens must be non-negative integers, cost a
+non-negative number, time a duration like `2h`), a rejected submit
+keeps the float open, selects the offending field and shows the error line, and a failed send
+keeps it open with the error line. Submitting sends the same `/goal __update <base64url(json)>`
+payload, preserves id/state/counters/history/evaluator usage, and closes the float on success.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up between the rows, without wrapping |
+| `<CR>` | Edit the selected field in an input dialog (multiline for Objective), or submit on the **Save goal** row |
+| `s` | Submit the form |
+| `q`, `<Esc>` | Cancel and close the form with no change to the goal |
+
+All keys are buffer-local on the `pi-goal-form` buffer. See [Goal → Form](goal.md#form-goal-edit),
+[Usage → Goal](usage.md#goal), [Keymaps → Goal form](keymaps.md#goal-form-goal-edit-pigoal-edit)
+and [Configuration → Layout and panels](configuration.md#layout-and-panels).
+
 ### Loop builder (`/loop`, `:PiLoop form`)
 
 The **Loop Builder** is a single-screen modal form float (title `Loop Builder`, filetype
@@ -309,7 +376,7 @@ literal separators (any other string), or custom component functions. A componen
 show is skipped **together with its separator**. The center group is centered and has priority: on
 a narrow window the left and right groups are truncated into what remains.
 
-The shipped groups are `left = { context, attention, queue, loop, compaction }`, `center = { spinner }`,
+The shipped groups are `left = { context, attention, queue, goal, loop, compaction }`, `center = { spinner }`,
 `right = { model, " · ", thinking }`, so a busy turn reads
 `63.9%/200k  ⏵ 1  󰏗 37k   ⠋ Working… 12s   deepseek-flash@cpa · max`.
 | Component | Config keys (`statusline.components.*`) | Shows |
@@ -317,6 +384,7 @@ The shipped groups are `left = { context, attention, queue, loop, compaction }`,
 | `context` | `icon`, `warn = 70`, `error = 90` | Context usage, `63.9%/200k` — `?/200k` while unknown; coloured past the thresholds |
 | `attention` / `queue` | `attention.icon`, `attention.hidden_icon`, `attention.counter = false`, `queue.icon` | Pending attention requests (`󰵚`, `󰵚 2` with `counter`, `󰆆` while every one is minimized) / queued steer and follow-up messages |
 | `loop` | — (glyph from `labels.loop_message`) | Active timed loops (closed loops never contribute): hidden when there are none. With a running fresh round it shows that task — `⏵ <title> · R<n>[/<m>] · <status> [mm:ss]` (or without a title `⏵ R<n> <status>`), `⏸` when paused — highlighted by round outcome (`PiLoopRoundRunning` / `PiLoopRoundSuccess` / `PiLoopRoundFailed` / `PiLoopRoundAborted` / `PiLoopRoundInterrupted`, `PiLoopCardWarn` for paused, `PiLoopCardMeta` for waiting). Otherwise nested active counts: all paused `⏸ N paused` (`PiLoopCardWarn`); one waiting `↻ 1 active · waiting · next mm:ss` (`PiLoopCardMeta`); multiple `↻ N active` plus ` · N running` / ` · N waiting` / ` · N paused` parts (`PiLoopRoundRunning` when anything runs, else `PiLoopCardMeta`). Glyph from `labels.loop_message` (default `↻`). See [Usage → Loops](usage.md#loops) and [Usage → Statusline](usage.md#statusline) |
+| `goal` | — (glyph from `labels.goal_message`) | The current session's goal: hidden when none; active `◎ turns_used/max_turns` (or `◎ turns_used` when `max_turns = 0`), paused appends `⏸` followed by the optional `budget_hit` dimension when set (e.g. `◎ 3/100 ⏸ tokens`), achieved `◎ done`, blocked `◎ blocked`; highlighted by `PiGoalStatus` / `PiGoalStatusPaused` / `PiGoalAchieved` / `PiGoalBlocked`. See [Goal](goal.md) and [Usage → Statusline](usage.md#statusline) |
 | `compaction` | `icon = false`, `countdown = "near"`, `near = 80` | Auto-compaction is on; with `countdown` it also carries the distance to the threshold (`󰏗 37k`) — the shipped `"near"` only past `near` percent |
 | `spinner` | `spinner` (top level) | Busy spinner with the run's elapsed time and current status. When two or more tool calls are running concurrently it appends a `· N tools` suffix (`⠋ Working… 12s · 2 tools`); a single running tool is left unannotated. The suffix is pushed as soon as the running count changes, not on the next spinner tick |
 | `model` / `thinking` | `icon = false`, `provider = "ambiguous"`, `provider_aliases = { cliproxyapi = "cpa" }` / `icon = false`, `colored = true`, `levels.<level>.{icon,text,hl}` | Active model with the provider suffix attached under the default `provider = "ambiguous"` (`@<alias>`, e.g. `deepseek-flash@cpa`; `@<alias>:<host>` for endpoint ambiguity) — soft-dropped on narrow windows; `"always"` attaches `@<alias>` unconditionally and `"never"` hides it — and the active thinking level as a full lowercase word (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), coloured per level by default |
@@ -554,7 +622,9 @@ engine reports one.
 
 ### Turn markers
 
-`turn_separator` (`true`) inserts one extra blank line between turns — whitespace only, no rule.
+`turn_separator` (`true`) inserts one extra blank line between turns — whitespace only, no rule. A goal-turn
+note is a caption: one blank line above it, then the assistant turn follows with no blank line between — its
+label row immediately below in classic mode, or the turn's first content row in grouped mode.
 `turn_stats` (`true`) appends the run's generation speed to the completion marker as inline virtual
 text: `· 12s`, or `· 12s · 58 tok/s` when a rate is measurable. A run under a second gets no
 duration unless it also has a rate, and a run with no meaningful number gets no marker. This marker
@@ -637,7 +707,7 @@ require("pi").setup({
     render = { engine = "render-markdown" },
     statusline = {
         layout = {
-            left = { "context", "  ", "attention", "  ", "queue", "  ", "loop", "  ", "compaction" },
+            left = { "context", "  ", "attention", "  ", "queue", "  ", "goal", "  ", "loop", "  ", "compaction" },
             center = { "spinner" },
             right = { "model", " · ", "thinking" },
         },
