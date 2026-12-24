@@ -279,14 +279,19 @@ options (defaults: right column, `width = 0.2`, `height = 0.4`, `order = 2`, `au
 opens without stealing focus when the active session has an active goal — and `open_with_chat =
 false`). With no session it shows the panel's empty state; with no goal it shows
 `No goal in this session` (also when the tab has no session) with the detail `start one with /goal <objective> ...`. With a goal it
-shows the panel title `Goal · <status> (<paused_reason>) · <id>`, then rows for `Status`,
+shows the shared panel header — the goal glyph from `labels.goal_message` (default `◎`), the panel
+name and the status (`◎ Goal · active`, or `◎ Goal · paused (<paused_reason>)`; the goal id is not
+shown) — then rows for `Status`,
 `Objective`, `Done when`, `Verify command`, `Budget` (`turns 3/10 · tokens 1.2M/2.0M · cost $0.42/$5.00 ·
 wall 12m/2h`; a `0` limit renders as `unlimited`, and a dimension whose used value reached its limit is
 highlighted with `PiGoalStatusPaused`), `Usage` (`1.2M tok · $0.42 · 12m` for the goal's own turns,
 followed by `(evaluator 0.3M tok · $0.08)` for the evaluator calls; token figures are abbreviated as
 `1.2k`/`1.3B`, durations as `12m`/`2h 05m`), the latest evaluator verdict (reason, evidence, next step, progress),
-and the verdict history (newest first). Long field values soft-wrap at the panel width (the panel
-scrolls with the cursor keys when focused); the header chrome is clipped. Status and verdict rows use `PiGoalStatus` /
+and the verdict history (newest first). A value stays on its label's row while it fits; when it does
+not, the label keeps its own row and the value moves below it as a block indented one level deeper
+(a nested row such as `reason` indents its block past its own label), and `Budget`/`Usage` break
+between their dimensions rather than inside one. The wrapping happens in the renderer, so the panel
+never falls back to column 0; the header chrome is clipped. Status and verdict rows use `PiGoalStatus` /
 `PiGoalStatusPaused` / `PiGoalAchieved` / `PiGoalBlocked`; field labels use `PiGoalSection`.
 Auto-open opens the panel for an active goal in the current tab without stealing focus and
 remembers a goal you closed, so the same goal does not pop open again. `goal.panel.open_with_chat`

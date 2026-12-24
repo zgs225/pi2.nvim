@@ -217,16 +217,20 @@ See [Sessions → Goal state across branches](sessions.md#goal-state-across-bran
 `:PiGoal` (no arguments) or `pi.goals()` **toggles** the Goal panel for the current tab's session;
 `/goal` with no arguments (and `/goal history`) **opens** it. It reuses the shared side-panel container and lives at `goal.panel.*` (defaults: `position = "right"`, `width = 0.2`, `height = 0.4`, `order = 2`, `auto_open = true`, `open_with_chat = false`). Filetype is `pi-goal`; the panel is shared per buffer/command like the other side panels and does **not** steal focus when auto-opened for an active goal. `panel.open_with_chat` opens it in the same non-focusing auto mode with the chat, and an auto-opened panel neither steals the cursor nor forgets a goal you closed.
 
-The panel title carries `Goal · <status> (<paused_reason>) · <id>` (the paused reason only when present). Rows show:
+The panel title is the shared side-panel header — the goal glyph from `labels.goal_message` (default `◎`, the same mark the chat history puts in front of a goal turn), the panel name and the status: `◎ Goal · active`, or `◎ Goal · paused (<paused_reason>)`. The goal id is not shown; it is an implementation handle, not something the title needs to carry. Rows show:
 
 - `Status: active | paused | achieved | blocked` (with the paused reason in parentheses);
 - `Objective: …`, `Done when: …` (`(not set)` when empty) and `Verify command: …`;
 - `Budget: turns <used>/<max> · tokens <used>/<max> · cost $<used>/$<max> · wall <used>/<max>`, with `unlimited` for any dimension whose limit is `0`; the exhausted dimension is highlighted when the goal paused on a budget;
-- `Usage: <total> tok · $<cost> · <active time>` for the goal's own turns, followed by `(evaluator <total> tok · $<cost>)` for the independent evaluator, abbreviated like every other token figure in the UI (`1.2k`, `10M`, `1.3B`);
-- the latest verdict: `Latest verdict: #<turn> <verdict>`, `reason`, each `evidence` item, optional `next step`, and `progress: yes/no` (`(none)` before the first verdict);
+- `Usage: <total> tok · $<cost> · <active time> · (evaluator <total> tok · $<cost>)` for the goal's own turns and the independent evaluator, abbreviated like every other token figure in the UI (`1.2k`, `10M`, `1.3B`);
+- the latest verdict: `Latest verdict: #<turn> <verdict>`, then `reason`, each `evidence` item, optional `next step`, and `progress: yes/no` as nested rows (`(none)` before the first verdict);
 - `History: N entries · newest first` followed by `#<turn> <verdict>[ <source>] — <reason>` rows, or `(none)`.
 
-Field labels use `PiGoalSection`; the status and verdict values use the semantic goal groups. The panel chrome is the shared container: the title line, then a dim `PiPanelTitle` hint line `? help · q close`, so the rows start one line lower. Long row values soft-wrap at the panel width (the panel scrolls with the cursor keys when focused), while the header chrome is clipped. The empty state shows the headline `No goal in this session` with the detail `start one with /goal <objective> ...`. Auto-open opens the panel for an active goal in the current tab without stealing focus and remembers a goal you closed, so the same goal does not pop open again.
+Field labels use `PiGoalSection`; the status and verdict values use the semantic goal groups. The panel chrome is the shared container: the title line, then a dim `PiPanelTitle` hint line `? help · q close`, so the rows start one line lower.
+
+**Layout.** A value stays on its label's row while it fits (`Status: active`). When it does not — the panel is narrow by design, `goal.panel.width` defaults to `0.2` — the label keeps its own row and the value moves below it as a block indented one level deeper, so a long objective reads as one field instead of running back to the panel's left margin. A nested row (`reason`, `evidence`, `next step`, `progress` under `Latest verdict`) indents its block past its own label, keeping the nesting readable. Wrapping happens in the renderer, not through the window's `'wrap'` (which breaks at column 0), so every buffer row is a real row: the line ↔ row mapping the cursor keys and highlight chunks rely on stays exact. `Budget` and `Usage` break between their dimensions (`turns 3/10`, `tokens 1.2M/2.0M`), never inside one. The header chrome is clipped when the panel is narrower than the title.
+
+The empty state shows the headline `No goal in this session` with the detail `start one with /goal <objective> ...`. Auto-open opens the panel for an active goal in the current tab without stealing focus and remembers a goal you closed, so the same goal does not pop open again.
 
 | Key | Action |
 | --- | --- |

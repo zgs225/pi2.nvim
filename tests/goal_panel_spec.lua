@@ -394,7 +394,7 @@ describe("goal panel", function()
                 "Done when: exit 0",
                 "Verify command: make test",
                 "Budget: turns 3/10 · tokens 1.2M/2.0M · cost $0.42/$5.00 · wall 12m/2h",
-                "Usage: 1.2M tok · $0.42 · 12m   (evaluator 1.5k tok · $0.01)",
+                "Usage: 1.2M tok · $0.42 · 12m · (evaluator 1.5k tok · $0.01)",
                 "",
                 "Latest verdict: #3 continue",
                 "  reason: still failing",
@@ -404,8 +404,8 @@ describe("goal panel", function()
                 "  progress: no",
                 "",
                 "History: 2 entries · newest first",
-                "#3 continue — third",
-                "#2 continue — second",
+                "  #3 continue — third",
+                "  #2 continue — second",
             }
             assert.are.same(expected, row_lines())
             local rows = Panel._rows()
@@ -417,9 +417,9 @@ describe("goal panel", function()
             local header = Panel._header_lines()
             local b = assert(panel_buf())
             local lines = panel_lines()
-            assert.are.equal("  Goal · paused (no_progress) · goal0001", lines[2])
+            assert.are.equal("  ◎ Goal · paused (no_progress)", lines[2])
             assert.are.equal("  Status: paused (no_progress)", lines[header + 1])
-            assert.are.equal("  #2 continue — second", lines[header + #expected])
+            assert.are.equal("    #2 continue — second", lines[header + #expected])
             assert.is_truthy(panel_text():find("Objective: make tests pass", 1, true))
             assert.is_true(hls_on_line(b, header + 1).PiGoalStatusPaused)
             assert.is_true(hls_on_line(b, header + 1).PiGoalSection)
@@ -498,7 +498,7 @@ describe("goal panel", function()
                 "Done when: (not set)",
                 "Verify command: (not set)",
                 "Budget: turns 5/unlimited · tokens 0/unlimited · cost $0.00/unlimited · wall 0s/unlimited",
-                "Usage: 0 tok · $0.00 · 0s   (evaluator 0 tok · $0.00)",
+                "Usage: 0 tok · $0.00 · 0s · (evaluator 0 tok · $0.00)",
                 "",
                 "Latest verdict: (none)",
                 "",
@@ -545,9 +545,93 @@ describe("goal panel", function()
             Panel.open()
             assert.are.same({}, Panel._rows())
             local text = panel_text()
-            assert.are.equal("  Goal", panel_lines()[2])
+            assert.are.equal("  ◎ Goal", panel_lines()[2])
             assert.is_truthy(text:find("No goal in this session", 1, true))
             assert.is_truthy(text:find("start one with /goal <objective> ...", 1, true))
+        end)
+
+        it("titles the panel with the goal glyph and the status only", function()
+            goals_by_session[session] = make_goal({ status = "active", paused_reason = nil })
+            Panel.open()
+            assert.are.equal("  ◎ Goal · active", panel_lines()[2])
+            assert.is_nil(panel_text():find("goal0001", 1, true), "the goal id is not title material")
+        end)
+
+        it("follows labels.goal_message for the title glyph", function()
+            local saved = Config.options.labels.goal_message
+            Config.options.labels.goal_message = "◉"
+            goals_by_session[session] = make_goal({ status = "active", paused_reason = nil })
+            Panel.open()
+            assert.are.equal("  ◉ Goal · active", panel_lines()[2])
+            Config.options.labels.goal_message = saved
+        end)
+
+        it("moves a value that does not fit below its label as an indented block", function()
+            test_panel_width = 32
+            goals_by_session[session] = make_goal({
+                objective = "a long objective that cannot fit beside its label",
+            })
+            Panel.open()
+            local lines = panel_lines()
+            local header = Panel._header_lines()
+            -- The label keeps its own row; the value starts one level deeper and
+            -- every wrapped row keeps that indent (no fallback to column 0).
+            assert.are.equal("  Objective:", lines[header + 2])
+            assert.are.equal("    a long objective that cannot", lines[header + 3])
+            assert.are.equal("    fit beside its label", lines[header + 4])
+            for i = header + 3, header + 4 do
+                assert.is_truthy(lines[i]:match("^    %S"), "row " .. i .. " must hang under the block indent")
+            end
+        end)
+
+        it("keeps a short value on its label's row", function()
+            test_panel_width = 32
+            goals_by_session[session] = make_goal({ objective = "short", done_when = "exit 0" })
+            Panel.open()
+            local header = Panel._header_lines()
+            local lines = panel_lines()
+            assert.are.equal("  Objective: short", lines[header + 2])
+            assert.are.equal("  Done when: exit 0", lines[header + 3])
+        end)
+
+        it("breaks the budget between dimensions, never inside one", function()
+            test_panel_width = 32
+            goals_by_session[session] = make_goal()
+            Panel.open()
+            local lines = panel_lines()
+            local header = Panel._header_lines()
+            assert.are.equal("  Budget:", lines[header + 5])
+            assert.are.equal("    turns 3/10", lines[header + 6])
+            assert.are.equal("    tokens 1.2M/2.0M", lines[header + 7])
+            assert.are.equal("    cost $0.42/$5.00", lines[header + 8])
+            assert.are.equal("    wall 12m/2h", lines[header + 9])
+        end)
+
+        it("indents a nested field's block past the nested label", function()
+            test_panel_width = 32
+            goals_by_session[session] = make_goal({
+                last_verdict = {
+                    turn = 3,
+                    verdict = "continue",
+                    reason = "a reason long enough that it has to wrap onto several rows",
+                    evidence = {},
+                    progress = false,
+                },
+            })
+            Panel.open()
+            local lines = panel_lines()
+            local header = Panel._header_lines()
+            -- `  reason:` sits under `Latest verdict`; its block goes one level
+            -- deeper again, so the nesting stays readable.
+            local reason_row
+            for i = header + 1, #lines do
+                if lines[i] == "    reason:" then
+                    reason_row = i
+                    break
+                end
+            end
+            assert.is_not_nil(reason_row, "the nested reason label keeps its own row")
+            assert.is_truthy(lines[reason_row + 1]:match("^      %S"), "the nested block indents past its label")
         end)
 
         it("restores modifiable after rendering and warns when render fails", function()

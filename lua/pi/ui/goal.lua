@@ -10,6 +10,13 @@
 --- except it never steals focus and remembers the goal id the user closed so
 --- the same goal does not pop open again.
 ---
+--- The rows are laid out for a narrow column: a value stays on its label's row
+--- while it fits, otherwise the label keeps its own row and the value moves
+--- below it as a block indented one level deeper (see `push_units_field`).
+--- Wrapping happens here rather than through the window's `'wrap'`, which would
+--- break at column 0 and punch through the panel's margin; every buffer row is
+--- therefore a real row, keeping the line ↔ row mapping exact.
+---
 --- The edit form (`open_form`) is a read-only, normal-mode float with the same
 --- interaction model as the Loop Builder (lua/pi/ui/loop_form.lua): seven value
 --- rows (objective / done when / turns / tokens / cost / time / verify) plus a
@@ -25,6 +32,7 @@ local Ft = require("pi.filetypes")
 local Highlights = require("pi.ui.highlights")
 local PanelHeader = require("pi.ui.panel_header")
 local Stats = require("pi.stats")
+local Text = require("pi.ui.chat.text")
 local Workspace = require("pi.ui.workspace")
 
 local ns = vim.api.nvim_create_namespace("pi-goal-panel")
@@ -75,6 +83,12 @@ local session_resolver = nil
 ---@type table<pi.TabId, pi.GoalFormState>
 local active = {}
 
+--- The panel's header shell (pi.ui.panel_header): 2-space indent, icon, name
+--- and the goal status — the same container as :PiTodo / :PiTasks /
+--- :PiCompactions, so the four panels read as one column. The icon is the
+--- glyph the chat history already puts in front of a goal turn
+--- (`labels.goal_message`, default `◎`), so the panel and the transcript it
+--- describes share one mark.
 ---@type pi.PanelSpec
 local TITLE_SPEC = {
     name = "Goal",
@@ -302,6 +316,27 @@ end
 
 -- Formatting helpers ---------------------------------------------------------
 
+--- Default glyph in front of a goal turn / the Goal panel title.
+local DEFAULT_GOAL_GLYPH = "◎"
+
+--- The glyph the chat history puts in front of a goal turn
+--- (`labels.goal_message`, default `◎`). The panel title reuses it so the panel
+--- and the transcript it describes share one mark; config is read at call time
+--- so a live `setup()` reaches an open panel.
+---@return string
+local function goal_glyph()
+    local options = type(Config.options) == "table" and Config.options or {}
+    local labels = type(options.labels) == "table" and options.labels or {}
+    local value = labels.goal_message
+    if type(value) == "string" then
+        local cleaned = sanitize_line(value)
+        if cleaned ~= "" then
+            return cleaned
+        end
+    end
+    return DEFAULT_GOAL_GLYPH
+end
+
 ---@param status any
 ---@return string
 local function status_hl(status)
@@ -409,26 +444,36 @@ local function turn_usage_totals(goal)
     }
 end
 
---- `1.2M tok · $0.42 · 12m   (evaluator 0.3M tok · $0.08)`.
+--- The goal's own spend as `1.2M tok · $0.42 · 12m`, plus the evaluator's as a
+--- trailing `(evaluator 0.3M tok · $0.08)`.
+---
+--- Returned as units so the row builder can break between the spend figures
+--- and the evaluator note (never inside `1.2M tok`) when the panel is narrow.
 ---@param goal table
 ---@param used number
----@return string
-local function usage_value(goal, used)
+---@return pi.GoalUnit[]
+local function usage_units(goal, used)
     local spend = turn_usage_totals(goal)
-    local parts = {
-        Stats.format_tokens(spend.total_tokens) .. " tok",
-        format_cost(spend.cost),
-        format_duration(used),
-    }
     local evaluator = type(goal.evaluator_usage) == "table" and goal.evaluator_usage or {}
     local eval_tokens = (tonumber(evaluator.input_tokens) or 0) + (tonumber(evaluator.output_tokens) or 0)
     local eval_cost = tonumber(evaluator.cost) or 0
-    return table.concat(parts, " · ")
-        .. string.format(
-            "   (evaluator %s tok · %s)",
-            Stats.format_tokens(math.max(0, eval_tokens)),
-            format_cost(eval_cost)
-        )
+    ---@type pi.GoalUnit[]
+    return {
+        { spans = { { text = Stats.format_tokens(spend.total_tokens) .. " tok" } } },
+        { spans = { { text = format_cost(spend.cost) } } },
+        { spans = { { text = format_duration(used) } } },
+        {
+            spans = {
+                {
+                    text = string.format(
+                        "(evaluator %s tok · %s)",
+                        Stats.format_tokens(math.max(0, eval_tokens)),
+                        format_cost(eval_cost)
+                    ),
+                },
+            },
+        },
+    }
 end
 
 ---@param rows pi.PanelRow[]
@@ -438,17 +483,238 @@ local function push_row(rows, line, chunks)
     rows[#rows + 1] = { line = line, chunks = chunks }
 end
 
+--- A run of a value with its own highlight (a status, a verdict, an exhausted
+--- budget dimension). The row builder stitches the runs into one line and
+--- shifts their ranges onto whatever row they land on.
+---@class pi.GoalSpan
+---@field text string
+---@field hl? string
+
+--- A value that must not be broken across rows (`turns 3/10`, `1.2M tok`,
+--- `(evaluator 1.5k tok · $0.01)`): only a unit wider than the row budget is
+--- word-wrapped.
+---@class pi.GoalUnit
+---@field spans pi.GoalSpan[]
+
+--- Extra indent of a value block that moved below its label (a long
+--- Objective / Budget / verdict reason). Added to the shell indent, so a value
+--- block reads one level deeper than the field it belongs to instead of
+--- falling back to the panel's left margin.
+---@type integer
+local BLOCK_INDENT = 2
+
+---@param spans pi.GoalSpan[]
+---@return string
+local function spans_text(spans)
+    local parts = {}
+    for _, span in ipairs(spans) do
+        parts[#parts + 1] = span.text
+    end
+    return table.concat(parts, "")
+end
+
+--- One rendered row before it is indented onto the buffer: the text plus the
+--- highlight ranges relative to it.
+---@class pi.GoalWrappedRow
+---@field text string
+---@field chunks [integer, integer, string][]
+---@field width? integer display width of `text` (set while a row is being packed)
+
+--- Word-wrap one unit's text into rows, mapping its highlight ranges onto each
+--- row. Display-only: `gy` / `:PiCopy` return the authored text.
+---@param spans pi.GoalSpan[]
+---@param budget integer
+---@return pi.GoalWrappedRow[]
+local function wrap_spans(spans, budget)
+    local text = spans_text(spans)
+    if text == "" then
+        return { { text = "", chunks = {} } }
+    end
+    local runs = {}
+    local at = 0
+    for _, span in ipairs(spans) do
+        if span.text ~= "" then
+            runs[#runs + 1] = { from = at, to = at + #span.text, hl = span.hl }
+            at = at + #span.text
+        end
+    end
+
+    local out = {}
+    local offset = 0
+    for _, raw in ipairs(Text.wrap_words(text, budget)) do
+        -- `wrap_words` drops the whitespace a break consumed, so re-anchor each
+        -- piece in the source before mapping its highlight ranges. Trailing
+        -- whitespace is trimmed (a wrapped value often ends a row on a
+        -- separator's space).
+        local piece = raw:gsub("%s+$", "")
+        local found = text:find(piece, offset + 1, true) or (offset + 1)
+        local from, to = found - 1, found - 1 + #piece
+        local chunks = {}
+        for _, run in ipairs(runs) do
+            local s = math.max(run.from, from)
+            local e = math.min(run.to, to)
+            if run.hl ~= nil and e > s then
+                chunks[#chunks + 1] = { s - from, e - from, run.hl }
+            end
+        end
+        out[#out + 1] = { text = piece, chunks = chunks }
+        offset = to
+    end
+    return out
+end
+
+--- Lay out units into rows separated by ` · `, keeping each unit whole while
+--- it fits: a row of `turns 3/10 · tokens 1.2M/2.0M` breaks between dimensions
+--- rather than between a dimension's name and its numbers.
+---@param units pi.GoalUnit[]
+---@param budget integer
+---@return pi.GoalWrappedRow[]
+local function wrap_units(units, budget)
+    local SEP = " · "
+    local sep_width = vim.fn.strdisplaywidth(SEP)
+    local out = {}
+    ---@type pi.GoalWrappedRow
+    local cur = { text = "", chunks = {}, width = 0 }
+
+    local function flush()
+        if cur.text ~= "" then
+            out[#out + 1] = { text = cur.text, chunks = cur.chunks }
+            cur = { text = "", chunks = {}, width = 0 }
+        end
+    end
+
+    ---@param text string
+    ---@param chunks [integer, integer, string][]
+    ---@param width integer
+    local function add(text, chunks, width)
+        local base = #cur.text
+        for _, chunk in ipairs(chunks) do
+            cur.chunks[#cur.chunks + 1] = { base + chunk[1], base + chunk[2], chunk[3] }
+        end
+        cur.text = cur.text .. text
+        cur.width = cur.width + width
+    end
+
+    for _, unit in ipairs(units) do
+        local text = spans_text(unit.spans)
+        if text ~= "" then
+            local width = vim.fn.strdisplaywidth(text)
+            local extra = cur.text ~= "" and sep_width or 0
+            if cur.width + extra + width <= budget then
+                if extra > 0 then
+                    add(SEP, {}, sep_width)
+                end
+                for _, row in ipairs(wrap_spans(unit.spans, budget)) do
+                    add(row.text, row.chunks, vim.fn.strdisplaywidth(row.text))
+                end
+            else
+                flush()
+                for _, row in ipairs(wrap_spans(unit.spans, budget)) do
+                    add(row.text, row.chunks, vim.fn.strdisplaywidth(row.text))
+                    flush()
+                end
+            end
+        end
+    end
+    flush()
+    return out
+end
+
+--- Push a value as an indented block below its label.
+---@param rows pi.PanelRow[]
+---@param units pi.GoalUnit[]
+---@param width integer
+---@param base_indent integer leading spaces of the label the block belongs to
+local function push_block(rows, units, width, base_indent)
+    -- Only the block indent: the shell adds `PanelHeader.INDENT` to every row.
+    local indent = string.rep(" ", base_indent + BLOCK_INDENT)
+    local budget = math.max(1, width - PanelHeader.INDENT - base_indent - BLOCK_INDENT)
+    for _, row in ipairs(wrap_units(units, budget)) do
+        local chunks = nil
+        if #row.chunks > 0 then
+            chunks = {}
+            for _, chunk in ipairs(row.chunks) do
+                chunks[#chunks + 1] = { #indent + chunk[1], #indent + chunk[2], chunk[3] }
+            end
+        end
+        push_row(rows, indent .. row.text, chunks)
+    end
+end
+
+--- Push one field: `Label: value` when the value fits on the label's own row,
+--- otherwise `Label:` followed by the value as an indented block.
+---
+--- The panel is narrow by design (`goal.panel.width` defaults to 0.2), so a
+--- label-only column wide enough for `Verify command` would eat half the panel
+--- and leave ~19 cells for the objective text. Keeping the value on the label's
+--- row while it fits, and moving it into an indented block when it does not,
+--- gives the text the panel's full width without giving up the label/value
+--- rhythm.
+---
+--- The wrapping is done here rather than left to the window's `'wrap'`: that
+--- wraps at column 0, so a long objective punched through the panel's 2-space
+--- margin and read as a new field. Buffer rows also keep the panel's line ↔ row
+--- mapping (cursor keys, highlight chunks) exact.
+---@param rows pi.PanelRow[]
+---@param label string label text; indent it for a field that belongs to the one
+---   above it (e.g. `  reason` under `Latest verdict`)
+---@param units pi.GoalUnit[]
+---@param width integer panel width in cells
+local function push_units_field(rows, label, units, width)
+    local prefix = label .. ": "
+    local sep_width = vim.fn.strdisplaywidth(" · ")
+    local flat = 0
+    local empty = true
+    for _, unit in ipairs(units) do
+        local text = spans_text(unit.spans)
+        if text ~= "" then
+            flat = flat + vim.fn.strdisplaywidth(text) + (empty and 0 or sep_width)
+            empty = false
+        end
+    end
+
+    if not empty and PanelHeader.INDENT + vim.fn.strdisplaywidth(prefix) + flat <= width then
+        -- Fits: one row, value starting right after the label. Offsets are
+        -- tracked in bytes while they are appended, so a span whose text also
+        -- appears earlier in the value cannot be matched at the wrong place.
+        local head_width = vim.fn.strdisplaywidth(prefix)
+        local chunks = { { 0, #label, "PiGoalSection" } }
+        local text = ""
+        for _, unit in ipairs(units) do
+            local unit_text = spans_text(unit.spans)
+            if unit_text ~= "" then
+                if text ~= "" then
+                    text = text .. " · "
+                end
+                local base = #text
+                for _, span in ipairs(unit.spans) do
+                    if span.hl ~= nil and span.text ~= "" then
+                        chunks[#chunks + 1] = { head_width + base, head_width + base + #span.text, span.hl }
+                    end
+                    base = base + #span.text
+                end
+                text = text .. unit_text
+            end
+        end
+        push_row(rows, prefix .. text, chunks)
+        return
+    end
+
+    -- Too long: the label gets its own row and the value becomes a block below
+    -- it, indented one level past the label so it stays visibly inside the
+    -- field (a nested label like `  reason` keeps its own extra indent).
+    local base_indent = #label - #label:gsub("^ +", "")
+    push_row(rows, label .. ":", { { 0, #label, "PiGoalSection" } })
+    push_block(rows, units, width, base_indent)
+end
+
 ---@param rows pi.PanelRow[]
 ---@param label string
 ---@param value string
+---@param width integer
 ---@param value_hl? string
-local function push_field(rows, label, value, value_hl)
-    local line = label .. ": " .. value
-    local chunks = { { 0, #label, "PiGoalSection" } }
-    if value_hl and #value > 0 then
-        chunks[#chunks + 1] = { #label + 2, #line, value_hl }
-    end
-    push_row(rows, line, chunks)
+local function push_field(rows, label, value, width, value_hl)
+    push_units_field(rows, label, { { spans = { { text = value, hl = value_hl } } } }, width)
 end
 
 --- One dimension of the `Budget:` row.
@@ -461,21 +727,16 @@ end
 --- pause; `0` limits render as `unlimited` and never fire.
 ---@param rows pi.PanelRow[]
 ---@param segments pi.GoalBudgetSegment[]
-local function push_budget_row(rows, segments)
-    local label = "Budget"
-    local line = label .. ": "
-    local chunks = { { 0, #label, "PiGoalSection" } }
-    for index, segment in ipairs(segments) do
-        if index > 1 then
-            line = line .. " · "
-        end
-        local from = #line
-        line = line .. segment.text
-        if segment.exhausted then
-            chunks[#chunks + 1] = { from, #line, "PiGoalStatusPaused" }
-        end
+---@param width integer
+local function push_budget_row(rows, segments, width)
+    ---@type pi.GoalUnit[]
+    local units = {}
+    for _, segment in ipairs(segments) do
+        units[#units + 1] = {
+            spans = { { text = segment.text, hl = segment.exhausted and "PiGoalStatusPaused" or nil } },
+        }
     end
-    push_row(rows, line, chunks)
+    push_units_field(rows, "Budget", units, width)
 end
 
 --- `used/limit`, or `used/unlimited` when the limit is 0.
@@ -493,8 +754,9 @@ end
 
 --- Compose the panel rows for one goal snapshot.
 ---@param goal pi.GoalState?
+---@param width integer panel width in cells (the rows are pre-wrapped to it)
 ---@return pi.PanelRow[]
-local function build_rows(goal)
+local function build_rows(goal, width)
     local rows = {}
     if type(goal) ~= "table" then
         return rows
@@ -504,10 +766,10 @@ local function build_rows(goal)
     if type(goal.paused_reason) == "string" and vim.trim(goal.paused_reason) ~= "" then
         status_text = status_text .. " (" .. sanitize_text(goal.paused_reason) .. ")"
     end
-    push_field(rows, "Status", status_text, status_hl(goal.status))
-    push_field(rows, "Objective", field_text(goal.objective))
-    push_field(rows, "Done when", field_text(goal.done_when))
-    push_field(rows, "Verify command", field_text(goal.verify))
+    push_field(rows, "Status", status_text, width, status_hl(goal.status))
+    push_field(rows, "Objective", field_text(goal.objective), width)
+    push_field(rows, "Done when", field_text(goal.done_when), width)
+    push_field(rows, "Verify command", field_text(goal.verify), width)
     local used = math.max(0, math.floor(tonumber(goal.turns_used) or 0))
     local max = math.max(0, math.floor(tonumber(goal.max_turns) or 0))
     local wall_used = active_wall_ms(goal)
@@ -527,8 +789,8 @@ local function build_rows(goal)
     segments[3] = { text = "cost " .. cost_text, exhausted = cost_hit }
     local wall_text, wall_hit = budget_pair(wall_used, max_wall, format_duration)
     segments[4] = { text = "wall " .. wall_text, exhausted = wall_hit }
-    push_budget_row(rows, segments)
-    push_field(rows, "Usage", usage_value(goal, wall_used))
+    push_budget_row(rows, segments, width)
+    push_units_field(rows, "Usage", usage_units(goal, wall_used), width)
 
     push_row(rows, "")
 
@@ -536,22 +798,22 @@ local function build_rows(goal)
     if latest then
         local turn = math.floor(tonumber(latest.turn) or 0)
         local verdict = type(latest.verdict) == "string" and sanitize_text(latest.verdict) or "?"
-        push_field(rows, "Latest verdict", string.format("#%d %s", turn, verdict), verdict_hl(latest.verdict))
-        push_field(rows, "  reason", field_text(latest.reason))
+        push_field(rows, "Latest verdict", string.format("#%d %s", turn, verdict), width, verdict_hl(latest.verdict))
+        push_field(rows, "  reason", field_text(latest.reason), width)
         local evidence = latest.evidence
         if type(evidence) == "table" then
             for _, item in ipairs(evidence) do
-                push_field(rows, "  evidence", field_text(item))
+                push_field(rows, "  evidence", field_text(item), width)
             end
         elseif type(evidence) == "string" and vim.trim(sanitize_text(evidence)) ~= "" then
-            push_field(rows, "  evidence", field_text(evidence))
+            push_field(rows, "  evidence", field_text(evidence), width)
         end
         if type(latest.next_step) == "string" and vim.trim(latest.next_step) ~= "" then
-            push_field(rows, "  next step", sanitize_text(latest.next_step))
+            push_field(rows, "  next step", sanitize_text(latest.next_step), width)
         end
-        push_field(rows, "  progress", latest.progress == true and "yes" or "no")
+        push_field(rows, "  progress", latest.progress == true and "yes" or "no", width)
     else
-        push_field(rows, "Latest verdict", "(none)")
+        push_field(rows, "Latest verdict", "(none)", width)
     end
 
     push_row(rows, "")
@@ -559,9 +821,9 @@ local function build_rows(goal)
     local history = type(goal.history) == "table" and goal.history or {}
     local total = #history
     if total == 0 then
-        push_field(rows, "History", "(none)")
+        push_field(rows, "History", "(none)", width)
     else
-        push_field(rows, "History", string.format("%d entries · newest first", total))
+        push_field(rows, "History", string.format("%d entries · newest first", total), width)
         local first = math.max(1, total - 49)
         for i = total, first, -1 do
             local record = history[i]
@@ -570,12 +832,15 @@ local function build_rows(goal)
                 local verdict = type(record.verdict) == "string" and sanitize_text(record.verdict) or "?"
                 local reason = type(record.reason) == "string" and sanitize_text(record.reason) or ""
                 local prefix = string.format("#%d %s", turn, verdict)
-                local line = reason ~= "" and (prefix .. " — " .. reason) or prefix
-                local chunks = {}
-                if #prefix > 0 then
-                    chunks[#chunks + 1] = { 0, #prefix, "PiGoalMessageLabel" }
+                -- An entry belongs to the History value block: same indent as a
+                -- moved value, `#<turn> <verdict>` highlighted, reason dim. One
+                -- unit, so the prefix never separates from its reason.
+                ---@type pi.GoalSpan[]
+                local spans = { { text = prefix, hl = "PiGoalMessageLabel" } }
+                if reason ~= "" then
+                    spans[#spans + 1] = { text = " — " .. reason }
                 end
-                push_row(rows, line, chunks)
+                push_block(rows, { { spans = spans } }, width, 0)
             end
         end
     end
@@ -987,25 +1252,29 @@ function M._render(tab)
     end
     local session = session_for_tab(tab)
     local goal = goal_for_session(session)
-    local row_specs = build_rows(goal)
-    rows_by_tab[tab] = row_specs
-
-    local metric = nil
-    if goal then
-        local status = type(goal.status) == "string" and sanitize_text(goal.status) or "unknown"
-        if type(goal.paused_reason) == "string" and vim.trim(goal.paused_reason) ~= "" then
-            status = status .. " (" .. sanitize_text(goal.paused_reason) .. ")"
-        end
-        metric = status
-        if type(goal.id) == "string" and goal.id ~= "" then
-            metric = metric .. " · " .. sanitize_text(goal.id)
-        end
-    end
 
     local win = win_for(tab)
     local win_width = win and vim.api.nvim_win_get_width(win) or resolve_panel_width(panel_cfg().width or 0.2)
     local width = math.max(1, win_width)
+
+    -- The rows are pre-wrapped to the panel width (see `push_units_field`), so
+    -- they carry their own hanging indent instead of leaving it to the window's
+    -- `'wrap'`, which would break at column 0.
+    local row_specs = build_rows(goal, width)
+    rows_by_tab[tab] = row_specs
+
+    -- Title metric: the status alone, like the other panels' counts. The goal
+    -- id is an implementation handle, not something the title needs to carry.
+    local metric = nil
+    if goal then
+        metric = type(goal.status) == "string" and sanitize_text(goal.status) or "unknown"
+        if type(goal.paused_reason) == "string" and vim.trim(goal.paused_reason) ~= "" then
+            metric = metric .. " (" .. sanitize_text(goal.paused_reason) .. ")"
+        end
+    end
+
     local spec = vim.tbl_extend("force", TITLE_SPEC, {
+        icon = goal_glyph(),
         metric = metric,
         empty = (not goal) and EMPTY_NO_GOAL or nil,
         width = width,
@@ -1013,9 +1282,8 @@ function M._render(tab)
     local header = PanelHeader.build(spec, row_specs)
     local lines = header.lines
     local line_chunks = header.chunks
-    -- Header chrome is clipped to the panel width; content rows soft-wrap so a
-    -- long objective / done-when / verdict stays readable (the panel is
-    -- scrollable with j/k when focused).
+    -- Rows are already wrapped; only the header chrome still needs clipping
+    -- when the panel is narrower than a title/metric pair.
     for i, line in ipairs(lines) do
         if i <= header.header_lines and vim.fn.strdisplaywidth(line) > width then
             local truncated = truncate_to_width(line, width)
