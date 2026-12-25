@@ -107,8 +107,13 @@ pi.compact_abort()            -- abort the compaction that is running (:PiCompac
 pi.compact_retry()            -- re-run the last aborted/failed compaction with the same
                               -- focus; refused while another compaction runs or when the
                               -- last one succeeded
-pi.toggle_auto_compaction()   -- flip automatic compaction on/off; the statusline
-                              -- `compaction` component (a 󰏗 icon) shows the state
+pi.toggle_auto_compaction()   -- flip automatic compaction on/off in the backend's global
+                              -- `compaction.enabled` (`<agent_dir>/settings.json`, default
+                              -- `~/.pi/agent/settings.json` — not per-session; a project
+                              -- `<cwd>/.pi/settings.json` value overrides it on the next read,
+                              -- and other running sessions need a reload or a new session to
+                              -- see it); the statusline `compaction` component (a 󰏗 icon)
+                              -- shows the state. Silent no-op with no active session
 pi.changed_files()            -- string[]: files modified by edit/write tools this session
 
 -- Agent control
@@ -275,7 +280,8 @@ mode now in effect.
 
 With no argument the commands read the backend's current value (`get_state`)
 and switch to the other mode. The mode is per-session backend state, so — like
-thinking level, model, and auto-compaction — it applies to the current tab's
+thinking level and model (auto-compaction is global backend state, not
+per-session), it applies to the current tab's
 session and is not cascaded to sub-sessions; a sub-session keeps its own mode
 and can be changed from its view.
 

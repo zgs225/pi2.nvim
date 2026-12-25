@@ -1130,12 +1130,17 @@ function M.compact_retry()
     return true
 end
 
---- Toggle automatic context compaction.
+--- Toggle automatic context compaction (backend-global, not session-level).
 --- Reads the backend's current setting via get_state, then sends
 --- set_auto_compaction with the inverted value. On success the statusline is
 --- refreshed so its `compaction` component (`(auto)`) reflects the new state.
---- Session-level state is held by the backend, so there is no new config
---- option. Silent no-op when there is no active session.
+--- The backend's setCompactionEnabled writes the global agent settings
+--- (`<agent_dir>/settings.json` → `compaction.enabled`), so the toggle
+--- persists across pi processes and is not stored in the session file; it
+--- carries no new config option here. A project `.pi/settings.json` whose
+--- `compaction.enabled` is set wins over that global value on the next read,
+--- and already-running sessions do not hot-reload it. Silent no-op when there
+--- is no active session.
 function M.toggle_auto_compaction()
     local Sessions = require("pi.sessions.manager")
     local session = Sessions.get()

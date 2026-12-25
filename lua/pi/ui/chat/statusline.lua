@@ -111,9 +111,11 @@ end
 --- Returns nil unless the component's `countdown` asks for it (`true`, or
 --- `"near"` once the context is within `near` percent of the threshold), pi's
 --- compaction is on, and a budget with a live occupancy was pushed.
---- `threshold <= tokens` means pi compacts at the next turn boundary, so no
---- negative number is ever shown. The two "the number cannot be computed"
---- states are never hidden by `near`: they are the reason it is missing.
+--- `threshold <= tokens` means pi compacts at its next check point — before
+--- the next request, between tool turns within a run, or at the end of a
+--- run — rather than interrupting on the spot, so no negative number is
+--- ever shown. The two "the number cannot be computed" states are never
+--- hidden by `near`: they are the reason it is missing.
 ---@param cfg pi.StatusLineCompactionConfig Compaction component config
 ---@param state pi.StatusLineState
 ---@return string? text

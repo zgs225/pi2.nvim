@@ -178,7 +178,7 @@ end
 
 --- Record the start of a compaction (call on `compaction_start`).
 ---@param st pi.CompactionState
----@param ev table `compaction_start` / `auto_compaction_start` payload
+---@param ev table `compaction_start` payload
 function M.start(st, ev)
     ev = as_table(ev) or {}
     local reason = as_nonempty_string(ev.reason) or "unknown"
@@ -195,7 +195,7 @@ end
 --- record — aborted and failed compactions are the ones worth surfacing — and
 --- always clears `st.active`.
 ---@param st pi.CompactionState
----@param ev table `compaction_end` / `auto_compaction_end` payload
+---@param ev table `compaction_end` payload
 ---@return pi.CompactionRecord
 function M.finish(st, ev)
     ev = as_table(ev) or {}

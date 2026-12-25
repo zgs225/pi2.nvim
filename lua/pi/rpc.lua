@@ -12,8 +12,6 @@
 ---| "tool_execution_end"
 ---| "compaction_start"
 ---| "compaction_end"
----| "auto_compaction_start"
----| "auto_compaction_end"
 ---| "auto_retry_start"
 ---| "auto_retry_end"
 ---| "summarization_retry_scheduled"

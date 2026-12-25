@@ -25,10 +25,13 @@
 ---
 --- Layer order per field is `modelOverrides[<provider>/<id>] -> settings
 --- (project, then global) -> default`. A value that is present but is not a
---- positive integer is *invalid*: the next layer answers for that field and the
---- effective settings keep `source = "invalid"` plus the first dotted offending
---- path. Only layers actually consulted are inspected, so a broken entry for a
---- different model does not taint this session's settings.
+--- non-negative safe integer is *invalid*: the next layer answers for that
+--- field and the effective settings keep `source = "invalid"` plus the first
+--- dotted offending path. Zero is valid, matching the backend's
+--- `Number.isSafeInteger(v) && v >= 0` check: `reserveTokens: 0` puts the
+--- threshold at the full window and `keepRecentTokens: 0` keeps no tail
+--- verbatim. Only layers actually consulted are inspected, so a broken entry
+--- for a different model does not taint this session's settings.
 
 local Config = require("pi.config")
 local Json = require("pi.json")
@@ -102,8 +105,11 @@ end
 
 ---@param value any
 ---@return boolean
-local function is_positive_integer(value)
-    return type(value) == "number" and value >= 1 and value % 1 == 0 and value < math.huge
+local function is_nonnegative_integer(value)
+    -- Mirrors the backend's `Number.isSafeInteger(v) && v >= 0`: rejects NaN
+    -- (fails `v == v` and `% 1`), infinities, fractions, negatives and any
+    -- magnitude past 2^53 - 1. Zero is valid (see the file header).
+    return type(value) == "number" and value == value and value >= 0 and value % 1 == 0 and value <= 9007199254740991
 end
 
 ---@param table_to_sort table
@@ -130,11 +136,11 @@ end
 ---@param invalid_path string
 ---@param file pi.CompactionSettingsFile
 ---@return integer?
-local function take_positive_integer(value, invalid_path, file)
+local function take_nonnegative_integer(value, invalid_path, file)
     if is_absent(value) then
         return nil
     end
-    if is_positive_integer(value) then
+    if is_nonnegative_integer(value) then
         return value
     end
     file.invalid[#file.invalid + 1] = invalid_path
@@ -164,8 +170,8 @@ local function parse_document(document)
         return file
     end
 
-    file.reserve = take_positive_integer(section.reserveTokens, "compaction.reserveTokens", file)
-    file.keep = take_positive_integer(section.keepRecentTokens, "compaction.keepRecentTokens", file)
+    file.reserve = take_nonnegative_integer(section.reserveTokens, "compaction.reserveTokens", file)
+    file.keep = take_nonnegative_integer(section.keepRecentTokens, "compaction.keepRecentTokens", file)
 
     if not is_absent(section.enabled) then
         if type(section.enabled) == "boolean" then
@@ -193,8 +199,8 @@ local function parse_document(document)
         else
             ---@type pi.CompactionSettingsFile
             local scratch = empty_file(true)
-            entry.reserve = take_positive_integer(raw.reserveTokens, base .. ".reserveTokens", scratch)
-            entry.keep = take_positive_integer(raw.keepRecentTokens, base .. ".keepRecentTokens", scratch)
+            entry.reserve = take_nonnegative_integer(raw.reserveTokens, base .. ".reserveTokens", scratch)
+            entry.keep = take_nonnegative_integer(raw.keepRecentTokens, base .. ".keepRecentTokens", scratch)
             entry.reserve_invalid = scratch.invalid[1]
             entry.keep_invalid = scratch.invalid[2]
         end

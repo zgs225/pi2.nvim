@@ -171,9 +171,20 @@ describe("pi.compaction.settings", function()
             assert.are.equal("compaction.reserveTokens", effective.invalid)
         end)
 
-        it("rejects zero, negative, fractional and boolean values as invalid", function()
+        it("accepts zero reserveTokens and keepRecentTokens (backend allows 0)", function()
+            write_global_settings(agent_dir_root, '{"compaction":{"reserveTokens":0,"keepRecentTokens":0}}')
+            local effective = Settings.resolve(cwd, "openai", "gpt-5")
+            assert.are.equal(0, effective.reserve, "reserveTokens: 0 is valid (threshold = whole window)")
+            assert.are.equal(0, effective.keep, "keepRecentTokens: 0 is valid (keep no tail verbatim)")
+            assert.are.equal("settings", effective.source)
+            assert.is_nil(effective.invalid)
+            local budget = Settings.budget(effective, 200000)
+            assert.are.equal(200000, budget.threshold, "reserve 0 puts the threshold at the full window")
+            assert.are.equal(0, budget.keep)
+        end)
+
+        it("rejects negative, fractional and boolean values as invalid", function()
             local cases = {
-                { body = '{"compaction":{"reserveTokens":0}}', path = "compaction.reserveTokens" },
                 { body = '{"compaction":{"reserveTokens":-5}}', path = "compaction.reserveTokens" },
                 { body = '{"compaction":{"reserveTokens":1000.5}}', path = "compaction.reserveTokens" },
                 { body = '{"compaction":{"keepRecentTokens":true}}', path = "compaction.keepRecentTokens" },

@@ -1118,8 +1118,6 @@ local sessions_list_events = {
     agent_settled = true,
     compaction_start = true,
     compaction_end = true,
-    auto_compaction_start = true,
-    auto_compaction_end = true,
     _process_exit = true,
 }
 
@@ -2145,7 +2143,7 @@ function M.handle_event(session, msg)
                 end)
             end
         end
-    elseif t == "compaction_start" or t == "auto_compaction_start" then
+    elseif t == "compaction_start" then
         CompactionState.start(compaction_state(session), msg)
         session._detached_compacting = true
         if chat then
@@ -2153,7 +2151,7 @@ function M.handle_event(session, msg)
             set_chat_status(session, { type = "compaction" })
         end
         notify_terminal_status()
-    elseif t == "compaction_end" or t == "auto_compaction_end" then
+    elseif t == "compaction_end" then
         session._detached_compacting = false
         -- The record must exist before the rebuild replays the transcript: the
         -- replayed `<compaction>` message looks its record up by summary text

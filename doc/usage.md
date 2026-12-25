@@ -1197,7 +1197,7 @@ statusline = {
 
 ```
 󰏗 37k          the context has 37k tokens of room before pi compacts on its own
-󰏗 now          at or past the threshold: pi compacts at the next turn boundary
+󰏗 now          at or past the threshold: pi compacts at its next check — before a new prompt, between tool turns within a run, or after a run ends (not mid-turn on the spot)
 󰏗 !            keep ≥ budget — see the warnings below
 󰏗 ?            a compaction setting is invalid — see the warnings below
 󰏗              auto-compaction is off, or no budget is known (nothing to count)
@@ -1205,16 +1205,20 @@ statusline = {
 
 `countdown = "near"` is the middle ground: the number appears only when it is about to matter, so a comfortable session keeps the one-glyph statusline. A narrow window truncates the number before anything else of the left group is cut, and the marker disappears together with the rest of the left group when nothing fits.
 
-The distance is `window - reserveTokens` (pi's `compaction.reserveTokens`, default 16384) minus the live occupancy, resolved from pi's own settings files (`~/.pi/agent/settings.json` and the session checkout's `.pi/settings.json`, including `compaction.modelOverrides` for the current `provider/modelId`). The files are read lazily and cached by their size+mtime stamp, so the countdown never touches the session-start path and an edit is picked up on the next refresh.
+The distance is `window - reserveTokens` (pi's `compaction.reserveTokens`, default 16384) minus the live occupancy, resolved from pi's own settings files (`~/.pi/agent/settings.json` and the session checkout's `.pi/settings.json`, including `compaction.modelOverrides` for the current `provider/modelId`). The files are read lazily and cached by their size+mtime stamp, so the countdown never touches the session-start path and picks an edit up on the next refresh. That refresh only moves the countdown's own reading: a running pi session does not re-read externally edited settings (they are merged into memory when the session starts), so a settings edit takes effect in pi only in a new session, after `/reload`, or after pi restarts — unless it came from pi's own write (e.g. `set_auto_compaction`), which updates the running snapshot directly.
+
+pi accepts any non-negative safe integer (`Number.isSafeInteger`) for `reserveTokens` / `keepRecentTokens`: `reserveTokens: 0` is legal (the threshold is the whole window) and `keepRecentTokens: 0` is legal (no tail kept; `keepRecentTokens` decides only how much tail a compaction retains, not when it triggers). An invalid value (or an invalid matching override) makes pi error rather than fall back to a default; the countdown mirror is more lenient and degrades to `?` (see below).
 
 Unusable settings are never hidden, not even by `"near"` — they are the reason the number is missing:
 
 - `!` — `keepRecentTokens` is at or above `window - reserveTokens`, so pi cannot find a cut point at all. The manager warns once with both numbers. Lower `compaction.keepRecentTokens` in pi settings or use a larger window.
-- `?` — a compaction setting is invalid (wrong type, zero, negative, or the file does not parse). The next valid layer answers for the value, and the warning names the dotted path.
+- `?` — the countdown's mirror of pi's settings could not resolve a value (a non-integer, negative or non-number setting, or a file that does not parse; `0` is valid here too). pi itself errors on such a value instead of falling back; the mirror just shows `?`, tries the next valid layer for the number, and the warning names the dotted path.
 
 Both markers are one-off diagnostics: with `countdown = false` the statusline stays clean, but the same problems are still reported (once) by the notification.
 
-Auto-compaction itself stays pi's: `:PiToggleAutoCompaction` / `pi.toggle_auto_compaction()` flips it, and the `compaction` icon shows the state.
+Auto-compaction itself stays pi's: `:PiToggleAutoCompaction` / `pi.toggle_auto_compaction()` flips the backend's global `compaction.enabled` in `<agent_dir>/settings.json` (default `~/.pi/agent/settings.json`), and the `compaction` icon shows the state — see [Sessions → Compaction](sessions.md#compaction) for the global-vs-project and running-session caveats. With no active session the command is a silent no-op.
+
+pi checks the threshold at three moments: before a new prompt is sent, between tool turns inside a run (`prepareNextTurn`, as soon as the threshold is reached), and after a run ends. `󰏗 now` therefore means "already at or past the threshold; the next check will compact" — it does not interrupt the current turn on the spot.
 
 ## Compaction timeline (`:PiCompactions`)
 
@@ -1227,7 +1231,7 @@ Auto-compaction itself stays pi's: `:PiToggleAutoCompaction` / `pi.toggle_auto_c
 ```
 
 - `#N` / `14:32` — the compaction's ordinal in the session and its local time.
-- `reason` — `manual` (`:PiCompact`), `threshold` (pi's auto-compaction) or `overflow` (recovery from a provider context-overflow error).
+- `reason` — `manual` (`:PiCompact`), `threshold` (pi's auto-compaction) or `overflow` (a provider context-overflow error; a stopped turn whose `input + cacheRead` exceeds the window; or a recoverable `stopReason: "length"` truncation, which pi retries once on the same model after compacting).
 - `before → after` — the occupancy pi reported and its heuristic estimate of the rebuilt context. A resumed session whose entry predates the estimate shows `?`.
 - duration, summary cost and `read/modified` file counts — only the parts pi reported.
 - the summary's first line, flattened and elided; the trailing `󰏗pi2` marks a summary produced by the bundled pi2-compaction checkpoint layer.

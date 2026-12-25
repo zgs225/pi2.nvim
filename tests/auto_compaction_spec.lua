@@ -1,7 +1,8 @@
 -- :PiToggleAutoCompaction — read the backend's current auto-compaction state
 -- (get_state), send set_auto_compaction with the inverted value, and refresh
--- the statusline on success. Session-level state lives in the backend, so the
--- command carries no config; without an active session it is a silent no-op.
+-- the statusline on success. The backend state is global (agent-dir
+-- settings.json), not session-level, so the command carries no config;
+-- without an active session it is a silent no-op.
 -- These specs drive the session manager against a stubbed Rpc: no real pi
 -- process, canned responses.
 
