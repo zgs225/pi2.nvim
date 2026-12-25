@@ -1,8 +1,10 @@
 # Changelog
 
-## 2026-12-24
+## 2026-12-25
 
 - **CHANGED:** Loop Console (`:PiLoop console`) window sizing is now configurable and unified with the session preview float: `loop.console.width` (default `0.85`), `loop.console.height` (default `0.8`) and `loop.console.border` (default `"rounded"`) follow the `subagent.viewer` semantics (fraction `< 1` or absolute columns/lines `>= 1`; `border` accepts `string|string[]`), sized against the usable editor area with a minimum-size floor, and the float's chrome now shares the standard winhighlight wiring (`LOOP_CONSOLE_WINHIGHLIGHT` → `PiLoopConsoleFloatTitle` for the window title, distinct from the in-buffer header group `PiLoopConsoleTitle`). Short hints and the running-state animation in the console are likewise unified with the preview float. Docs updated (`doc/configuration.md`, `doc/highlight-groups.md`, `doc/ui.md`).
+
+## 2026-12-24
 
 - **ADDED:** loop rounds are now navigable in the read-only preview and the Loop Console. A fresh loop's rounds now travel with the round descriptor (`opts.rounds`) from the Loop Console, the Loops panel and `:PiSessions`, so the sub-session viewer can page between them **in place**: `[r` / `]r` walk to the older / newer round without closing or recreating the float — only the transcript is replaced — stopping at either end instead of wrapping (`Already at the oldest/newest round`). The loop's adjacent rounds are shown on the float title edges (` ‹ R1   read-only · Task · R2   R3 › `) with a dim placeholder at the boundary, so what `[r`/`]r` would reach is visible while reading. Fewer than two rounds keeps today's plain title and registers no paging keys, and a normal child/parent preview is untouched. In the Loop Console, `<CR>` on a task in the left column now walks INTO the detail: it selects the task and drops the cursor on its first round row (the running round when there is one, else the newest) instead of opening the preview — a loop with no recorded rounds says so. `<CR>` on a round row still opens it read-only and `o` is unchanged. Covered by `tests/loop_round_nav_spec.lua` and the new `<CR>` cases in `tests/loop_console_spec.lua`; docs updated (`doc/keymaps.md`, `doc/ui.md`, `doc/usage.md`).
 
