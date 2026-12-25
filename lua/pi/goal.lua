@@ -4,7 +4,10 @@
 --- The backend extension persists goal state into session custom entries
 --- (`pi2_goal_state` / `pi2_goal_digest`); the session event pipeline forwards
 --- them to `M.on_entry`, which keeps a per-session mirror used by the statusline
---- summary, the Goal panel and the bundled loop integration. Runtime config
+--- summary, the Goal panel and the bundled loop integration. An achieved
+--- goal's statusline summary is visually hidden once the next ordinary user
+--- prompt is dispatched (`M.on_prompt_submitted`); the mirror itself is
+--- unchanged. Runtime config
 --- (`M.publish`) follows the ask/todo/title runtime-file pattern so live
 --- `setup()` calls reach already-spawned RPC processes.
 
@@ -117,6 +120,14 @@ local replace_epochs = setmetatable({}, { __mode = "k" })
 --- Epoch at which `on_entry` last accepted a goal digest for the session.
 ---@type table<pi.Session, integer>
 local mirror_stamps = setmetatable({}, { __mode = "k" })
+
+--- Goal id whose achieved `◎ done` statusline summary the user has dismissed
+--- by submitting the next ordinary prompt. Purely visual: the mirror, the Goal
+--- panel and the loop integration keep the real achieved state. Cleared when
+--- a new goal (or a non-achieved / cleared goal) arrives, on conversation
+--- replacement and on session close.
+---@type table<pi.Session, string>
+local achieved_dismissed = setmetatable({}, { __mode = "k" })
 
 --- Module generation; bumped by `_reset` so scheduled callbacks from an older
 --- test lifetime become no-ops.
@@ -781,7 +792,11 @@ end
 local function sync_state_ui(session, goal)
     local chat = session and session.chat
     if chat and type(chat.set_goal_summary) == "function" then
-        pcall(chat.set_goal_summary, chat, M.summary(goal))
+        local summary = goal ~= nil and M.summary(goal) or nil
+        if goal ~= nil and goal.status == "achieved" and achieved_dismissed[session] == goal.id then
+            summary = nil
+        end
+        pcall(chat.set_goal_summary, chat, summary)
     end
     local ok, UI = pcall(require, "pi.ui.goal")
     if ok and type(UI) == "table" and type(UI.on_state_change) == "function" then
@@ -825,6 +840,13 @@ function M.on_entry(session, entry)
     -- for this replacement epoch: a new-conversation digest that lands before
     -- `on_conversation_replaced` must survive it.
     mirror_stamps[session] = replace_epochs[session] or 0
+    -- Keep an achieved-dismiss marker only while the same achieved goal id
+    -- stays mirrored; a cleared, non-achieved or different-id goal drops it
+    -- (before the equality early return, so an identical digest keeps a
+    -- dismissed `◎ done` hidden instead of reviving it).
+    if not (new_goal ~= nil and new_goal.status == "achieved" and achieved_dismissed[session] == new_goal.id) then
+        achieved_dismissed[session] = nil
+    end
     local old_goal = goals[session]
     if values_equal(old_goal, new_goal) then
         return
@@ -846,6 +868,33 @@ function M.on_entry(session, entry)
         end
         sync_state_ui(session, expected)
     end)
+end
+
+--- Visually dismiss the statusline `◎ done` marker after the user submits the
+--- next ordinary prompt while the mirrored goal is `achieved`. Purely visual:
+--- the mirror, the Goal panel and the loop integration keep the real state,
+--- and no nil state change is broadcast to them. Returns false (no-op) for a
+--- non-table session, a non-achieved (or absent) goal, or an already-dismissed
+--- achieved goal.
+---@param session pi.Session
+---@return boolean
+function M.on_prompt_submitted(session)
+    if type(session) ~= "table" then
+        return false
+    end
+    local goal = goals[session]
+    if type(goal) ~= "table" or goal.status ~= "achieved" then
+        return false
+    end
+    if achieved_dismissed[session] == goal.id then
+        return false
+    end
+    achieved_dismissed[session] = goal.id
+    local chat = session.chat
+    if chat and type(chat.set_goal_summary) == "function" then
+        pcall(chat.set_goal_summary, chat, nil)
+    end
+    return true
 end
 
 --- Render one goal-turn system note in the session chat
@@ -935,6 +984,7 @@ function M.on_conversation_replaced(session)
     end
     goals[session] = nil
     seen_turns[session] = nil
+    achieved_dismissed[session] = nil
     mirror_stamps[session] = nil
     local gen = generation
     vim.schedule(function()
@@ -971,6 +1021,7 @@ function M.on_session_closed(session)
     goals[session] = nil
     seen_turns[session] = nil
     replace_epochs[session] = nil
+    achieved_dismissed[session] = nil
     mirror_stamps[session] = nil
     local gen = generation
     vim.schedule(function()
@@ -1335,6 +1386,7 @@ function M._reset()
     seen_turns = setmetatable({}, { __mode = "k" })
     replace_epochs = setmetatable({}, { __mode = "k" })
     mirror_stamps = setmetatable({}, { __mode = "k" })
+    achieved_dismissed = setmetatable({}, { __mode = "k" })
     state_path_override = nil
     publish_warned = false
 end
