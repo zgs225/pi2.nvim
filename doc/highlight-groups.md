@@ -253,12 +253,13 @@ Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessi
 | `PiLoopCardError` | Failure/error summary and failed detail in a card, grouped loop row or console detail |
 | `PiLoopCardWarn` | Paused/aborted/interrupted warning state in a card, grouped loop row, console list or statusline all-paused summary |
 | `PiLoopCardMuted` | Muted notes and hints (`<CR> expand`, ledger-truncated hint, unknown state) |
-| `PiLoopRoundRunning` | Running round outcome glyph/label (`↻`; links to `DiagnosticInfo`) in statusline, cards, `:PiSessions` and console |
+| `PiLoopRoundRunning` | Running round outcome glyph/label (`↻`, or an animated Braille spinner frame in the Loop Console; links to `DiagnosticInfo`) in statusline, cards, `:PiSessions` and console |
 | `PiLoopRoundSuccess` | Completed round outcome (`✓`/`⏵`; links to `DiagnosticOk`) in statusline, `:PiSessions`, console and ok event rows |
 | `PiLoopRoundFailed` | Failed round outcome (`✗`; links to `DiagnosticError`) in statusline, `:PiSessions` and console |
 | `PiLoopRoundAborted` | Aborted round outcome (`⚠`/`⏹`; links to `DiagnosticWarn`) in statusline, `:PiSessions` and console |
 | `PiLoopRoundInterrupted` | Interrupted/stale-running round outcome (`⚠`/`⊘`, warning hue italic) in statusline, `:PiSessions` and console |
-| `PiLoopConsoleTitle` | Loop Console header (`Loop Console · <session>`) and empty-state headline |
+| `PiLoopConsoleFloatTitle` | Loop Console float window title (via `LOOP_CONSOLE_WINHIGHLIGHT`'s `FloatTitle` slot) — distinct from `PiLoopConsoleTitle`, which styles the in-buffer header row |
+| `PiLoopConsoleTitle` | Loop Console header (`Loop Console · <session>`) and empty-state headline (in-buffer header row; the float's window title is `PiLoopConsoleFloatTitle`) |
 | `PiLoopConsoleMuted` | Loop Console chrome, column separator, hints, footer and secondary detail |
 | `PiLoopConsoleSection` | Loop Console group headings (`Running`, `Waiting · Paused`, `Closed`, `task`, `rounds`, `activity`) |
 | `PiLoopConsoleSelected` | Selection bar on the selected console task row, confined to the left list column (never the detail pane), or the selected-round slot marker (cursorline background + bold; reverse fallback) |

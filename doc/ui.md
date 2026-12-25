@@ -223,9 +223,10 @@ when a loop starts.
 ### Loop Console (`:PiLoop console`)
 
 `:PiLoop console` toggles the **Loop Console** task center, a centered float (filetype
-`pi-loop-console`) rendering the current session's loop projection: live loops first, then closed
+`pi-loop-console`, configurable via `loop.console.width` / `.height` / `.border` — default 85% × 80%
+of the usable editor area, with a minimum-size floor) rendering the current session's loop projection: live loops first, then closed
 loops recorded in the persistent ledger, grouped under `Running`, `Waiting · Paused` and `Closed`.
-Each task is one line carrying only its title (with a leading `▸` selection marker); phase,
+Each task is one line carrying only its title (with a leading `▸` selection marker and a status dot: `●` running, `○` waiting, `◌` paused, `✗` failed, `◇` closed); phase,
 iteration, elapsed/countdown or close reason, and the latest result live only in the detail pane.
 The wide layout (window width >= 120 columns) shows the task list and the selected task's detail
 side by side. Narrow layouts drill down: `<CR>` opens the task detail and `q`/`<Esc>`/`<BS>`

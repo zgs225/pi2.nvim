@@ -552,6 +552,14 @@ require("pi").setup({
             auto_open = true, -- open when the current tab's session gets a loop
             open_with_chat = false, -- also open together with the chat
         },
+        -- Loop Console (:PiLoop console) float: fraction (< 1) or columns/lines (>= 1),
+        -- sized against the usable editor area with a minimum-size floor,
+        -- and a border style or string[] border array.
+        console = {
+            width = 0.85,
+            height = 0.8,
+            border = "rounded",
+        },
     },
 
     -- Session goals (/goal, :PiGoal): one persistent objective per session,
@@ -1108,6 +1116,7 @@ Keys that belong to one surface live inside that surface's table rather than her
 | `loop.cron.jitter_ms` | `0` | Maximum random delay added to cron occurrences in milliseconds; `0` disables jitter. |
 | `loop.self_paced.min_interval_ms` | `60000` | Minimum delay in milliseconds for `pace=auto` loops (default 1 minute); marker and fallback delays are clamped to at least this value. |
 | `loop.self_paced.max_interval_ms` | `3600000` | Maximum delay in milliseconds for `pace=auto` loops (default 1 hour); marker and fallback delays are clamped to at most this value. |
+| `loop.console.width` / `.height` / `.border` | `0.85` / `0.8` / `"rounded"` | Loop Console float size and border: width/height are a fraction of the available editor area when `< 1`, or absolute columns/lines when `>= 1` (sized against the usable area with a minimum-size floor); `border` accepts a single style or a `string[]` border array (same semantics as `subagent.viewer.*`). |
 | `goal.enabled` | `true` | Inject the bundled goal extension (`extensions/goal.ts`) into parent RPC processes. `false` disables the goal extension; the health check reports it as disabled. |
 | `goal.default_turns` | `100` | Default turn budget when `/goal … --turns` is omitted (`0` = unlimited). |
 | `goal.max_tokens` | `0` | Goal-wide budget on the accumulated tokens of the goal's own turns (input + output + cache read + cache write); hitting it pauses with `budget_exhausted` and `budget_hit = "tokens"` (`0` = unlimited). |
