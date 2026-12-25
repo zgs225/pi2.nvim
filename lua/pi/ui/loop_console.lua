@@ -96,9 +96,28 @@ local help_win = nil
 local help_buf = nil
 ---@type boolean
 local syncing = false
+--- 1s tick timer for running/waiting rows; armed by `ensure_tick_timer`
+--- (forward-declared: `render_now` re-evaluates it after every render).
+---@type fun()?
+local ensure_tick_timer = nil
+---@type fun()?
+local stop_tick_timer = nil
+---@type integer?
+local resize_autocmd = nil
+---@type uv.uv_timer_t?
+local tick_timer = nil
+---@type integer
+local tick_count = 0
+--- Whether the last `build_render` saw a running/waiting view (the only
+--- state that needs the 1s tick; reused from the render projection itself).
+---@type boolean
+local render_needs_tick = false
 
-local FOOTER =
-    "q close/back · <CR> detail/round · o open round · R refresh · p pause/resume · e run now · x stop · n new loop · ? help"
+local SHORT_HINT = "? help · q close"
+
+--- Braille spinner frames for running rounds (same set as the loops/tasks
+--- panels); indexed by `tick_count`, advanced only by the 1s tick timer.
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 
 local HELP_LINES = {
     "q, <Esc>   close (or return from the detail on narrow layouts)",
@@ -458,7 +477,8 @@ local function round_glyph(round, now, active_elapsed_ms)
             elapsed_ms = started and math.max(0, now - started) or nil
         end
         local elapsed = elapsed_ms and format_duration(elapsed_ms) or nil
-        return "↻", "PiLoopRoundRunning", elapsed and ("running " .. elapsed) or "running"
+        local frame = SPINNER_FRAMES[(tick_count % #SPINNER_FRAMES) + 1]
+        return frame, "PiLoopRoundRunning", elapsed and ("running " .. elapsed) or "running"
     end
     if status == "completed" then
         return "✓", "PiLoopRoundSuccess", duration and ("finished in " .. duration) or "finished"
@@ -582,8 +602,30 @@ local function list_items(views)
     return items
 end
 
---- One line per task: leading selection marker + title only. Phase, iteration,
---- timing and result live in the detail pane.
+--- Status dot for a task row (same glyphs as the loops panel's `loop_dot`):
+--- running ●, waiting ○, paused ◌, failed ✗, closed otherwise ◇. Colors
+--- reuse this module's existing round groups (no new groups here); failure
+--- wins over the phase except while running, mirroring `phase_hl`.
+---@param view pi.LoopView
+---@return string glyph, string hl
+local function task_dot(view)
+    if view.phase == "running" then
+        return "●", "PiLoopRoundRunning"
+    end
+    if (tonumber(view.consecutive_failures) or 0) > 0 then
+        return "✗", "PiLoopRoundFailed"
+    end
+    if view.phase == "waiting" then
+        return "○", "PiLoopConsoleMuted"
+    end
+    if view.phase == "paused" then
+        return "◌", "PiLoopConsoleMuted"
+    end
+    return "◇", "PiLoopConsoleMuted"
+end
+
+--- One line per task: leading selection marker + status dot + title only.
+--- Phase, iteration, timing and result live in the detail pane.
 ---@param view pi.LoopView
 ---@param selected boolean
 ---@return pi.ConsoleLine
@@ -593,8 +635,10 @@ local function task_line(view, selected)
     if title == "" then
         title = "(untitled loop)"
     end
+    local dot, dot_hl = task_dot(view)
     return line_of({
         { text = slot, hl = selected and "PiLoopConsoleSelected" or nil },
+        { text = dot .. " ", hl = dot_hl },
         { text = title, hl = "PiLoopCardTitle" },
     })
 end
@@ -861,6 +905,13 @@ local function build_render(target_session, width)
     }
     local now = now_ms()
     local views = fetch_views(target_session)
+    render_needs_tick = false
+    for _, view in ipairs(views) do
+        if type(view) == "table" and (view.phase == "running" or view.phase == "waiting") then
+            render_needs_tick = true
+            break
+        end
+    end
     local selected_view = find_view(views, selected_loop_id)
     if selected_view then
         selected_loop_id = selected_view.loop_id
@@ -901,7 +952,7 @@ local function build_render(target_session, width)
         push_text(render, "No loops in this session", "PiLoopConsoleTitle")
         push_text(render, "Press n to create a loop, or run :PiLoop form.", "PiLoopConsoleMuted", width)
         push_text(render, "")
-        push_text(render, FOOTER, "PiLoopConsoleMuted", width)
+        push_text(render, SHORT_HINT, "PiLoopConsoleMuted", width)
         return render
     end
 
@@ -986,8 +1037,6 @@ local function build_render(target_session, width)
         for _, line in ipairs(detail) do
             push(render, fit_line(line, width))
         end
-        push(render, line_of({ { text = "", hl = nil } }))
-        push_text(render, "<Esc>/q back to the list · o opens the round read-only", "PiLoopConsoleMuted", width)
     else
         for _, line in ipairs(left) do
             local fitted = fit_line(line, width)
@@ -1005,7 +1054,7 @@ local function build_render(target_session, width)
     end
 
     push_text(render, "", nil, width)
-    push_text(render, FOOTER, "PiLoopConsoleMuted", width)
+    push_text(render, SHORT_HINT, "PiLoopConsoleMuted", width)
     return render
 end
 
@@ -1213,6 +1262,9 @@ local function render_now(preserve_cursor)
         pcall(vim.api.nvim_win_set_cursor, win, { target_line, target_col })
         last_cursor_lnum = target_line
         syncing = false
+    end
+    if ensure_tick_timer then
+        ensure_tick_timer()
     end
     return true
 end
@@ -1562,6 +1614,16 @@ end
 local function cleanup(close_window)
     generation = generation + 1
     refresh_scheduled = false
+    if stop_tick_timer then
+        stop_tick_timer()
+    end
+    tick_count = 0
+    render_needs_tick = false
+    if resize_autocmd ~= nil then
+        local id = resize_autocmd
+        resize_autocmd = nil
+        pcall(vim.api.nvim_del_autocmd, id)
+    end
     if unsubscribe then
         local fn = unsubscribe
         unsubscribe = nil
@@ -1628,18 +1690,146 @@ local function subscribe(target_session)
     end
 end
 
+--- Resolve a dimension from a config value; <1 is a fraction of the
+--- available space, >=1 is an absolute column/row count.
+---@param value any
+---@param available integer
+---@param fallback number
+---@return integer
+local function resolve_dimension(value, available, fallback)
+    local v = tonumber(value)
+    if v == nil then
+        v = fallback
+    end
+    if v < 1 then
+        return math.max(1, math.floor(available * v))
+    end
+    return math.max(1, math.floor(v))
+end
+
+--- Clamp into [lo, hi]; on tiny terminals where lo > hi the upper bound
+--- wins so the float never exceeds the editor.
+---@param value integer
+---@param lo integer
+---@param hi integer
+---@return integer
+local function clamp_dimension(value, lo, hi)
+    return math.max(1, math.min(hi, math.max(lo, value)))
+end
+
+--- Float geometry from `loop.console` config (read at call time, G20).
+--- 口径同 subsession viewer: width resolved then clamped to [20, editor_w-4],
+--- height to [5, editor_h-2], centered in the available editor area where
+--- editor_h excludes cmdheight+1 and editor_w is the full columns.
 ---@return { width: integer, height: integer, row: integer, col: integer }
 local function geometry()
-    local cols = math.max(1, tonumber(vim.o.columns) or 80)
-    local lines = math.max(1, tonumber(vim.o.lines) or 24)
-    local width = math.max(1, math.min(cols - 4, math.floor(cols * 0.85)))
-    local height = math.max(1, math.min(lines - 4, math.floor(lines * 0.8)))
+    local cfg = {}
+    local ok_cfg, Config = pcall(require, "pi.config")
+    if ok_cfg and type(Config) == "table" and type(Config.options) == "table" then
+        local loop_cfg = Config.options.loop
+        if type(loop_cfg) == "table" and type(loop_cfg.console) == "table" then
+            cfg = loop_cfg.console
+        end
+    end
+    local editor_w = math.max(1, tonumber(vim.o.columns) or 80)
+    local editor_h = math.max(1, (tonumber(vim.o.lines) or 24) - (tonumber(vim.o.cmdheight) or 1) - 1)
+    local width = clamp_dimension(resolve_dimension(cfg.width, editor_w, 0.85), 20, math.max(1, editor_w - 4))
+    local height = clamp_dimension(resolve_dimension(cfg.height, editor_h, 0.8), 5, math.max(1, editor_h - 2))
     return {
         width = width,
         height = height,
-        row = math.max(0, math.floor((lines - height) / 2)),
-        col = math.max(0, math.floor((cols - width) / 2)),
+        row = math.max(0, math.floor((editor_h - height) / 2)),
+        col = math.max(0, math.floor((editor_w - width) / 2)),
     }
+end
+
+--- Border from `loop.console.border` (read at open time); fallback "rounded".
+---@return any
+local function console_border()
+    local ok_cfg, Config = pcall(require, "pi.config")
+    if ok_cfg and type(Config) == "table" and type(Config.options) == "table" then
+        local loop_cfg = Config.options.loop
+        if type(loop_cfg) == "table" and type(loop_cfg.console) == "table" then
+            local border = loop_cfg.console.border
+            if border ~= nil then
+                return border
+            end
+        end
+    end
+    return "rounded"
+end
+
+---@param t uv.uv_timer_t
+---@return boolean
+local function tick_timer_is_closing(t)
+    if not t then
+        return true
+    end
+    local ok, closing = pcall(t.is_closing, t)
+    return not ok or closing == true
+end
+
+--- Stop and close the 1s tick timer (idempotent; safe from cleanup).
+local function stop_tick_timer_impl()
+    local t = tick_timer
+    tick_timer = nil
+    if not t then
+        return
+    end
+    pcall(t.stop, t)
+    if not tick_timer_is_closing(t) then
+        pcall(t.close, t)
+    end
+end
+stop_tick_timer = stop_tick_timer_impl
+
+--- Arm the 1s tick timer only while the console is valid and the last
+--- render saw a running/waiting view; otherwise stop it. Each tick bumps
+--- `tick_count` (spinner frames / elapsed text) and re-renders through the
+--- existing refresh path; `generation` guards stale callbacks after cleanup.
+ensure_tick_timer = function()
+    if not valid_console() or not render_needs_tick then
+        stop_tick_timer_impl()
+        return
+    end
+    if tick_timer and not tick_timer_is_closing(tick_timer) then
+        return
+    end
+    tick_timer = nil
+    local ok_new, candidate = pcall(uv.new_timer)
+    if not ok_new or not candidate then
+        notify("warn", "Loop Console timer unavailable: " .. tostring(candidate))
+        return
+    end
+    local gen = generation
+    local ok_start, start_err = pcall(
+        candidate.start,
+        candidate,
+        1000,
+        1000,
+        vim.schedule_wrap(function()
+            if gen ~= generation then
+                return
+            end
+            if not tick_timer or tick_timer_is_closing(tick_timer) then
+                return
+            end
+            if not valid_console() or not render_needs_tick then
+                stop_tick_timer_impl()
+                return
+            end
+            tick_count = tick_count + 1
+            request_refresh()
+        end)
+    )
+    if not ok_start then
+        if not tick_timer_is_closing(candidate) then
+            pcall(candidate.close, candidate)
+        end
+        notify("warn", "Loop Console timer failed to start: " .. tostring(start_err))
+        return
+    end
+    tick_timer = candidate
 end
 
 ---@param b integer
@@ -1715,7 +1905,7 @@ function M.open(target_session, opts)
         width = geo.width,
         height = geo.height,
         style = "minimal",
-        border = "rounded",
+        border = console_border(),
         title = " Loop Console ",
         title_pos = "center",
     })
@@ -1738,6 +1928,12 @@ function M.open(target_session, opts)
         vim.wo[w].spell = false
         vim.wo[w].cursorline = false
         vim.wo[w].winfixbuf = true
+        -- Best-effort: the float's window highlights may not exist yet
+        -- (highlights land separately); never fail the open on them.
+        local ok_hl, Highlights = pcall(require, "pi.ui.highlights")
+        if ok_hl and type(Highlights) == "table" and type(Highlights.LOOP_CONSOLE_WINHIGHLIGHT) == "string" then
+            vim.wo[w].winhighlight = Highlights.LOOP_CONSOLE_WINHIGHLIGHT
+        end
     end)
     if not wo_ok then
         -- window options are best-effort; rendering still works
@@ -1749,6 +1945,30 @@ function M.open(target_session, opts)
         desc = "pi: follow the selection in the Loop Console",
         callback = function()
             sync_selection()
+        end,
+    })
+    -- VimResized is editor-global (registered without a buffer scope, same
+    -- as the other panels); the valid_console() guard drops it once the
+    -- console is gone, and cleanup deletes the autocmd id (WinClosed ->
+    -- cleanup covers the window-gone path), so it must never error after
+    -- the window is gone.
+    resize_autocmd = vim.api.nvim_create_autocmd("VimResized", {
+        group = augroup,
+        desc = "pi: refit the Loop Console float on resize",
+        callback = function()
+            if not valid_console() then
+                return
+            end
+            local cur = geometry()
+            local cur_w = win
+            pcall(vim.api.nvim_win_set_config, cur_w, {
+                relative = "editor",
+                row = cur.row,
+                col = cur.col,
+                width = cur.width,
+                height = cur.height,
+            })
+            render_now(true)
         end,
     })
     vim.api.nvim_create_autocmd("WinClosed", {
@@ -1789,6 +2009,12 @@ end
 
 function M._reset()
     cleanup(true)
+end
+
+--- Test hook: the current float geometry (`loop.console` resolved).
+---@return { width: integer, height: integer, row: integer, col: integer }
+function M._geometry()
+    return geometry()
 end
 
 --- Test hook: the current selection (`loop_id` and round iteration).

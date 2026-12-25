@@ -13,6 +13,7 @@ M.DIFF_REVIEW_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,Floa
 M.GOAL_FORM_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiGoalFormTitle"
 M.DIFF_WINHIGHLIGHT = "WinBar:PiDiffWinbar,WinBarNC:PiDiffWinbar"
 M.LOOP_FORM_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiLoopFormTitle"
+M.LOOP_CONSOLE_WINHIGHLIGHT = "NormalFloat:PiFloat,FloatBorder:PiFloatBorder,FloatTitle:PiLoopConsoleFloatTitle"
 
 --- Clear the Pi* groups we previously installed as defaults.
 ---
@@ -375,7 +376,11 @@ local function set_defaults()
         italic = true,
     })
     -- Loop Console (:PiLoop console) task center: header/section chrome,
-    -- selection bar, muted hints and error detail.
+    -- selection bar, muted hints and error detail. PiLoopConsoleFloatTitle
+    -- styles the float's window title (winhighlight FloatTitle via
+    -- LOOP_CONSOLE_WINHIGHLIGHT), unlike PiLoopConsoleTitle below, which is
+    -- the in-buffer header row (`Loop Console \u00b7 <session>`).
+    vim.api.nvim_set_hl(0, "PiLoopConsoleFloatTitle", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiLoopConsoleTitle", { default = true, fg = title.fg, bold = true })
     vim.api.nvim_set_hl(0, "PiLoopConsoleMuted", { default = true, fg = comment.fg })
     vim.api.nvim_set_hl(0, "PiLoopConsoleSection", { default = true, fg = func.fg, bold = true })

@@ -11,6 +11,7 @@
 -- command/completion.
 
 local Console = require("pi.ui.loop_console")
+local Config = require("pi.config")
 
 local saved = {
     manager = package.loaded["pi.sessions.manager"],
@@ -449,21 +450,21 @@ describe("loop console", function()
         assert.is_true(has_text("cwd: /tmp/demo"))
         assert.is_true(has_text("No loops in this session"))
         assert.is_true(has_text("Press n to create a loop"))
-        assert.is_true(has_text("q close/back"))
+        assert.is_true(has_text("? help · q close"))
         assert.is_false(vim.wo[win].cursorline)
     end)
 
-    it("renders each narrow task as one title-only line with no status in the list", function()
+    it("renders each narrow task as one title+status-dot-only line in the list", function()
         setup_rich_data()
         local win = Console.open()
         assert.equals(1, views_calls)
         local lines = buffer_lines()
         local running_row = line_of("Running")
         assert.equals("Running", lines[running_row])
-        assert.equals("▸ Build Watch", lines[running_row + 1])
+        assert.equals("▸ ● Build Watch", lines[running_row + 1])
         assert.equals("Closed", lines[running_row + 2])
-        assert.equals("  Nightly Report", lines[running_row + 3])
-        -- Exactly one line per task; no status/phase/timing/iteration/summary.
+        assert.equals("  ◇ Nightly Report", lines[running_row + 3])
+        -- Exactly one line per task; title and status dot only, no phase/timing/iteration/summary.
         assert.is_nil(buffer_text():find("│", 1, true), "narrow layout is a single list")
         local list_text = table.concat({
             lines[running_row],
@@ -472,8 +473,6 @@ describe("loop console", function()
             lines[running_row + 3],
         }, "\n")
         for _, forbidden in ipairs({
-            "●",
-            "◇",
             "running",
             "closed",
             "R3",
@@ -542,14 +541,15 @@ describe("loop console", function()
         assert.is_true(has_text("· round started · R3 · " .. clock_at(now - 10000)), buffer_text())
         assert.is_true(has_text("· round interrupted · R2 · " .. clock_at(now - 5000)))
         assert.is_nil(buffer_text():find("RAW MESSAGE MUST NOT BE SHOWN", 1, true))
-        assert.is_true(has_text("<Esc>/q back to the list"))
+        -- The embedded back hint was removed; it is merged into the bottom short footer hint.
+        assert.is_nil(buffer_text():find("<Esc>/q back to the list", 1, true))
         -- q returns to the list, a second q closes the console.
         press(b, "q")
         assert.equals("list", Console._mode())
         assert.is_true(Console.is_open())
         assert.is_false(has_text("phase running · R3/5"))
         local title_row = line_of("Build Watch")
-        assert.equals("▸ Build Watch", buffer_lines()[title_row])
+        assert.equals("▸ ● Build Watch", buffer_lines()[title_row])
         assert.is_nil(buffer_text():find("● running", 1, true))
         press(b, "q")
         assert.is_false(Console.is_open())
@@ -570,7 +570,7 @@ describe("loop console", function()
 
         local lines = buffer_lines()
         local task_row = left_line_of("Build Watch")
-        assert.equals("▸ Build Watch", strip_trailing(left_of(lines[task_row])))
+        assert.equals("▸ ● Build Watch", strip_trailing(left_of(lines[task_row])))
         assert.is_nil(left_of(lines[task_row]):find("running", 1, true))
         assert.is_nil(left_of(lines[task_row]):find("R3", 1, true))
         assert.is_nil(left_of(lines[task_row]):find("All tests pass", 1, true))
@@ -582,7 +582,8 @@ describe("loop console", function()
         assert.is_true(has_text("run the tests with details second prompt line"))
         assert.is_true(has_text("schedule: every 2m · max 5 · pace auto"))
         assert.is_true(has_text("✓ R2 finished in 1h32m — All tests pass"))
-        assert.is_true(has_text("↻ R3 running 2m"))
+        assert.is_true(has_text("R3 running"))
+        assert.is_nil(buffer_text():find("↻", 1, true))
         assert.is_true(has_text("round started"))
         assert.is_true(has_text("rounds (2)"))
         assert.equals("loop-active", Console._selection().loop_id)
@@ -609,7 +610,7 @@ describe("loop console", function()
         assert.is_true(has_text("usage: input=1200 · output=800"))
         local closed_lines = buffer_lines()
         local closed_row = left_line_of("Nightly Report")
-        assert.equals("▸ Nightly Report", strip_trailing(left_of(closed_lines[closed_row])))
+        assert.equals("▸ ◇ Nightly Report", strip_trailing(left_of(closed_lines[closed_row])))
         bars = selection_bars()
         assert.equals(1, #bars)
         assert.equals(closed_row, bars[1].row)
@@ -891,7 +892,7 @@ describe("loop console", function()
         -- Now target loop-active with opts.loop_id and resume it.
         Console.open(session, { loop_id = "loop-a" })
         assert.equals("loop-a", Console._selection().loop_id)
-        assert.is_true(has_text("▸ Build Watch"))
+        assert.is_true(has_text("◌ Build Watch"))
         press(console_buf(), "p")
         assert.equals(1, #api_calls)
         assert.equals("resume", api_calls[1].name)
@@ -985,5 +986,162 @@ describe("loop console", function()
         assert.is_truthy(LoopArgs.PI_COMMAND_DESCRIPTIONS.console:find("task center", 1, true))
         assert.is_truthy(vim.fn.execute("command PiLoop"):find("Loop task center", 1, true))
         Console.toggle = orig_toggle
+    end)
+
+    describe("geometry and footer (UI/UX contract)", function()
+        local saved_console_opts
+        local saved_cmdheight
+
+        local function geometry()
+            assert.equals("function", type(Console._geometry), "Console._geometry hook missing")
+            return Console._geometry()
+        end
+
+        before_each(function()
+            if type(Config.options.loop) == "table" then
+                saved_console_opts = Config.options.loop.console
+            end
+            saved_cmdheight = vim.o.cmdheight
+            Config.options.loop = Config.options.loop or {}
+            Config.options.loop.console = { width = 0.85, height = 0.8, border = "rounded" }
+        end)
+
+        after_each(function()
+            if type(Config.options.loop) == "table" then
+                Config.options.loop.console = saved_console_opts
+            end
+            saved_console_opts = nil
+            vim.o.cmdheight = saved_cmdheight
+        end)
+
+        it("_geometry uses proportional defaults centered in the available area", function()
+            vim.o.columns = 200
+            vim.o.lines = 50
+            vim.o.cmdheight = 1
+            -- avail_h = 50 - 1 - 1 = 48; width = floor(200*0.85) = 170; height = floor(48*0.8) = 38.
+            local geo = geometry()
+            assert.equals(170, geo.width)
+            assert.equals(38, geo.height)
+            assert.equals(15, geo.col)
+            assert.equals(5, geo.row)
+            -- The open float uses the same geometry the hook reports.
+            local win = Console.open()
+            assert.is_not_nil(win)
+            local cfg = vim.api.nvim_win_get_config(win)
+            assert.equals(geo.width, cfg.width)
+            assert.equals(geo.height, cfg.height)
+            assert.equals(geo.col, cfg.col)
+            assert.equals(geo.row, cfg.row)
+        end)
+
+        it("_geometry treats width/height >= 1 as absolute values and clamps to the screen", function()
+            vim.o.columns = 200
+            vim.o.lines = 50
+            vim.o.cmdheight = 1
+            Config.options.loop.console = { width = 100, height = 20, border = "rounded" }
+            local geo = geometry()
+            assert.equals(100, geo.width)
+            assert.equals(20, geo.height)
+            assert.equals(50, geo.col)
+            assert.equals(14, geo.row)
+            -- Oversized absolutes clamp to [20, cols-4] x [5, avail_h-2].
+            Config.options.loop.console = { width = 1000, height = 1000, border = "rounded" }
+            geo = geometry()
+            assert.equals(196, geo.width)
+            assert.equals(46, geo.height)
+            assert.is_true(geo.col >= 0 and geo.col + geo.width <= 200)
+            assert.is_true(geo.row >= 0 and geo.row + geo.height <= 48)
+        end)
+
+        it("_geometry stays in bounds on a tiny screen", function()
+            vim.o.columns = 24
+            vim.o.lines = 10
+            vim.o.cmdheight = 1
+            local avail_h = 10 - 1 - 1
+            local geo = geometry()
+            assert.equals(20, geo.width)
+            assert.equals(6, geo.height)
+            assert.is_true(geo.width >= 20 and geo.width <= 24 - 4)
+            assert.is_true(geo.height >= 5 and geo.height <= avail_h - 2)
+            assert.is_true(geo.col >= 0 and geo.col + geo.width <= 24)
+            assert.is_true(geo.row >= 0 and geo.row + geo.height <= avail_h)
+        end)
+
+        it("_geometry upper bound wins when the minimum exceeds the available space", function()
+            -- columns=18 => hi = 14 < lo = 20; lines=8, cmdheight=1 => avail_h=6, hi = 4 < lo = 5.
+            vim.o.columns = 18
+            vim.o.lines = 8
+            vim.o.cmdheight = 1
+            local geo = geometry()
+            assert.equals(14, geo.width)
+            assert.equals(4, geo.height)
+            assert.is_true(geo.col >= 0 and geo.col + geo.width <= 18)
+            assert.is_true(geo.row >= 0 and geo.row + geo.height <= 6)
+        end)
+
+        it("_geometry tolerates cmdheight 0 and oversized cmdheight", function()
+            vim.o.columns = 200
+            vim.o.lines = 50
+            vim.o.cmdheight = 0
+            -- avail_h = 50 - 0 - 1 = 49; height = floor(49*0.8) = 39.
+            local geo = geometry()
+            assert.equals(39, geo.height)
+            assert.is_true(geo.row >= 0 and geo.row + geo.height <= 49)
+            vim.o.cmdheight = 60
+            -- avail_h floors at 1; height clamps to the (tiny) upper bound, never negative.
+            geo = geometry()
+            assert.is_true(geo.height >= 1 and geo.height <= 1)
+            assert.is_true(geo.row >= 0 and geo.row + geo.height <= 1)
+        end)
+
+        it("VimResized refits the float to the new editor size", function()
+            vim.o.columns = 200
+            vim.o.lines = 50
+            vim.o.cmdheight = 1
+            local win = Console.open()
+            assert.is_not_nil(win)
+            local before = vim.api.nvim_win_get_config(win)
+            assert.equals(170, before.width)
+            vim.o.columns = 120
+            vim.o.lines = 30
+            vim.api.nvim_exec_autocmds("VimResized", {})
+            local after = vim.api.nvim_win_get_config(win)
+            -- avail_h = 30 - 1 - 1 = 28; width = floor(120*0.85) = 102; height = floor(28*0.8) = 22.
+            assert.equals(102, after.width)
+            assert.equals(22, after.height)
+            assert.is_true(Console.is_open())
+        end)
+
+        it("_geometry reflects loop.console option changes at call time", function()
+            vim.o.columns = 200
+            vim.o.lines = 50
+            vim.o.cmdheight = 1
+            assert.equals(170, geometry().width)
+            Config.options.loop.console.width = 0.5
+            assert.equals(100, geometry().width)
+            Config.options.loop.console.height = 0.5
+            assert.equals(24, geometry().height)
+            Config.options.loop.console.width = 80
+            assert.equals(80, geometry().width)
+        end)
+
+        it("non-empty list ends with the short footer and drops the legacy long FOOTER", function()
+            setup_rich_data()
+            Console.open()
+            local lines = buffer_lines()
+            assert.equals("? help · q close", strip_trailing(lines[#lines]))
+            local text = buffer_text()
+            assert.is_nil(text:find("pause/resume", 1, true), "legacy FOOTER leaked: " .. text)
+            assert.is_nil(text:find("q close/back", 1, true), "legacy FOOTER leaked: " .. text)
+            assert.is_nil(text:find("<CR> detail/round", 1, true), "legacy FOOTER leaked: " .. text)
+        end)
+
+        it("empty state keeps the Press n line and ends with the short footer", function()
+            Console.open()
+            assert.is_true(has_text("Press n to create a loop"))
+            local lines = buffer_lines()
+            assert.equals("? help · q close", strip_trailing(lines[#lines]))
+            assert.is_nil(buffer_text():find("pause/resume", 1, true))
+        end)
     end)
 end)

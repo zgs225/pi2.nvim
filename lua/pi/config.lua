@@ -304,6 +304,11 @@
 ---@field min_interval_ms integer Minimum delay for self-paced loops in milliseconds (default 60000 = 1 min)
 ---@field max_interval_ms integer Maximum delay for self-paced loops in milliseconds (default 3600000 = 1 h)
 
+---@class pi.LoopConsoleConfig Loop Console float (`:PiLoop console`)
+---@field width? number Width in columns (>=1) or fraction of editor width (<1, default 0.85)
+---@field height? number Height in lines (>=1) or fraction of editor height (<1, default 0.8)
+---@field border? string|string[] Float border style (default "rounded")
+
 ---@class pi.LoopConfig
 ---@field default_interval_ms integer Interval used when `/loop` omits one, in milliseconds (default 600000 = 10 min; values below 60000 clamp to 1 min)
 ---@field max_consecutive_failures integer Consecutive error settles before a loop pauses itself (default 3)
@@ -313,6 +318,7 @@
 ---@field persist_dir? string Directory for per-session loop state (default nil: `stdpath("data")/pi/loops`)
 ---@field panel pi.LoopPanelConfig
 ---@field cron pi.LoopCronConfig Cron/at schedule options
+---@field console pi.LoopConsoleConfig Loop Console float sizing and border
 ---@field self_paced pi.LoopSelfPacedConfig Delay bounds for `pace=auto` loops
 
 ---@class pi.GoalEvaluatorConfig
@@ -939,6 +945,11 @@ local defaults = {
             order = 1,
             auto_open = true,
             open_with_chat = false,
+        },
+        console = {
+            width = 0.85,
+            height = 0.8,
+            border = "rounded",
         },
     },
     goal = {
