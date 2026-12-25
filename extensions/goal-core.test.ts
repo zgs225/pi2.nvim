@@ -21,12 +21,15 @@ import {
 	beginGoalTurn,
 	budgetExceeded,
 	buildEvaluatorPrompt,
+	buildGoalSupersededPrompt,
 	buildGoalTurnPrompt,
 	buildVerdictLedger,
 	createGoalRecord,
 	emptyTurnUsage,
+	extractPlanGoalId,
 	extractTurnEvidence,
 	findGoalTurnMarker,
+	filterStaleGoalTurnMessages,
 	foldGoalFromEntries,
 	foldLastDigest,
 	formatBudgetSummary,
@@ -34,11 +37,14 @@ import {
 	formatDurationMs,
 	formatTokenCount,
 	freezeActive,
+	goalTurnMessageGoalId,
 	goalTurnOwnership,
+	isGoalTurnMessage,
 	MAX_LEDGER_CHARS,
 	makeVerdictRecord,
 	markRecovered,
 	normalizeGoalInput,
+	ownedPlanText,
 	parseDurationArg,
 	parseEvaluatorVerdict,
 	parseGoalCommand,
@@ -2374,24 +2380,24 @@ test("buildGoalTurnPrompt: the first section names every non-zero budget", () =>
 	const prompt = buildGoalTurnPrompt(goal, CFG);
 	assert.match(
 		prompt,
-		/\[pi2-goal\] This is an automated goal turn #1 \(turn budget: 5 turns · max 2M tokens · max \$5\.00 · max 2h\)\./,
+		/\[pi2-goal\] This is an automated goal turn #1 \(goal: goal-1; turn budget: 5 turns · max 2M tokens · max \$5\.00 · max 2h\)\./,
 	);
 
 	const none = buildGoalTurnPrompt(makeGoal({ max_turns: 100 }), CFG);
-	assert.match(none, /\(turn budget: 100 turns\)\./);
+	assert.match(none, /turn budget: 100 turns\)\./);
 	assert.equal(none.includes("max "), false, "no phantom budget text without limits");
 
 	const unlimited = buildGoalTurnPrompt(makeGoal({ max_turns: 0 }), CFG);
-	assert.match(unlimited, /\(turn budget: unlimited turns\)\./);
+	assert.match(unlimited, /turn budget: unlimited turns\)\./);
 });
 
 /* ------------------------------------------------------------------ */
 /* Plan file sections (`buildGoalTurnPrompt` / `buildEvaluatorPrompt`)  */
 /* ------------------------------------------------------------------ */
 
-/** A plan body that makes its head and its tail individually detectable. */
+/** A plan body that makes its head and its tail individually detectable. Marked for `makeGoal`'s default id (`goal-1`) so the ownership gate lets it through. */
 function makePlanText(): string {
-	return `PLAN_HEAD_MARK\n## Progress\n${"p".repeat(5_000)}\nPLAN_TAIL_MARK`;
+	return `<!-- pi2-goal: goal-1 -->\nPLAN_HEAD_MARK\n## Progress\n${"p".repeat(5_000)}\nPLAN_TAIL_MARK`;
 }
 
 test("buildGoalTurnPrompt: plan section is optional, sits before the previous evaluation", () => {
@@ -2399,7 +2405,7 @@ test("buildGoalTurnPrompt: plan section is optional, sits before the previous ev
 		...makeGoal({ turns_used: 4, max_turns: 20 }),
 		last_verdict: makeVerdictRecord(3, ev("continue", { reason: "R3" }), 30),
 	};
-	const prompt = buildGoalTurnPrompt(goal, CFG, "## Progress\nSTEP_ONE_OK");
+	const prompt = buildGoalTurnPrompt(goal, CFG, "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK");
 	assert.ok(prompt.includes("Plan file (.pi/goal.md):"));
 	assert.ok(prompt.includes("STEP_ONE_OK"));
 	const verifyAt = prompt.indexOf("Verify command:");
@@ -2468,6 +2474,9 @@ test("buildGoalTurnPrompt: instructions state the plan-file contract", () => {
 	assert.match(prompt, /Progress, Next step, Evidence/);
 	assert.match(prompt, /whenever the plan changes/i);
 	assert.match(prompt, /next goal turn and to the evaluator/i);
+	// The goal id rides in the header and in the marker the model must write.
+	assert.match(prompt, /\(goal: goal-1; turn budget:/);
+	assert.match(prompt, /<!-- pi2-goal: goal-1 -->/, "instructions carry the exact plan marker for this goal");
 });
 
 test("buildEvaluatorPrompt: plan section sits after the turn line and before the ledger", () => {
@@ -2475,7 +2484,7 @@ test("buildEvaluatorPrompt: plan section sits after the turn line and before the
 		...makeGoal({ turns_used: 2, max_turns: 10 }),
 		history: [makeVerdictRecord(1, ev("continue", { reason: "R1" }), 1)],
 	};
-	const { userPrompt } = buildEvaluatorPrompt(goal, makeEvidence(), CFG, "## Progress\nPLAN_CLAIM");
+	const { userPrompt } = buildEvaluatorPrompt(goal, makeEvidence(), CFG, "<!-- pi2-goal: goal-1 -->\n## Progress\nPLAN_CLAIM");
 	assert.ok(userPrompt.includes("Plan file (the agent's own claims, not evidence):"));
 	assert.ok(userPrompt.includes("PLAN_CLAIM"));
 	const turnAt = userPrompt.indexOf("Turn: 2 / 10");
@@ -2601,4 +2610,104 @@ test("buildEvaluatorPrompt: the ledger replaces the old fixed 3-verdict window",
 	assert.ok(userPrompt.includes("HIST9"), "newest verdict visible");
 	assert.ok(userPrompt.includes("HIST2"), "verdict 8 records back is still visible");
 	assert.ok(!userPrompt.includes("HIST1"), "only the oldest record falls out of the 8-record ledger");
+});
+
+/* ------------------------------------------------------------------ */
+/* Scope isolation: stale goal turns, superseded boundary, plan owner  */
+/* ------------------------------------------------------------------ */
+
+/** A context-shaped `pi2_goal_turn` message (NOT a branch entry). */
+function turnContextMessage(goalId: unknown, details?: unknown) {
+	return {
+		role: "custom",
+		customType: "pi2_goal_turn",
+		content: "[pi2-goal] automated goal turn",
+		display: true,
+		details: details !== undefined ? details : { goal_id: goalId, turn: 1, max_turns: 10 },
+		timestamp: 1,
+	};
+}
+
+test("scope isolation: goal-turn context messages are identified by role/customType/details", () => {
+	assert.equal(isGoalTurnMessage(turnContextMessage("g1")), true);
+	assert.equal(isGoalTurnMessage({ role: "user", content: "hi" }), false);
+	assert.equal(isGoalTurnMessage({ role: "custom", customType: "other", details: { goal_id: "g1" } }), false);
+	assert.equal(isGoalTurnMessage(null), false);
+	assert.equal(goalTurnMessageGoalId(turnContextMessage("g1")), "g1");
+	assert.equal(goalTurnMessageGoalId(turnContextMessage(undefined, undefined)), null);
+	assert.equal(goalTurnMessageGoalId({ role: "custom", customType: "pi2_goal_turn" }), null);
+	assert.equal(goalTurnMessageGoalId({ role: "user", details: { goal_id: "g1" } }), null);
+});
+
+test("scope isolation: filterStaleGoalTurnMessages drops other goals' turns, keeps everything else", () => {
+	const system = { role: "system" as const, content: "sys" };
+	const stale = turnContextMessage("old-goal");
+	const current = turnContextMessage("new-goal");
+	const boundary = { role: "custom", customType: "pi2_goal_superseded", content: "ended", details: { previous_goal_id: "old-goal", goal_id: "new-goal" } };
+	const other = { role: "custom", customType: "something_else", content: "keep me", details: {} };
+	const user = { role: "user" as const, content: "please continue" };
+	const assistant = { role: "assistant" as const, content: "working" };
+	const messages = [system, stale, boundary, current, other, user, assistant];
+	const out = filterStaleGoalTurnMessages(messages, "new-goal");
+	assert.deepEqual(out, [system, boundary, current, other, user, assistant]);
+	assert.equal(messages.length, 7, "input array is not mutated");
+	assert.equal(out[0], system);
+	assert.equal(out[2], current, "current goal's turn keeps its identity");
+});
+
+test("scope isolation: with no current goal every goal turn is stale, untouched lists keep identity", () => {
+	const current = turnContextMessage("g1");
+	const malformed = { role: "custom", customType: "pi2_goal_turn", content: "x" };
+	const messages = [current, malformed, { role: "user" as const, content: "hi" }];
+	assert.deepEqual(filterStaleGoalTurnMessages(messages, null), [{ role: "user", content: "hi" }]);
+	assert.deepEqual(filterStaleGoalTurnMessages(messages, ""), [{ role: "user", content: "hi" }]);
+	// Nothing stale -> the SAME array reference comes back (cache-safe no-op).
+	const clean = [turnContextMessage("g1"), { role: "user" as const, content: "hi" }];
+	assert.equal(filterStaleGoalTurnMessages(clean, "g1"), clean);
+	const noGoalTurns = [{ role: "user" as const, content: "hi" }];
+	assert.equal(filterStaleGoalTurnMessages(noGoalTurns, null), noGoalTurns);
+});
+
+test("scope isolation: the superseded boundary names both goals and forbids citing the old one", () => {
+	const replaced = buildGoalSupersededPrompt("old-goal", "new-goal");
+	assert.ok(replaced.includes("old-goal"));
+	assert.ok(replaced.includes("new-goal"));
+	assert.match(replaced, /belong to that ended goal/);
+	assert.match(replaced, /do not cite them as evidence/);
+	const cleared = buildGoalSupersededPrompt("old-goal", null);
+	assert.ok(cleared.includes("old-goal"));
+	assert.match(cleared, /no active goal/);
+	assert.match(buildGoalSupersededPrompt(null, null), /\(unknown\)/);
+});
+
+test("plan ownership: extractPlanGoalId reads only the first non-empty line", () => {
+	assert.equal(extractPlanGoalId("<!-- pi2-goal: g1 -->\n## Progress"), "g1");
+	assert.equal(extractPlanGoalId("\n\n  <!-- pi2-goal: g1 -->  \n## Progress"), "g1");
+	assert.equal(extractPlanGoalId("## Progress\n<!-- pi2-goal: g1 -->"), null, "a later marker is not ownership");
+	assert.equal(extractPlanGoalId("## Progress"), null);
+	assert.equal(extractPlanGoalId(""), null);
+	assert.equal(extractPlanGoalId(null), null);
+	assert.equal(extractPlanGoalId(42), null);
+});
+
+test("plan ownership: ownedPlanText injects only on an exact goal-id match", () => {
+	const owned = "<!-- pi2-goal: g1 -->\n## Progress\nSTEP";
+	assert.equal(ownedPlanText(owned, "g1"), owned);
+	assert.equal(ownedPlanText(`  ${owned}  `, "g1"), owned, "surrounding whitespace is trimmed");
+	assert.equal(ownedPlanText(owned, "g2"), "", "another goal's plan never injects");
+	assert.equal(ownedPlanText("## Progress\nSTEP", "g1"), "", "an unmarked legacy plan never injects");
+	assert.equal(ownedPlanText("", "g1"), "");
+	assert.equal(ownedPlanText(undefined, "g1"), "");
+	assert.equal(ownedPlanText(owned, ""), "");
+});
+
+test("plan ownership: both prompts omit mismatched and unmarked plans, keep the matching one", () => {
+	const goal = makeGoal({ turns_used: 2 }); // id "goal-1"
+	for (const plan of ["<!-- pi2-goal: other -->\n## Progress\nSTALE_STEP", "## Progress\nLEGACY_STEP"]) {
+		assert.ok(!buildGoalTurnPrompt(goal, CFG, plan).includes("Plan file (.pi/goal.md):"), "turn prompt omits the stale plan");
+		assert.ok(!buildEvaluatorPrompt(goal, makeEvidence(), CFG, plan).userPrompt.includes("Plan file"), "evaluator omits the stale plan");
+	}
+	const owned = "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK";
+	assert.ok(buildGoalTurnPrompt(goal, CFG, owned).includes("STEP_ONE_OK"), "turn prompt keeps the owned plan");
+	assert.ok(buildEvaluatorPrompt(goal, makeEvidence(), CFG, owned).userPrompt.includes("STEP_ONE_OK"), "evaluator keeps the owned plan");
 });

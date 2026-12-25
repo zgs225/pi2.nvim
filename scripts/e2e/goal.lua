@@ -2903,9 +2903,17 @@ local function scenario_plan_file(agent_dir)
     provider.script = function(req)
         if req.kind == "goal" then
             if req.turn == 1 and not wrote_plan then
+                -- The harness only injects a plan whose FIRST line is the
+                -- ownership marker for the CURRENT goal; take the real id from
+                -- this request's goal-turn header (`goal: <id>;`) instead of
+                -- hardcoding one.
+                local goal_id = req.goal_prompt:match("goal: ([%w-]+);")
+                assert(goal_id ~= nil, "S15 could not read the current goal id from the goal-turn header")
                 wrote_plan = true
                 return tool_call_response("bash", {
-                    command = "mkdir -p .pi && printf 'PLAN_SENTINEL_A1\\n' > .pi/goal.md",
+                    command = "mkdir -p .pi && printf '<!-- pi2-goal: "
+                        .. goal_id
+                        .. " -->\\nPLAN_SENTINEL_A1\\n' > .pi/goal.md",
                 })
             end
             return text_response("plan written and work finished")
