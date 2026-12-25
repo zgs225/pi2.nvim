@@ -1970,6 +1970,35 @@ function Chat:_send_message(queue_type)
             self._attachments:restore(attachments)
         end
         Notify.error("Failed to send the message (is the pi process running?) — restored to the prompt")
+    else
+        -- The ordinary message was actually dispatched (prompt/steer/
+        -- follow_up): a visually dismissed `◎ done` must not outlive it.
+        -- Local commands and `!bash` never reach this path, and a failed
+        -- dispatch (text restored above) must not dismiss. Dismiss is purely
+        -- visual (see pi.goal.on_prompt_submitted); the mirror, Goal panel
+        -- and loop integration keep the achieved state.
+        local ok_goal, Goal = pcall(require, "pi.goal")
+        if ok_goal and type(Goal) == "table" and type(Goal.on_prompt_submitted) == "function" then
+            local session = nil
+            local ok_manager, Sessions = pcall(require, "pi.sessions.manager")
+            if ok_manager and type(Sessions) == "table" then
+                if self._tab ~= nil and type(Sessions.get_for_tab) == "function" then
+                    local got, found = pcall(Sessions.get_for_tab, self._tab)
+                    if got and type(found) == "table" then
+                        session = found
+                    end
+                end
+                if session == nil and type(Sessions.get) == "function" then
+                    local got, found = pcall(Sessions.get)
+                    if got and type(found) == "table" then
+                        session = found
+                    end
+                end
+            end
+            if session ~= nil then
+                pcall(Goal.on_prompt_submitted, session)
+            end
+        end
     end
 end
 

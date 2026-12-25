@@ -1068,6 +1068,205 @@ describe("goal integration", function()
                 assert.is_nil(status_row():find("⏸ tokens", 1, true))
             end)
         end)
+
+        describe("achieved statusline dismiss", function()
+            local function row_text(buf)
+                local ok, marks = pcall(vim.api.nvim_buf_get_extmarks, buf, ns, 0, -1, { details = true })
+                if not ok or type(marks) ~= "table" or #marks ~= 1 then
+                    return ""
+                end
+                local virt_lines = marks[1][4].virt_lines
+                if type(virt_lines) ~= "table" then
+                    return ""
+                end
+                local text = ""
+                for _, chunk in ipairs(virt_lines[#virt_lines] or {}) do
+                    text = text .. chunk[1]
+                end
+                return text
+            end
+
+            local function install_manager(session)
+                package.loaded["pi.sessions.manager"] = {
+                    get_for_tab = function()
+                        return session
+                    end,
+                    get = function()
+                        return session
+                    end,
+                    list_all = function()
+                        return {}
+                    end,
+                    list = function()
+                        return {}
+                    end,
+                    get_by_id = function()
+                        return nil
+                    end,
+                }
+            end
+
+            local function install_panel(calls)
+                package.loaded["pi.ui.goal"] = {
+                    on_state_change = function(_, goal)
+                        calls[#calls + 1] = goal
+                    end,
+                }
+            end
+
+            it("hides only the statusline summary on submit and keeps the mirror and panel state", function()
+                local panel_calls = {}
+                install_panel(panel_calls)
+                local session = fake_manager_session("achieved-dismiss-session")
+                Goal.on_entry(session, goal_entry(make_goal({ status = "achieved" }), 1))
+                wait_for(function()
+                    return session.last_summary ~= nil and session.last_summary.status == "achieved"
+                end, "achieved summary was not pushed")
+                local ok, err = pcall(function()
+                    assert.is_true(Goal.on_prompt_submitted(session))
+                    assert.is_nil(session.last_summary, "dismissed achieved summary must be hidden")
+                    assert.are.equal("achieved", Goal.get(session).status)
+                    local summary = Goal.summary(session)
+                    assert.is_table(summary)
+                    assert.are.equal("achieved", summary.status)
+                    assert.are.equal("goal0001", summary.id)
+                    for _, goal in ipairs(panel_calls) do
+                        assert.is_not_nil(goal, "dismiss must not broadcast a nil panel state change")
+                        assert.are.equal("achieved", goal.status)
+                    end
+                    assert.is_false(Goal.on_prompt_submitted(session), "second dismiss must be a no-op")
+                end)
+                assert.is_true(ok, tostring(err))
+            end)
+
+            it("does not dismiss active, paused or blocked goals", function()
+                install_panel({})
+                local cases = {
+                    { status = "active" },
+                    { status = "paused", paused_reason = "user" },
+                    { status = "blocked" },
+                }
+                for i, overrides in ipairs(cases) do
+                    local session = fake_manager_session("non-achieved-dismiss-" .. i)
+                    Goal.on_entry(session, goal_entry(make_goal(overrides), i))
+                    wait_for(function()
+                        return session.last_summary ~= nil and session.last_summary.status == overrides.status
+                    end, "summary was not pushed for " .. overrides.status)
+                    assert.is_false(Goal.on_prompt_submitted(session), overrides.status .. " must not dismiss")
+                    assert.is_not_nil(session.last_summary)
+                    assert.are.equal(overrides.status, session.last_summary.status)
+                    assert.are.equal(overrides.status, Goal.get(session).status)
+                end
+                assert.is_false(Goal.on_prompt_submitted(nil))
+                assert.is_false(Goal.on_prompt_submitted({}))
+            end)
+
+            it("hides achieved after a real Chat submits an ordinary prompt", function()
+                local panel_calls = {}
+                install_panel(panel_calls)
+                local sent = {}
+                local chat = Chat.new(TAB, "side", fake_agent(sent))
+                local session = { id = "achieved-chat-session", chat = chat }
+                install_manager(session)
+                local ok, err = pcall(function()
+                    Goal.on_entry(session, goal_entry(make_goal({ status = "achieved" }), 1))
+                    wait_for(function()
+                        return row_text(chat._prompt:buf()):find("◎ done", 1, true) ~= nil
+                    end, "achieved summary was not rendered")
+                    vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "hello next" })
+                    chat:_send_message(nil)
+                    pump()
+                    assert.are.equal(1, #sent)
+                    assert.are.same({ type = "prompt", message = "hello next" }, sent[1].cmd)
+                    assert.is_nil(
+                        row_text(chat._prompt:buf()):find("◎ done", 1, true),
+                        "submitted prompt must hide achieved"
+                    )
+                    assert.are.equal("achieved", Goal.get(session).status)
+                end)
+                teardown_chat(chat)
+                assert.is_true(ok, tostring(err))
+            end)
+
+            it("keeps achieved on an empty submit and on a failed dispatch", function()
+                install_panel({})
+                local sent = {}
+                local failing_agent = {
+                    send = function(cmd, cb)
+                        sent[#sent + 1] = { cmd = cmd, cb = cb }
+                        return false
+                    end,
+                }
+                local chat = Chat.new(TAB, "side", failing_agent)
+                local session = { id = "achieved-failed-chat-session", chat = chat }
+                install_manager(session)
+                local ok, err = pcall(function()
+                    Goal.on_entry(session, goal_entry(make_goal({ status = "achieved" }), 1))
+                    wait_for(function()
+                        return row_text(chat._prompt:buf()):find("◎ done", 1, true) ~= nil
+                    end, "achieved summary was not rendered")
+                    chat:_send_message(nil)
+                    pump()
+                    assert.are.equal(0, #sent, "empty submit must not dispatch")
+                    assert.is_truthy(
+                        row_text(chat._prompt:buf()):find("◎ done", 1, true),
+                        "empty submit must not dismiss"
+                    )
+                    vim.api.nvim_buf_set_lines(chat._prompt:buf(), 0, -1, false, { "will fail" })
+                    chat:_send_message(nil)
+                    pump()
+                    assert.are.equal(1, #sent)
+                    assert.are.equal("will fail", chat._prompt:text(), "failed dispatch restores the prompt text")
+                    assert.is_truthy(
+                        row_text(chat._prompt:buf()):find("◎ done", 1, true),
+                        "failed dispatch must not dismiss achieved"
+                    )
+                    assert.are.equal("achieved", Goal.get(session).status)
+                end)
+                teardown_chat(chat)
+                assert.is_true(ok, tostring(err))
+            end)
+
+            it("does not revive a dismissed achieved goal and reshows a new goal's achieved state", function()
+                install_panel({})
+                local session = fake_manager_session("achieved-revive-session")
+                Goal.on_entry(session, goal_entry(make_goal({ status = "achieved" }), 1))
+                wait_for(function()
+                    return session.last_summary ~= nil and session.last_summary.status == "achieved"
+                end, "achieved summary was not pushed")
+                assert.is_true(Goal.on_prompt_submitted(session))
+                assert.is_nil(session.last_summary)
+                local calls_after_dismiss = #session.summary_calls
+                Goal.on_entry(session, goal_entry(make_goal({ status = "achieved" }), 2))
+                pump()
+                assert.are.equal(
+                    calls_after_dismiss,
+                    #session.summary_calls,
+                    "identical digest must not revive achieved"
+                )
+                assert.is_nil(session.last_summary)
+                Goal.on_entry(session, goal_entry(make_goal({ status = "achieved", turns_used = 4 }), 3))
+                pump()
+                assert.is_nil(session.last_summary, "same-id successor digest must stay hidden")
+                assert.are.equal("achieved", Goal.get(session).status)
+                Goal.on_entry(session, goal_entry(make_goal({ id = "goal0002", status = "active", turns_used = 1 }), 4))
+                wait_for(function()
+                    return session.last_summary ~= nil and session.last_summary.status == "active"
+                end, "new active goal was not pushed")
+                assert.are.equal("goal0002", session.last_summary.id)
+                Goal.on_entry(
+                    session,
+                    goal_entry(make_goal({ id = "goal0002", status = "achieved", turns_used = 2 }), 5)
+                )
+                wait_for(function()
+                    return session.last_summary ~= nil and session.last_summary.status == "achieved"
+                end, "new achieved goal was not reshown")
+                assert.are.equal("goal0002", session.last_summary.id)
+                assert.is_true(Goal.on_prompt_submitted(session))
+                assert.is_nil(session.last_summary)
+                assert.are.equal("achieved", Goal.get(session).status)
+            end)
+        end)
     end)
 
     describe("startup budget", function()

@@ -2,6 +2,8 @@
 
 ## 2026-12-25
 
+- **CHANGED:** an achieved goal's statusline `◎ done` is now transient: it stays visible until the next ordinary user message (`prompt`/`steer`/`follow_up`) is actually dispatched, then it is visually hidden from the statusline — the goal itself remains `achieved` in the Goal panel and `/goal status`, and `blocked` still stays until resume/clear. Local commands, `!bash`, empty submits and failed dispatches do not hide it, and a repeat digest for the same achieved goal does not revive it (a new goal's `achieved` shows again). Covered by `tests/goal_integration_spec.lua`; docs updated (`doc/goal.md`, `doc/ui.md`, `doc/usage.md`).
+
 - **CHANGED:** Loop Console (`:PiLoop console`) window sizing is now configurable and unified with the session preview float: `loop.console.width` (default `0.85`), `loop.console.height` (default `0.8`) and `loop.console.border` (default `"rounded"`) follow the `subagent.viewer` semantics (fraction `< 1` or absolute columns/lines `>= 1`; `border` accepts `string|string[]`), sized against the usable editor area with a minimum-size floor, and the float's chrome now shares the standard winhighlight wiring (`LOOP_CONSOLE_WINHIGHLIGHT` → `PiLoopConsoleFloatTitle` for the window title, distinct from the in-buffer header group `PiLoopConsoleTitle`). Short hints and the running-state animation in the console are likewise unified with the preview float. Docs updated (`doc/configuration.md`, `doc/highlight-groups.md`, `doc/ui.md`).
 
 ## 2026-12-24
