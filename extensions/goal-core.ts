@@ -357,6 +357,10 @@ export const PLAN_NOTE_PREFIX =
 export const MAX_PLAN_NOTE_CHARS = 4000;
 /** Relative path of the model-maintained plan artifact, from the session cwd. */
 export const PLAN_FILE_REL_PATH = ".pi/goal.md";
+/** `customType` of the persisted goal-turn messages (sent by `extensions/goal.ts`). */
+export const GOAL_TURN_MESSAGE_TYPE = "pi2_goal_turn";
+/** `customType` of the persisted superseded-boundary messages (replace/clear). */
+export const GOAL_SUPERSEDED_MESSAGE_TYPE = "pi2_goal_superseded";
 
 const GOAL_STATUSES: readonly GoalStatus[] = ["active", "paused", "achieved", "blocked"];
 const PAUSED_REASONS: readonly PausedReason[] = [
@@ -1838,6 +1842,112 @@ export function goalTurnOwnership(marker: GoalTurnMarker | null, goal: GoalState
 }
 
 /* ------------------------------------------------------------------ */
+/* Scope isolation: stale goal turns + plan ownership                  */
+/* ------------------------------------------------------------------ */
+
+/** Whether a context message is a persisted `pi2_goal_turn` message. */
+export function isGoalTurnMessage(message: unknown): boolean {
+	return isRecord(message) && message.role === "custom" && message.customType === GOAL_TURN_MESSAGE_TYPE;
+}
+
+/**
+ * The goal id a `pi2_goal_turn` context message belongs to (`details.goal_id`), or `null` when the message is not a goal turn or its details are missing/malformed.
+ */
+export function goalTurnMessageGoalId(message: unknown): string | null {
+	if (!isGoalTurnMessage(message)) return null;
+	const details = (message as Record<string, unknown>).details;
+	if (!isRecord(details)) return null;
+	const id = details.goal_id;
+	return typeof id === "string" && id !== "" ? id : null;
+}
+
+/**
+ * Drop every `pi2_goal_turn` message that does not belong to `goalId`.
+ *
+ * A replaced/cleared goal's turns stay in the branch history (and in the
+ * frontend rendering), but they must not re-enter the LLM context: their
+ * objective/done-when/verdict/next-step would otherwise be replayed into
+ * every later request of the same session. Only `role: "custom"` messages
+ * with `customType: "pi2_goal_turn"` are candidates — user/assistant/system
+ * messages and other extensions' custom messages are never touched — and a
+ * goal turn with missing/malformed details counts as stale (the safe side).
+ * `goalId === null` (no current goal: cleared, disabled, or never started)
+ * drops every goal turn. Returns the input array unchanged (same reference)
+ * when nothing was dropped, so an untouched request keeps its identity/cache.
+ */
+export function filterStaleGoalTurnMessages<T>(messages: T[], goalId: string | null): T[] {
+	if (!Array.isArray(messages)) return messages;
+	const current = typeof goalId === "string" && goalId !== "" ? goalId : null;
+	let changed = false;
+	const out: T[] = [];
+	for (const message of messages) {
+		// Keep only turns proven to belong to the current goal: a malformed
+		// turn (null id) matches NO current id — including the null-id case
+		// "no current goal", where every goal turn is stale.
+		if (isGoalTurnMessage(message) && !(current !== null && goalTurnMessageGoalId(message) === current)) {
+			changed = true;
+			continue;
+		}
+		out.push(message);
+	}
+	return changed ? out : messages;
+}
+
+/**
+ * The superseded-boundary note persisted when a goal is replaced or cleared:
+ * an auditable marker (plus a prompt-level statement for any consumer that
+ * reads the raw branch) that earlier `pi2_goal_turn` messages belong to the
+ * ended goal. The hard isolation is `filterStaleGoalTurnMessages`; this note
+ * is `display: false` and never starts a turn by itself.
+ */
+export function buildGoalSupersededPrompt(previousGoalId: string | null, nextGoalId: string | null): string {
+	const previous = typeof previousGoalId === "string" && previousGoalId !== "" ? previousGoalId : "(unknown)";
+	const lines = [
+		`[pi2-goal] The previous goal (${previous}) has ended — it was replaced or cleared.`,
+		"Any earlier pi2_goal_turn messages in this conversation belong to that ended goal: do not treat their objective, done-when criteria, verdicts or next steps as instructions for the current work, and do not cite them as evidence.",
+	];
+	if (typeof nextGoalId === "string" && nextGoalId !== "") {
+		lines.push(`The current goal is ${nextGoalId}; only its pi2_goal_turn messages apply.`);
+	} else {
+		lines.push("There is currently no active goal.");
+	}
+	return lines.join("\n");
+}
+
+/**
+ * The plan-file ownership marker: the plan's FIRST non-empty line must be
+ * `<!-- pi2-goal: <goal-id> -->`. The goal-turn prompt carries the current
+ * goal's id (header + Instructions) so the model can write it. Anything else
+ * — no marker, a marker later in the file, a mismatched id — is a stale plan
+ * belonging to another goal (or to no goal) and is never injected.
+ */
+const PLAN_MARKER_RE = /^<!--\s*pi2-goal:\s*([A-Za-z0-9_-]+)\s*-->$/;
+
+export function extractPlanGoalId(planText: unknown): string | null {
+	if (typeof planText !== "string") return null;
+	for (const line of planText.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed === "") continue;
+		const match = PLAN_MARKER_RE.exec(trimmed);
+		return match !== null ? match[1] : null;
+	}
+	return null;
+}
+
+/**
+ * The plan text to inject for `goalId`, or `""` when the plan is missing,
+ * blank, unmarked or marked for a different goal. Pure ownership gate used
+ * for both plan injections (the transient `context_with_system` note and the
+ * evaluator prompt); the harness never modifies the plan file itself.
+ */
+export function ownedPlanText(planText: unknown, goalId: string): string {
+	if (typeof planText !== "string" || typeof goalId !== "string" || goalId === "") return "";
+	const trimmed = planText.trim();
+	if (trimmed === "") return "";
+	return extractPlanGoalId(trimmed) === goalId ? trimmed : "";
+}
+
+/* ------------------------------------------------------------------ */
 /* Prompts                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1888,7 +1998,7 @@ function packSections(head: string, flexible: string[], tail: string, max: numbe
  * Instructions block (measured: a worst-case prompt was 10 371 chars).
  */
 export function buildGoalTurnPrompt(goal: GoalState, cfg: GoalConfig, planText?: string): string {
-	const header = `[pi2-goal] This is an automated goal turn #${goal.turns_used} (turn budget: ${formatBudgetSummary(goal)}).`;
+	const header = `[pi2-goal] This is an automated goal turn #${goal.turns_used} (goal: ${goal.id}; turn budget: ${formatBudgetSummary(goal)}).`;
 
 	const flexible: string[] = [];
 	flexible.push(`Objective:\n${clipText(goal.objective, 2000)}`);
@@ -1906,7 +2016,7 @@ export function buildGoalTurnPrompt(goal: GoalState, cfg: GoalConfig, planText?:
 		);
 	}
 
-	const plan = typeof planText === "string" ? planText.trim() : "";
+	const plan = ownedPlanText(planText, goal.id);
 	if (plan !== "") {
 		flexible.push(`Plan file (.pi/goal.md):\n${clipText(plan, MAX_PLAN_TEXT)}`);
 	}
@@ -1944,7 +2054,7 @@ export function buildGoalTurnPrompt(goal: GoalState, cfg: GoalConfig, planText?:
 		"Instructions:",
 		"- Keep working toward the objective.",
 		"- When the goal is complete, include concrete verification evidence in your final reply (commands run and their output); an independent evaluator will check it.",
-		"- Keep the plan file at .pi/goal.md current: three sections — Progress, Next step, Evidence — updated whenever the plan changes; the harness feeds it to your next goal turn and to the evaluator, which never counts it as evidence.",
+		`- Keep the plan file at .pi/goal.md current: its FIRST line must be \`<!-- pi2-goal: ${goal.id} -->\`, followed by three sections — Progress, Next step, Evidence — updated whenever the plan changes; the harness only feeds the plan to your next goal turn and to the evaluator while the marker id matches this goal, and it never counts as evidence.`,
 		"- If you are blocked, state the blocking reason explicitly.",
 		"- Do not stop just because this turn is ending.",
 	].join("\n");
@@ -2067,7 +2177,7 @@ export function buildEvaluatorPrompt(
 	const maxLabel = goal.max_turns > 0 ? String(goal.max_turns) : "unlimited";
 	head.push(`Turn: ${goal.turns_used} / ${maxLabel}`);
 
-	const plan = typeof planText === "string" ? planText.trim() : "";
+	const plan = ownedPlanText(planText, goal.id);
 	if (plan !== "") {
 		head.push(`Plan file (the agent's own claims, not evidence):\n${clipText(plan, MAX_PLAN_TEXT)}`);
 	}

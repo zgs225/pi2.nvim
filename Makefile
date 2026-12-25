@@ -148,7 +148,7 @@ test:
 # TS pure-logic unit tests (node:test, Node 22.6+ native type stripping).
 # Hermetic: no pi process, no provider, no network.
 test-ts:
-	$(NODE_BIN) --test extensions/title-core.test.ts extensions/progress-updates-core.test.ts extensions/goal-core.test.ts
+	$(NODE_BIN) --test extensions/title-core.test.ts extensions/progress-updates-core.test.ts extensions/goal-core.test.ts extensions/goal.test.ts
 
 # Offline title-quality eval gate: samples real sessions, regenerates titles with
 # the CURRENT prompt/basis code, and compares 6 metrics against the audited

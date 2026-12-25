@@ -39,18 +39,23 @@ import {
 	beginGoalTurn,
 	budgetExceeded,
 	buildEvaluatorPrompt,
+	buildGoalSupersededPrompt,
 	buildGoalTurnPrompt,
 	createGoalRecord,
 	emptyTurnUsage,
 	extractTurnEvidence,
 	findGoalTurnMarker,
+	filterStaleGoalTurnMessages,
 	foldGoalFromEntries,
 	foldLastDigest,
 	formatCostUsd,
 	formatDurationMs,
 	formatTokenCount,
 	goalTurnOwnership,
+	GOAL_SUPERSEDED_MESSAGE_TYPE,
+	GOAL_TURN_MESSAGE_TYPE,
 	MAX_PLAN_NOTE_CHARS,
+	ownedPlanText,
 	PLAN_FILE_REL_PATH,
 	PLAN_NOTE_PREFIX,
 	makeVerdictRecord,
@@ -71,7 +76,8 @@ import {
 const ENV_FILE = "PI_NVIM_GOAL_FILE";
 const STATE_ENTRY_TYPE = "pi2_goal_state";
 const DIGEST_ENTRY_TYPE = "pi2_goal_digest";
-const TURN_MESSAGE_TYPE = "pi2_goal_turn";
+const TURN_MESSAGE_TYPE = GOAL_TURN_MESSAGE_TYPE;
+const SUPERSEDED_MESSAGE_TYPE = GOAL_SUPERSEDED_MESSAGE_TYPE;
 const STATUS_KEY = "goal";
 
 /* ------------------------------------------------------------------ */
@@ -344,6 +350,48 @@ function resetRuntimeFlags(): void {
 	drainingSettles = false;
 }
 
+/**
+ * Drop the whole in-process goal memory (state + flags, epoch bumped so any
+ * in-flight settle/evaluation drains into the void). Used when the extension
+ * is disabled at `session_start`/`session_tree`: without it, a `/new` during
+ * a disabled window would leave the previous goal in memory and a later
+ * re-enable would resurrect it. Nothing is persisted — the branch still
+ * folds its own state on the next enabled `session_start`, and the frontend
+ * mirror already clears locally via `on_conversation_replaced`.
+ */
+function clearInMemoryGoal(): void {
+	goal = null;
+	sessionEpoch += 1;
+	resetRuntimeFlags();
+}
+
+/**
+ * Persist the superseded-boundary message (solution B, audit marker): a
+ * `display: false` custom message that never starts a turn by itself. The
+ * hard isolation is the `context_with_system` filter; this note only makes
+ * the boundary explicit for any reader of the raw branch.
+ */
+function sendSupersededBoundary(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext | null | undefined,
+	previousGoalId: string | null,
+	nextGoalId: string | null,
+): void {
+	try {
+		pi.sendMessage(
+			{
+				customType: SUPERSEDED_MESSAGE_TYPE,
+				content: buildGoalSupersededPrompt(previousGoalId, nextGoalId),
+				display: false,
+				details: { previous_goal_id: previousGoalId, goal_id: nextGoalId },
+			},
+			{ deliverAs: "nextTurn", triggerTurn: false },
+		);
+	} catch (error) {
+		notifySafe(ctx, `Goal: failed to persist the superseded boundary: ${errorMessage(error)}`, "warning");
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* Evaluator model                                                     */
 /* ------------------------------------------------------------------ */
@@ -597,7 +645,7 @@ async function evaluateGoalTurn(
 		try {
 			const branch = ctx.sessionManager.getBranch();
 			const evidence = extractTurnEvidence(branch);
-			const prompt = buildEvaluatorPrompt(goalSnapshot, evidence, cfg, readPlanFile(ctx));
+			const prompt = buildEvaluatorPrompt(goalSnapshot, evidence, cfg, ownedPlanText(readPlanFile(ctx), goalSnapshot.id));
 			const context = {
 				systemPrompt: prompt.systemPrompt,
 				messages: [{ role: "user" as const, content: prompt.userPrompt, timestamp: Date.now() }],
@@ -998,7 +1046,7 @@ function planNoteFor(ctx: ExtensionContext | null | undefined): string | null {
 	if (!readConfig().enabled) return null;
 	const marker = newestGoalTurnMarker(ctx, current.id);
 	if (goalTurnOwnership(marker, current) !== "owned") return null;
-	const text = readPlanFile(ctx).trim();
+	const text = ownedPlanText(readPlanFile(ctx), current.id);
 	if (text === "") return null;
 	return `${PLAN_NOTE_PREFIX}\n${clipText(text, MAX_PLAN_NOTE_CHARS)}`;
 }
@@ -1548,10 +1596,12 @@ async function handleStart(
 		notifySafe(ctx, DISABLED_MESSAGE, "warning");
 		return;
 	}
+	const previousGoalId = goal !== null ? goal.id : null;
 	const now = Date.now();
 	const record = createGoalRecord(normalized.value, now, generateGoalId());
 	goal = record;
 	persistState(pi, ctx);
+	if (previousGoalId !== null) sendSupersededBoundary(pi, ctx, previousGoalId, record.id);
 	const budget = record.max_turns > 0 ? `${record.max_turns} turns` : "unlimited";
 	const budgets: string[] = [budget];
 	if (record.max_tokens > 0) budgets.push(`max ${formatTokenCount(record.max_tokens)} tokens`);
@@ -1607,8 +1657,10 @@ async function handleClear(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 	const confirmed = await confirmClear(ctx);
 	if (!confirmed) return;
 	if (goal === null) return;
+	const previousGoalId = goal.id;
 	goal = null;
 	persistState(pi, ctx);
+	sendSupersededBoundary(pi, ctx, previousGoalId, null);
 	notifySafe(ctx, "Goal cleared.", "info");
 }
 
@@ -1806,14 +1858,24 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	// per event, so enabling the goal later does not need a new session and a
 	// disabled extension can explain itself instead of silently doing nothing.
 	pi.on("session_start", async (event, ctx) => {
-		if (!readConfig().enabled) return;
+		if (!readConfig().enabled) {
+			clearInMemoryGoal();
+			lastCtx = ctx;
+			updateStatus(ctx);
+			return;
+		}
 		// `startup`/`resume` may skip a redundant digest (the frontend cleared its
 		// own mirror); `new`/`fork`/`reload`/missing must not.
 		rehydrate(pi, ctx, eventReason(event));
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
-		if (!readConfig().enabled) return;
+		if (!readConfig().enabled) {
+			clearInMemoryGoal();
+			lastCtx = ctx;
+			updateStatus(ctx);
+			return;
+		}
 		// `/tree` navigation is a branch change: the digest is the only signal the
 		// frontend gets, so this reason is never skippable.
 		rehydrate(pi, ctx, "tree");
@@ -1875,29 +1937,34 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		void drainSettles(pi);
 	});
 
-	// Transient plan injection: the plan body must never be persisted (the
-	// `pi2_goal_turn` marker is replayed for the rest of the session), so it is
-	// appended as one tail user-role note per request instead. `context_with_system`
-	// owns the messages as-is after pi restored the prompt/tool state, so the
-	// cached prefix survives — `context` would run `restoreSystemMessages` and
-	// break it (same reasoning as `extensions/progress-updates.ts`). On an older
-	// pi without this hook the registration or the handler throws and we degrade
-	// to "no note" silently.
+	// Scope isolation + transient plan injection: `context_with_system` owns
+	// the messages as-is after pi restored the prompt/tool state, so dropping
+	// stale `pi2_goal_turn` messages and appending one tail plan note keeps
+	// the cached prefix intact — `context` would run `restoreSystemMessages`
+	// and break it (same reasoning as `extensions/progress-updates.ts`).
+	// Only goal-turn custom messages are ever dropped (see
+	// `filterStaleGoalTurnMessages`); the plan body must never be persisted
+	// (the `pi2_goal_turn` marker is replayed for the rest of the session),
+	// so it is appended as one tail user-role note per request instead. The
+	// filter runs even while disabled (goal is null then, so every goal turn
+	// is stale). On an older pi without this hook the registration or the
+	// handler throws and we degrade to "no note, no filter" silently.
 	try {
 		if (typeof pi.on === "function") {
 			pi.on("context_with_system", (event, ctx) => {
 				try {
 					if (!Array.isArray(event?.messages)) return undefined;
+					let messages = filterStaleGoalTurnMessages(event.messages, goal?.id ?? null);
 					const note = planNoteFor(ctx ?? lastCtx);
-					if (note === null) return undefined;
-					return {
-						messages: [
-							...event.messages,
+					if (note !== null) {
+						messages = [
+							...messages,
 							{ role: "user" as const, content: note, timestamp: Date.now() },
-						],
-					};
+						];
+					}
+					return messages === event.messages ? undefined : { messages };
 				} catch {
-					// The plan note is an enhancement: never break an LLM request.
+					// Filtering/plan injection are enhancements: never break an LLM request.
 					return undefined;
 				}
 			});
