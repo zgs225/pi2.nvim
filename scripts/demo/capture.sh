@@ -387,9 +387,10 @@ ln -sfn "$HOME/.pi/agent/themes" "$AGENT/themes"
 cp "$ROOT/contrib/permission/index.ts" "$AGENT/extensions/diff-permission.ts"
 # The demo permission extension intercepts edit/write for the diff-review shot.
 # The bundled goal extension tells the model to maintain its own metadata plan
-# file (.pi/goal.md); let that one harness file through without a review so a
-# real goal turn settles cleanly without a plan-file diff tab on top of it
-# (a real permission policy would exempt its agent's metadata the same way).
+# file in the pi session directory (<session-id>.<goal-id>.goal.md); let that
+# one harness file through without a review so a real goal turn settles cleanly
+# without a plan-file diff tab on top of it (a real permission policy would
+# exempt its agent's metadata the same way).
 python3 - "$AGENT/extensions/diff-permission.ts" <<'PY'
 import sys
 p = sys.argv[1]
@@ -398,7 +399,7 @@ needle = "if (!path) return undefined\n"
 replacement = (
     needle
     + "\n        // Demo: the goal harness plan file is metadata, not a user edit.\n"
-    + "        if (/(^|\\/)\\.pi\\/goal\\.md$/.test(path)) return undefined\n"
+    + "        if (/(^|\\/)\\.pi\\/goal\\.md$/.test(path) || /\\.goal\\.md$/.test(path)) return undefined\n"
 )
 if needle not in s:
     sys.exit("diff-permission.ts: insertion point not found (update scripts/demo/capture.sh)")
@@ -1336,9 +1337,10 @@ for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 end
 RESULT = false
 LUA
-        # A goal turn is told to keep .pi/goal.md current, so the model may
-        # call write on that plan file; the bundled demo permission extension
-        # intercepts it with the real diff review. Accept those reviews with
+        # A goal turn is told to keep its session-dir plan file current, so the
+        # model may call write on that plan file; if the bundled demo
+        # permission extension intercepts it with the real diff review, accept
+        # those reviews with
         # the real <leader>da key so the goal can settle, and keep an overall
         # deadline for the whole settlement (turn + evaluator).
         goal_deadline=$(( $(date +%s) + 200 ))

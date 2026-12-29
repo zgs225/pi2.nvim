@@ -3032,32 +3032,42 @@ local function scenario_verify_no_progress(agent_dir)
 end
 
 -- ---------------------------------------------------------------------------
--- S15: plan artifact (.pi/goal.md)
+-- S15: plan artifact (in pi's session directory)
 -- ---------------------------------------------------------------------------
 
 ---@param agent_dir string
 local function scenario_plan_file(agent_dir)
-    step("S15 plan artifact: .pi/goal.md reaches the next goal turn and the evaluator, never persisted")
+    step("S15 plan artifact: session-dir plan reaches the next goal turn and the evaluator, never persisted")
     local session_dir = RUN_ROOT .. "/s15/sessions"
     local cwd = RUN_ROOT .. "/s15/cwd"
     local goal_file = write_goal_config("s15", { enabled = true })
     local start_index = #provider.requests
     provider.delay = nil
     local wrote_plan = false
+    local env_plan_path = nil
     provider.script = function(req)
         if req.kind == "goal" then
             if req.turn == 1 and not wrote_plan then
                 -- The harness only injects a plan whose FIRST line is the
                 -- ownership marker for the CURRENT goal; take the real id from
                 -- this request's goal-turn header (`goal: <id>;`) instead of
-                -- hardcoding one.
+                -- hardcoding one. The plan path comes from the prompt's
+                -- `Keep the plan file at <path> current` instruction: absolute
+                -- path inside the session directory.
                 local goal_id = req.goal_prompt:match("goal: ([%w-]+);")
                 assert(goal_id ~= nil, "S15 could not read the current goal id from the goal-turn header")
+                local plan_path = req.goal_prompt:match("Keep the plan file at (%S+) current")
+                assert(plan_path ~= nil and plan_path:sub(1, 1) == "/", "S15 could not read the session plan path")
+                env_plan_path = plan_path
                 wrote_plan = true
+                -- Parent dir is the session dir (exists); write via bash like a
+                -- real model would. Quote single path; prompt paths contain no '.
                 return tool_call_response("bash", {
-                    command = "mkdir -p .pi && printf '<!-- pi2-goal: "
+                    command = "printf '<!-- pi2-goal: "
                         .. goal_id
-                        .. " -->\\nPLAN_SENTINEL_A1\\n' > .pi/goal.md",
+                        .. " -->\\nPLAN_SENTINEL_A1\\n' > '"
+                        .. plan_path
+                        .. "'",
                 })
             end
             return text_response("plan written and work finished")
@@ -3067,7 +3077,7 @@ local function scenario_plan_file(agent_dir)
                 return verdict_response({
                     verdict = "continue",
                     reason = "plan written, work continues",
-                    evidence = { "wrote .pi/goal.md" },
+                    evidence = { "wrote the session plan file" },
                     progress = true,
                 })
             end
@@ -3096,7 +3106,16 @@ local function scenario_plan_file(agent_dir)
         stderr = backend.stderr,
         notifies = notify_messages(backend),
     })
-    check(uv.fs_stat(cwd .. "/.pi/goal.md") ~= nil, "S15 the model wrote .pi/goal.md in the session cwd")
+    check(env_plan_path ~= nil, "S15 the fake model captured the session plan path from the prompt", {})
+    check(
+        env_plan_path ~= nil and env_plan_path:sub(1, #session_dir) == session_dir,
+        "S15 the plan path is inside the pi session directory",
+        { plan_path = env_plan_path, session_dir = session_dir }
+    )
+    check(uv.fs_stat(cwd .. "/.pi/goal.md") == nil, "S15 no plan file is written under the session cwd")
+    check(uv.fs_stat(env_plan_path) == nil, "S15 the session plan file is cleaned up once the goal is achieved", {
+        plan_path = env_plan_path,
+    })
 
     local requests = requests_since(start_index)
     local goals = requests_of_kind(requests, "goal")
@@ -3108,7 +3127,7 @@ local function scenario_plan_file(agent_dir)
     end
     check(turn_two ~= nil, "S15 the turn 2 goal request was sent", { count = #goals })
     check(
-        turn_two.user_all:find("The goal plan file (.pi/goal.md) currently says", 1, true) ~= nil,
+        turn_two.user_all:find("The goal plan file currently says", 1, true) ~= nil,
         "S15 the next goal turn carries the transient plan note",
         { user = turn_two.user_all }
     )
@@ -3208,10 +3227,16 @@ local function scenario_stop_policy(agent_dir)
         "S16 the policy received the evaluator verdict JSON on stdin",
         { payload = payload }
     )
+    local payload_plan_path = payload:match('"plan_path":"([^"]*)"')
     check(
-        payload:find('"plan_path":".pi/goal.md"', 1, true) ~= nil,
-        "S16 the policy payload carries the plan path",
+        payload_plan_path ~= nil and payload_plan_path ~= "" and payload_plan_path ~= ".pi/goal.md",
+        "S16 the policy payload carries a non-empty session plan path (not the legacy cwd path)",
         { payload = payload }
+    )
+    check(
+        payload_plan_path ~= nil and payload_plan_path:sub(1, #session_dir) == session_dir,
+        "S16 the policy plan_path is inside the pi session directory",
+        { plan_path = payload_plan_path, session_dir = session_dir }
     )
     stop_backend(backend)
 

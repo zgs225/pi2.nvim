@@ -2467,25 +2467,42 @@ test("buildGoalTurnPrompt: plan section is optional, sits before the previous ev
 		...makeGoal({ turns_used: 4, max_turns: 20 }),
 		last_verdict: makeVerdictRecord(3, ev("continue", { reason: "R3" }), 30),
 	};
-	const prompt = buildGoalTurnPrompt(goal, CFG, "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK");
-	assert.ok(prompt.includes("Plan file (.pi/goal.md):"));
+	const planPath = "/tmp/x.goal.md";
+	const prompt = buildGoalTurnPrompt(goal, CFG, "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK", planPath);
+	assert.ok(prompt.includes("Plan file (/tmp/x.goal.md):"));
+	assert.ok(!prompt.includes(".pi/goal.md"), "no legacy .pi/goal.md path in the prompt");
+	assert.ok(prompt.includes(`Keep the plan file at ${planPath} current`));
 	assert.ok(prompt.includes("STEP_ONE_OK"));
 	const verifyAt = prompt.indexOf("Verify command:");
-	const planAt = prompt.indexOf("Plan file (.pi/goal.md):");
+	const planAt = prompt.indexOf("Plan file (/tmp/x.goal.md):");
 	const previousAt = prompt.indexOf("Previous independent evaluation");
 	assert.ok(verifyAt >= 0 && planAt > verifyAt, "plan after the verify command");
 	assert.ok(previousAt >= 0 && planAt < previousAt, "plan before the previous evaluation");
 
-	// Omitted / undefined / blank: no section, byte-identical output.
+	// Omitted / undefined / blank plan text without a path: no plan section and
+	// no plan-file instruction line (ephemeral sessions must not induce a plan).
 	const omitted = buildGoalTurnPrompt(goal, CFG);
 	assert.ok(!omitted.includes("Plan file"));
 	assert.ok(!omitted.includes("STEP_ONE_OK"));
+	assert.ok(!omitted.includes("current: its FIRST line"), "no plan-file contract line without a plan path");
 	assert.equal(omitted, buildGoalTurnPrompt(goal, CFG, undefined));
 	assert.equal(omitted, buildGoalTurnPrompt(goal, CFG, "   \n\t "));
+
+	// A plan path with no plan text still carries the contract line, but no
+	// Plan file section.
+	const pathOnly = buildGoalTurnPrompt(goal, CFG, undefined, planPath);
+	assert.ok(!pathOnly.includes("Plan file ("), "no plan section without plan text");
+	assert.ok(pathOnly.includes(`Keep the plan file at ${planPath} current`));
+
+	// Plan text without a path (ephemeral) carries neither the label fix nor
+	// the instruction line: the body is dropped along with the path.
+	const noPath = buildGoalTurnPrompt(goal, CFG, "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK");
+	assert.ok(!noPath.includes("Plan file"));
+	assert.equal(noPath, omitted);
 });
 
 test("buildGoalTurnPrompt: plan body capped at 4000 chars, head kept", () => {
-	const prompt = buildGoalTurnPrompt(makeGoal({ turns_used: 2 }), CFG, makePlanText());
+	const prompt = buildGoalTurnPrompt(makeGoal({ turns_used: 2 }), CFG, makePlanText(), "/tmp/x.goal.md");
 	assert.ok(prompt.includes("PLAN_HEAD_MARK"), "head of the plan kept");
 	assert.ok(!prompt.includes("PLAN_TAIL_MARK"), "tail of the plan clipped");
 	assert.ok(!prompt.includes("p".repeat(4_000)), "plan body clipped to the 4000-char cap");
@@ -2525,7 +2542,7 @@ test("buildGoalTurnPrompt: worst case still keeps the whole Instructions section
 			5,
 		),
 	};
-	const prompt = buildGoalTurnPrompt(goal, CFG, "p".repeat(4_000));
+	const prompt = buildGoalTurnPrompt(goal, CFG, "p".repeat(4_000), "/tmp/x.goal.md");
 	assert.ok(prompt.length <= 24_000, `prompt length ${prompt.length}`);
 	assert.ok(prompt.includes("Instructions:"), "instructions section present");
 	assert.ok(
@@ -2541,15 +2558,22 @@ test("buildGoalTurnPrompt: worst case still keeps the whole Instructions section
 	assert.ok(!prompt.includes("d".repeat(2_100)), "the other oversized sections are the parts that were clipped");
 });
 
-test("buildGoalTurnPrompt: instructions state the plan-file contract", () => {
-	const prompt = buildGoalTurnPrompt(makeGoal(), CFG);
-	assert.match(prompt, /plan file at \.pi\/goal\.md/i);
+test("buildGoalTurnPrompt: instructions state the plan-file contract only with a plan path", () => {
+	const planPath = "/tmp/x.goal.md";
+	const prompt = buildGoalTurnPrompt(makeGoal(), CFG, undefined, planPath);
+	assert.match(prompt, new RegExp(`plan file at ${planPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "instructions name the session plan path");
+	assert.ok(!prompt.includes(".pi/goal.md"), "the legacy path never appears");
 	assert.match(prompt, /Progress, Next step, Evidence/);
 	assert.match(prompt, /whenever the plan changes/i);
 	assert.match(prompt, /next goal turn and to the evaluator/i);
 	// The goal id rides in the header and in the marker the model must write.
 	assert.match(prompt, /\(goal: goal-1; turn budget:/);
 	assert.match(prompt, /<!-- pi2-goal: goal-1 -->/, "instructions carry the exact plan marker for this goal");
+
+	// Ephemeral (no plan path): the whole contract line and its marker are gone.
+	const ephemeral = buildGoalTurnPrompt(makeGoal(), CFG);
+	assert.ok(!ephemeral.includes("Keep the plan file"), "no plan-file instruction without a plan path");
+	assert.ok(!ephemeral.includes("<!-- pi2-goal:"), "no marker instruction without a plan path");
 });
 
 test("buildEvaluatorPrompt: plan section sits after the turn line and before the ledger", () => {
@@ -2777,10 +2801,10 @@ test("plan ownership: ownedPlanText injects only on an exact goal-id match", () 
 test("plan ownership: both prompts omit mismatched and unmarked plans, keep the matching one", () => {
 	const goal = makeGoal({ turns_used: 2 }); // id "goal-1"
 	for (const plan of ["<!-- pi2-goal: other -->\n## Progress\nSTALE_STEP", "## Progress\nLEGACY_STEP"]) {
-		assert.ok(!buildGoalTurnPrompt(goal, CFG, plan).includes("Plan file (.pi/goal.md):"), "turn prompt omits the stale plan");
+		assert.ok(!buildGoalTurnPrompt(goal, CFG, plan, "/tmp/x.goal.md").includes("Plan file"), "turn prompt omits the stale plan");
 		assert.ok(!buildEvaluatorPrompt(goal, makeEvidence(), CFG, plan).userPrompt.includes("Plan file"), "evaluator omits the stale plan");
 	}
 	const owned = "<!-- pi2-goal: goal-1 -->\n## Progress\nSTEP_ONE_OK";
-	assert.ok(buildGoalTurnPrompt(goal, CFG, owned).includes("STEP_ONE_OK"), "turn prompt keeps the owned plan");
+	assert.ok(buildGoalTurnPrompt(goal, CFG, owned, "/tmp/x.goal.md").includes("STEP_ONE_OK"), "turn prompt keeps the owned plan");
 	assert.ok(buildEvaluatorPrompt(goal, makeEvidence(), CFG, owned).userPrompt.includes("STEP_ONE_OK"), "evaluator keeps the owned plan");
 });

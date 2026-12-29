@@ -17,7 +17,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -56,7 +56,8 @@ import {
 	GOAL_TURN_MESSAGE_TYPE,
 	MAX_PLAN_NOTE_CHARS,
 	ownedPlanText,
-	PLAN_FILE_REL_PATH,
+	extractPlanGoalId,
+	LEGACY_PLAN_FILE_REL_PATH,
 	PLAN_NOTE_PREFIX,
 	makeVerdictRecord,
 	markRecovered,
@@ -645,7 +646,7 @@ async function evaluateGoalTurn(
 		try {
 			const branch = ctx.sessionManager.getBranch();
 			const evidence = extractTurnEvidence(branch);
-			const prompt = buildEvaluatorPrompt(goalSnapshot, evidence, cfg, ownedPlanText(readPlanFile(ctx), goalSnapshot.id));
+			const prompt = buildEvaluatorPrompt(goalSnapshot, evidence, cfg, ownedPlanText(readGoalPlan(ctx, goalSnapshot.id), goalSnapshot.id));
 			const context = {
 				systemPrompt: prompt.systemPrompt,
 				messages: [{ role: "user" as const, content: prompt.userPrompt, timestamp: Date.now() }],
@@ -761,7 +762,7 @@ async function runStopPolicy(
 			evidence: verdict.evidence,
 			progress: verdict.progress,
 		},
-		plan_path: PLAN_FILE_REL_PATH,
+		plan_path: resolvePlanPath(ctx, goalState.id),
 	});
 	let stdout = "";
 	let stderr = "";
@@ -905,7 +906,7 @@ async function runVerify(
 }
 
 /* ------------------------------------------------------------------ */
-/* Goal plan artifact (`.pi/goal.md`)                                  */
+/* Goal plan artifact (in pi's session directory)                    */
 /* ------------------------------------------------------------------ */
 
 /** Hard size limit of the plan artifact; larger is ignored, never truncated. */
@@ -928,15 +929,59 @@ function warnPlanOnce(ctx: ExtensionContext | null | undefined, key: string, mes
 	notifySafe(ctx, message, "warning");
 }
 
+/** Sanitize an id for use in a plan filename: keep [A-Za-z0-9_-], replace the rest with `_`. */
+function sanitizePlanIdPart(value: string): string {
+	return value.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
 /**
- * Read the goal plan artifact at `<session cwd>/.pi/goal.md`.
+ * Resolve the plan file path for `goalId` inside pi's session directory:
+ * `<sessionDir>/<sanitizedSessionId>.<sanitizedGoalId>.goal.md`.
+ *
+ * Returns `null` when the session is ephemeral (`--no-session`: no session
+ * file) or any of session file / dir / id is unavailable or empty. All
+ * sessionManager calls are guarded (typeof check + try/catch) because older
+ * pi builds / test doubles may lack them.
+ */
+function resolvePlanPath(
+	ctx: ExtensionContext | null | undefined,
+	goalId: string,
+): string | null {
+	if (ctx === null || ctx === undefined) return null;
+	if (typeof goalId !== "string" || goalId === "") return null;
+	try {
+		const sm = ctx.sessionManager as unknown as {
+			getSessionFile?: unknown;
+			getSessionDir?: unknown;
+			getSessionId?: unknown;
+		};
+		if (sm === null || sm === undefined) return null;
+		let sessionFile: unknown = undefined;
+		let sessionDir: unknown = undefined;
+		let sessionId: unknown = undefined;
+		if (typeof sm.getSessionFile === "function") sessionFile = sm.getSessionFile();
+		if (typeof sm.getSessionDir === "function") sessionDir = sm.getSessionDir();
+		if (typeof sm.getSessionId === "function") sessionId = sm.getSessionId();
+		if (typeof sessionFile !== "string" || sessionFile === "") return null;
+		if (typeof sessionDir !== "string" || sessionDir === "") return null;
+		if (typeof sessionId !== "string" || sessionId === "") return null;
+		const fileName = `${sanitizePlanIdPart(sessionId)}.${sanitizePlanIdPart(goalId)}.goal.md`;
+		return join(sessionDir, fileName);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Read the goal plan artifact at `file`.
  *
  * Policy mirrors `lua/pi/loop_prompt.lua`'s project override: the file belongs
  * to the model, so the harness NEVER creates, rewrites or truncates it — it
- * only reads what is already there. A missing file is silent (no note is
- * injected); a symlink, a non-regular file, an oversized file, invalid UTF-8
- * and a NUL byte are ignored with at most one warning per process+path+mtime.
- * A UTF-8 BOM is stripped.
+ * only reads what is already there (and deletes it on goal end, see
+ * `cleanupGoalPlan`). A missing file is silent (no note is injected); a
+ * symlink, a non-regular file, an oversized file, invalid UTF-8 and a NUL
+ * byte are ignored with at most one warning per process+path+mtime. A UTF-8
+ * BOM is stripped.
  *
  * Only called inside a goal turn (turn start / evaluation / the transient
  * `context_with_system` note), never at setup/load/session_start, so the
@@ -944,16 +989,11 @@ function warnPlanOnce(ctx: ExtensionContext | null | undefined, key: string, mes
  *
  * Returns `""` for "nothing usable", never throws.
  */
-function readPlanFile(ctx: ExtensionContext | null | undefined): string {
-	let cwd: string | null = null;
-	try {
-		const value = ctx?.sessionManager.getCwd();
-		if (typeof value === "string" && value !== "") cwd = value;
-	} catch {
-		cwd = null;
-	}
-	if (cwd === null) return "";
-	const file = join(cwd, PLAN_FILE_REL_PATH);
+function readPlanFileAt(
+	ctx: ExtensionContext | null | undefined,
+	file: string | null,
+): string {
+	if (typeof file !== "string" || file === "") return "";
 
 	let stats: ReturnType<typeof lstatSync> | undefined;
 	try {
@@ -1003,6 +1043,47 @@ function readPlanFile(ctx: ExtensionContext | null | undefined): string {
 	return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
 
+/** Read the current goal's plan from its session-directory path (`""` when ephemeral or unusable). */
+function readGoalPlan(ctx: ExtensionContext | null | undefined, goalId: string): string {
+	return readPlanFileAt(ctx, resolvePlanPath(ctx, goalId));
+}
+
+/**
+ * Best-effort cleanup of a finished goal's plan files: the session-directory
+ * plan for `goalId` and the legacy `<cwd>/.pi/goal.md` (only when its marker
+ * names `goalId`). A candidate is unlinked only when it is a regular file
+ * (never a symlink), within `MAX_PLAN_BYTES`, readable, and
+ * `extractPlanGoalId(text) === goalId`. Every failure is swallowed — cleanup
+ * must never break or block the goal flow.
+ */
+function cleanupGoalPlan(ctx: ExtensionContext | null | undefined, goalId: string): void {
+	if (typeof goalId !== "string" || goalId === "") return;
+	const candidates: string[] = [];
+	const sessionPath = resolvePlanPath(ctx, goalId);
+	if (sessionPath !== null) candidates.push(sessionPath);
+	try {
+		const cwdValue = ctx?.sessionManager.getCwd();
+		if (typeof cwdValue === "string" && cwdValue !== "") {
+			candidates.push(join(cwdValue, LEGACY_PLAN_FILE_REL_PATH));
+		}
+	} catch {
+		// No cwd available: the session-path candidate above still stands.
+	}
+	for (const file of candidates) {
+		try {
+			const stats = lstatSync(file, { throwIfNoEntry: false });
+			if (stats === undefined) continue;
+			if (stats.isSymbolicLink() || !stats.isFile()) continue;
+			if (stats.size > MAX_PLAN_BYTES) continue;
+			const text = readFileSync(file, "utf8");
+			if (extractPlanGoalId(text) !== goalId) continue;
+			unlinkSync(file);
+		} catch {
+			// Best-effort: never surface cleanup failures to the goal flow.
+		}
+	}
+}
+
 /**
  * Newest `pi2_goal_turn` marker on the branch.
  *
@@ -1046,7 +1127,7 @@ function planNoteFor(ctx: ExtensionContext | null | undefined): string | null {
 	if (!readConfig().enabled) return null;
 	const marker = newestGoalTurnMarker(ctx, current.id);
 	if (goalTurnOwnership(marker, current) !== "owned") return null;
-	const text = ownedPlanText(readPlanFile(ctx), current.id);
+	const text = ownedPlanText(readGoalPlan(ctx, current.id), current.id);
 	if (text === "") return null;
 	return `${PLAN_NOTE_PREFIX}\n${clipText(text, MAX_PLAN_NOTE_CHARS)}`;
 }
@@ -1086,7 +1167,7 @@ function tryStartGoalTurn(
 	persistState(pi, ctx);
 	const payload = {
 		customType: TURN_MESSAGE_TYPE,
-		content: buildGoalTurnPrompt(goal, cfg),
+		content: buildGoalTurnPrompt(goal, cfg, undefined, resolvePlanPath(ctx, goal.id) ?? undefined),
 		display: true,
 		details: { goal_id: goal.id, turn: goal.turns_used, max_turns: goal.max_turns },
 	};
@@ -1233,6 +1314,7 @@ async function processEvaluation(
 	persistState(pi, ctx);
 	if (outcome.next === "stop") {
 		if (goal.status === "achieved") {
+			cleanupGoalPlan(ctx, goal.id);
 			notifySafe(ctx, `Goal achieved: ${clipText(oneLine(effectiveVerdict.reason), 200)}`, "info");
 		} else if (goal.status === "blocked") {
 			notifySafe(ctx, `Goal blocked: ${clipText(oneLine(effectiveVerdict.reason), 200)}`, "warning");
@@ -1602,6 +1684,7 @@ async function handleStart(
 	goal = record;
 	persistState(pi, ctx);
 	if (previousGoalId !== null) sendSupersededBoundary(pi, ctx, previousGoalId, record.id);
+	if (previousGoalId !== null) cleanupGoalPlan(ctx, previousGoalId);
 	const budget = record.max_turns > 0 ? `${record.max_turns} turns` : "unlimited";
 	const budgets: string[] = [budget];
 	if (record.max_tokens > 0) budgets.push(`max ${formatTokenCount(record.max_tokens)} tokens`);
@@ -1660,6 +1743,7 @@ async function handleClear(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 	const previousGoalId = goal.id;
 	goal = null;
 	persistState(pi, ctx);
+	cleanupGoalPlan(ctx, previousGoalId);
 	sendSupersededBoundary(pi, ctx, previousGoalId, null);
 	notifySafe(ctx, "Goal cleared.", "info");
 }

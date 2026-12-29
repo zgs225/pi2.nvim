@@ -13,7 +13,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -32,6 +32,12 @@ function createHarness(dir: string) {
 	const notifications: string[] = [];
 	const statuses: Array<[string, string | undefined]> = [];
 	const branch: unknown[] = [];
+	// Session-directory stand-in: plan artifacts live here (not under cwd).
+	const sessionDir = join(dir, "sessions");
+	mkdirSync(sessionDir, { recursive: true });
+	const sessionId = "test-session-123";
+	let sessionFile: string | undefined = join(sessionDir, `${sessionId}.jsonl`);
+	const planPathFor = (goalId: string): string => join(sessionDir, `${sessionId}.${goalId}.goal.md`);
 
 	const configFile = join(dir, "goal-config.json");
 	const writeConfig = (enabled: boolean): void => {
@@ -73,6 +79,9 @@ function createHarness(dir: string) {
 		sessionManager: {
 			getBranch: () => branch,
 			getCwd: () => dir,
+			getSessionDir: () => sessionDir,
+			getSessionId: () => sessionId,
+			getSessionFile: () => sessionFile,
 		},
 	} as never;
 
@@ -107,7 +116,10 @@ function createHarness(dir: string) {
 		timestamp: 1,
 	});
 
-	return { pi, ctx, handlers, sent, entries, notifications, statuses, branch, writeConfig, handler, runCommand, goalTurns, boundaries, lastGoalId, contextMessages, turnMessage };
+	const setEphemeral = (ephemeral: boolean): void => {
+		sessionFile = ephemeral ? undefined : join(sessionDir, `${sessionId}.jsonl`);
+	};
+	return { pi, ctx, handlers, sent, entries, notifications, statuses, branch, writeConfig, handler, runCommand, goalTurns, boundaries, lastGoalId, contextMessages, turnMessage, sessionDir, sessionId, planPathFor, setEphemeral };
 }
 
 test("extension wiring: replace/clear boundaries, stale-turn filter and disabled memory clear", async () => {
@@ -125,24 +137,54 @@ test("extension wiring: replace/clear boundaries, stale-turn filter and disabled
 			"empty branch folds to a null digest",
 		);
 
-		// Start the first goal: a pi2_goal_turn goes out, no boundary yet.
+		// Start the first goal: a pi2_goal_turn goes out, no boundary yet. Its
+		// prompt points instructions at the session-directory plan path.
 		await h.runCommand("ship the first thing");
 		const firstId = h.lastGoalId();
 		assert.match(firstId, /^[0-9a-f]{8}$/);
 		assert.equal(h.boundaries().length, 0, "first start has nothing to supersede");
+		const firstTurn = h.goalTurns()[h.goalTurns().length - 1];
+		const firstPlanPath = h.planPathFor(firstId);
+		assert.ok(
+			String(firstTurn.message.content).includes(`Keep the plan file at ${firstPlanPath} current`),
+			"the sent goal-turn prompt names the session plan path",
+		);
+		assert.ok(
+			!String(firstTurn.message.content).includes(".pi/goal.md"),
+			"the sent goal-turn prompt never names the legacy cwd plan path",
+		);
+
+		// Plan reading: only the session-directory file is read. A plan written
+		// to the legacy cwd location is ignored; the session one is injected
+		// transiently (branch marker owned, so the note fires).
+		mkdirSync(join(dir, ".pi"), { recursive: true });
+		writeFileSync(join(dir, ".pi", "goal.md"), `<!-- pi2-goal: ${firstId} -->\nLEGACY_PLAN_SENTINEL`, "utf8");
+		const trimUser = { role: "user", content: "keep going" };
+		assert.deepEqual(h.contextMessages([h.turnMessage(firstId), trimUser]), [h.turnMessage(firstId), trimUser], "no plan note before the session plan exists");
+		writeFileSync(firstPlanPath, `<!-- pi2-goal: ${firstId} -->\nSESSION_PLAN_SENTINEL`, "utf8");
+		h.branch.push({ type: "custom_message", customType: "pi2_goal_turn", details: { goal_id: firstId, turn: 1, max_turns: 100 } });
+		const noted = h.contextMessages([h.turnMessage(firstId), trimUser]);
+		const note = noted[noted.length - 1] as { content?: unknown };
+		assert.match(String(note.content), /The goal plan file currently says/, "transient note carries the session plan");
+		assert.ok(String(note.content).includes("SESSION_PLAN_SENTINEL"), "note body comes from the session plan");
+		assert.ok(!String(note.content).includes("LEGACY_PLAN_SENTINEL"), "the legacy cwd plan is never read");
 
 		// Context filter: an alien goal turn is dropped, the current one kept.
 		const alien = h.turnMessage("deadbeef");
 		const current = h.turnMessage(firstId);
 		const user = { role: "user", content: "keep going" };
 		const filtered = h.contextMessages([alien, current, user]);
-		assert.deepEqual(filtered, [current, user]);
+		assert.deepEqual(filtered.slice(0, 2), [current, user]);
+		assert.equal(String((filtered[2] as { content?: unknown }).content).includes("SESSION_PLAN_SENTINEL"), true, "the active goal's plan note still trails the filtered context");
 
 		// Replace it: confirm dialog passes (stub), a nextTurn boundary is
-		// persisted naming both ids, and the new goal's turn goes out.
+		// persisted naming both ids, and the new goal's turn goes out. The
+		// replaced goal's marker-matched plans (session + legacy) are cleaned.
 		await h.runCommand("ship a different thing");
 		const secondId = h.lastGoalId();
 		assert.notEqual(secondId, firstId);
+		assert.equal(existsSync(firstPlanPath), false, "replacement cleans the previous goal's session plan");
+		assert.equal(existsSync(join(dir, ".pi", "goal.md")), false, "replacement cleans the legacy plan for the previous goal");
 		assert.equal(h.boundaries().length, 1, "replacement persists exactly one boundary");
 		const replaced = h.boundaries()[0];
 		assert.equal(replaced.message.display, false);
@@ -155,10 +197,28 @@ test("extension wiring: replace/clear boundaries, stale-turn filter and disabled
 		const afterReplace = h.contextMessages([h.turnMessage(firstId), h.turnMessage(secondId), user]);
 		assert.deepEqual(afterReplace, [h.turnMessage(secondId), user]);
 
-		// Clear: another boundary, this time with no successor goal.
+		// Clear: another boundary, this time with no successor goal. The cleared
+		// goal's matching session plan is removed; a mismatched plan and a
+		// symlinked plan survive cleanup untouched.
+		const secondPlanPath = h.planPathFor(secondId);
+		writeFileSync(secondPlanPath, `<!-- pi2-goal: ${secondId} -->\nSTEP`, "utf8");
+		const mismatchedPath = h.planPathFor("othergoal1");
+		writeFileSync(mismatchedPath, `<!-- pi2-goal: othergoal1 -->\nKEEP`, "utf8");
+		const linkTarget = join(dir, "link-target.md");
+		writeFileSync(linkTarget, `<!-- pi2-goal: ${secondId} -->\nTARGET`, "utf8");
+		writeFileSync(join(dir, ".pi", "goal.md"), `<!-- pi2-goal: ${secondId} -->\nLEGACY2`, "utf8");
+		// A symlink at the second goal's session plan path must not be followed.
+		// (Replace the regular file with a symlink to a marker-matching target.)
+		rmSync(secondPlanPath);
+		symlinkSync(linkTarget, secondPlanPath);
+		assert.equal(readFileSync(linkTarget, "utf8").includes(secondId), true);
 		await h.runCommand("clear");
 		assert.equal(h.boundaries().length, 2);
 		assert.deepEqual(h.boundaries()[1].message.details, { previous_goal_id: secondId, goal_id: null });
+		assert.equal(existsSync(secondPlanPath), true, "a symlinked session plan is not unlinked by cleanup");
+		assert.equal(readFileSync(linkTarget, "utf8").includes("TARGET"), true, "the symlink target is untouched");
+		assert.equal(readFileSync(mismatchedPath, "utf8").includes("KEEP"), true, "another goal's plan is never deleted");
+		assert.equal(existsSync(join(dir, ".pi", "goal.md")), false, "clear removes the marker-matched legacy plan");
 
 		// Start a third goal, then disable the extension mid-session.
 		await h.runCommand("ship a third thing");
@@ -183,6 +243,22 @@ test("extension wiring: replace/clear boundaries, stale-turn filter and disabled
 		// With no current goal the context filter drops every goal turn.
 		const whileDisabled = h.contextMessages([h.turnMessage(thirdId), user]);
 		assert.deepEqual(whileDisabled, [user]);
+
+		// Ephemeral session (--no-session): no session file -> no plan path, so
+		// the goal-turn prompt carries no plan instructions and no file is read.
+		h.branch.length = 0;
+		h.setEphemeral(true);
+		const ephemeralPlanPath = h.planPathFor(thirdId);
+		writeFileSync(ephemeralPlanPath, `<!-- pi2-goal: ${thirdId} -->\nSTEP`, "utf8");
+		await h.runCommand("ephemeral objective");
+		const ephemeralId = h.lastGoalId();
+		const ephemeralTurn = h.goalTurns()[h.goalTurns().length - 1];
+		assert.ok(!String(ephemeralTurn.message.content).includes("Keep the plan file"), "ephemeral prompts carry no plan instructions");
+		assert.ok(!String(ephemeralTurn.message.content).includes("Plan file"), "ephemeral prompts carry no plan section label");
+		h.branch.push({ type: "custom_message", customType: "pi2_goal_turn", details: { goal_id: ephemeralId, turn: 1, max_turns: 100 } });
+		const ephemeralNote = h.contextMessages([h.turnMessage(ephemeralId), user]);
+		assert.deepEqual(ephemeralNote, [h.turnMessage(ephemeralId), user], "ephemeral sessions read no plan file");
+		h.setEphemeral(false);
 	} finally {
 		delete process.env.PI_NVIM_GOAL_FILE;
 		rmSync(dir, { recursive: true, force: true });
