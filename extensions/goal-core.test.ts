@@ -7,6 +7,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -353,23 +354,32 @@ test("normalizeGoalInput: turns 0 and large values accepted; explicit 0 override
 	assert.equal(normalizeGoalInput({ objective: "x", turns: 123456 }, CFG).value?.turns, 123456);
 });
 
-test("normalizeGoalInput: bounds at exactly 4000/4000/2000 accepted, one over rejected", () => {
+test("normalizeGoalInput: bounds at exactly 20000/4000/2000 accepted, one over rejected", () => {
 	const ok = normalizeGoalInput(
 		{
-			objective: `  ${"o".repeat(4000)}  `,
+			objective: `  ${"o".repeat(20000)}  `,
 			done_when: "d".repeat(4000),
 			verify: "v".repeat(2000),
 		},
 		CFG,
 	);
 	assert.equal(ok.error, undefined);
-	assert.equal(ok.value?.objective.length, 4000);
+	assert.equal(ok.value?.objective.length, 20000);
 	assert.equal(ok.value?.done_when.length, 4000);
 	assert.equal(ok.value?.verify.length, 2000);
 
-	assert.ok(normalizeGoalInput({ objective: "o".repeat(4001) }, CFG).error);
+	assert.ok(normalizeGoalInput({ objective: "o".repeat(20001) }, CFG).error);
 	assert.ok(normalizeGoalInput({ objective: "x", done_when: "d".repeat(4001) }, CFG).error);
 	assert.ok(normalizeGoalInput({ objective: "x", verify: "v".repeat(2001) }, CFG).error);
+});
+
+test("normalizeGoalInput: the long markdown fixture is accepted verbatim", () => {
+	const fixture = readFileSync(new URL("./fixtures/goal-long-prompt.md", import.meta.url), "utf8");
+	const trimmed = fixture.trim();
+	assert.equal(trimmed.length, 9029);
+	const result = normalizeGoalInput({ objective: trimmed }, CFG);
+	assert.equal(result.error, undefined);
+	assert.equal(result.value?.objective, trimmed);
 });
 
 test("normalizeGoalInput: objective required and must be a non-empty string", () => {
@@ -510,11 +520,15 @@ test("parseGoalCommand: unclosed quotes error", () => {
 	assert.equal(parseGoalCommand("fix --done 'oops").kind, "error");
 });
 
-test("parseGoalCommand: unknown flags and missing/invalid flag values error", () => {
-	const unknown = parseGoalCommand("fix --wat 1");
-	assert.equal(unknown.kind, "error");
-	assert.match((unknown as { error: string }).error, /--wat/);
-	assert.match((parseGoalCommand("fix --wat=1") as { error: string }).error, /--wat/);
+test("parseGoalCommand: unknown -- tokens are objective text; missing/invalid known-flag values error", () => {
+	assert.deepEqual(parseGoalCommand("fix --wat 1"), {
+		kind: "start",
+		input: { objective: "fix --wat 1" },
+	});
+	assert.deepEqual(parseGoalCommand("fix --wat=1"), {
+		kind: "start",
+		input: { objective: "fix --wat=1" },
+	});
 	assert.equal(parseGoalCommand("fix --turns").kind, "error");
 	assert.equal(parseGoalCommand("fix --done").kind, "error");
 	assert.equal(parseGoalCommand("fix --verify").kind, "error");
@@ -530,6 +544,55 @@ test("parseGoalCommand: unknown flags and missing/invalid flag values error", ()
 test("parseGoalCommand: flags-only input yields raw start with empty objective", () => {
 	const parsed = parseGoalCommand("--turns 5 --done ok");
 	assert.deepEqual(parsed, { kind: "start", input: { objective: "", done_when: "ok", turns: 5 } });
+});
+
+test("parseGoalCommand: multiline markdown keeps bare -- tokens and verbatim whitespace", () => {
+	const md = [
+		"# Title",
+		"",
+		"```text",
+		"run --vad-only --input a.wav --output b.wav",
+		"  indented   line",
+		"```",
+		"",
+		"tail  line",
+	].join("\n");
+	const parsed = parseGoalCommand(md);
+	assert.equal(parsed.kind, "start");
+	if (parsed.kind === "start") assert.equal(parsed.input.objective, md.trim());
+});
+
+test("parseGoalCommand: -- ends flag parsing and is not part of the objective", () => {
+	assert.deepEqual(parseGoalCommand("--turns 5 -- fix --done x"), {
+		kind: "start",
+		input: { objective: "fix --done x", turns: 5 },
+	});
+	assert.deepEqual(parseGoalCommand("fix --turns 5 -- --verify=bun test bug"), {
+		kind: "start",
+		input: { objective: "fix --verify=bun test bug", turns: 5 },
+	});
+});
+
+test("parseGoalCommand: the long markdown fixture round-trips into both prompts whole", () => {
+	const fixture = readFileSync(new URL("./fixtures/goal-long-prompt.md", import.meta.url), "utf8");
+	const parsed = parseGoalCommand(fixture);
+	assert.equal(parsed.kind, "start");
+	if (parsed.kind !== "start") return;
+	assert.equal(parsed.input.objective, fixture.trim());
+	assert.equal(normalizeGoalInput(parsed.input, CFG).error, undefined);
+	const goal = createGoalRecord(normalized({ objective: parsed.input.objective as string, done_when: "", verify: "" }), 1_000, "goal-fixture");
+	const tailLine = "按上述推荐项确认后，我就按第 4 节启动实现与验证。";
+	const turnPrompt = buildGoalTurnPrompt(goal, CFG);
+	assert.ok(turnPrompt.includes("voice-dictate"), "head of the fixture reaches the goal turn prompt");
+	assert.ok(turnPrompt.includes(tailLine), "tail of the fixture reaches the goal turn prompt");
+	assert.ok(turnPrompt.length <= 24000, `turn prompt length ${turnPrompt.length}`);
+	const { systemPrompt, userPrompt } = buildEvaluatorPrompt(
+		goal,
+		{ assistant_text: "", tool_summary: "", tool_calls: 0, tool_results: 0 },
+		CFG,
+	);
+	assert.ok((systemPrompt + userPrompt).includes(tailLine), "tail of the fixture reaches the evaluator prompt");
+	assert.ok(systemPrompt.length + userPrompt.length <= 20000, `evaluator length ${systemPrompt.length + userPrompt.length}`);
 });
 
 /* ------------------------------------------------------------------ */
@@ -1403,7 +1466,7 @@ test("buildGoalTurnPrompt: previous verdict + evidence cap + next_step + evaluat
 	assert.match(prompt, /2 consecutive/);
 });
 
-test("buildGoalTurnPrompt: fields truncated and total prompt capped at 10000 chars", () => {
+test("buildGoalTurnPrompt: fields truncated and total prompt capped at 24000 chars", () => {
 	const verdict = makeVerdictRecord(
 		1,
 		ev("continue", {
@@ -1417,15 +1480,14 @@ test("buildGoalTurnPrompt: fields truncated and total prompt capped at 10000 cha
 		...makeGoal({
 			turns_used: 99,
 			max_turns: 100,
-			objective: "o".repeat(4_000),
+			objective: "o".repeat(20_000),
 			done_when: "d".repeat(4_000),
 			verify: "v".repeat(2_000),
 		}),
 		last_verdict: verdict,
 	};
 	const prompt = buildGoalTurnPrompt(goal, CFG);
-	assert.ok(prompt.length <= 10_000, `prompt length ${prompt.length}`);
-	assert.ok(!prompt.includes("o".repeat(2_100)));
+	assert.ok(prompt.length <= 24_000, `prompt length ${prompt.length}`);
 	assert.ok(!prompt.includes("d".repeat(2_100)));
 	assert.ok(!prompt.includes("e".repeat(400)));
 	assert.ok(!prompt.includes("v".repeat(2_100)));
@@ -2429,15 +2491,26 @@ test("buildGoalTurnPrompt: plan body capped at 4000 chars, head kept", () => {
 	assert.ok(!prompt.includes("p".repeat(4_000)), "plan body clipped to the 4000-char cap");
 });
 
+test("buildGoalTurnPrompt: a 9030-char objective is delivered whole beside a small done_when", () => {
+	// Max-min fair allocation regression: the tiny sections must come out whole
+	// first, and only then may the objective take all the budget that is left.
+	const objective = `HEAD${"x".repeat(9_024)}TAILMARK`;
+	const goal = makeGoal({ objective, done_when: "small done", verify: "npm test" });
+	const prompt = buildGoalTurnPrompt(goal, CFG);
+	assert.ok(prompt.includes(objective), "the whole oversized objective reaches the prompt");
+	assert.ok(prompt.includes("small done"));
+	assert.ok(prompt.endsWith("- Do not stop just because this turn is ending."));
+});
+
 test("buildGoalTurnPrompt: worst case still keeps the whole Instructions section", () => {
-	// Every earlier section at its own maximum plus a 4000-char plan: this is
-	// the prompt that the old single final clip cut to 10 000 chars and thereby
-	// dropped the Instructions section entirely (measured at 10 371).
+	// Every earlier section at its own maximum plus a 4000-char plan, with the
+	// objective at the new 20000-char cap: the prompt must stay within the
+	// 24000-char budget with the Instructions section intact.
 	const goal: GoalState = {
 		...makeGoal({
 			turns_used: 999,
 			max_turns: 1_000,
-			objective: "o".repeat(4_000),
+			objective: "o".repeat(20_000),
 			done_when: "d".repeat(4_000),
 			verify: "v".repeat(2_000),
 			evaluator_failures: 5,
@@ -2453,7 +2526,7 @@ test("buildGoalTurnPrompt: worst case still keeps the whole Instructions section
 		),
 	};
 	const prompt = buildGoalTurnPrompt(goal, CFG, "p".repeat(4_000));
-	assert.ok(prompt.length <= 10_000, `prompt length ${prompt.length}`);
+	assert.ok(prompt.length <= 24_000, `prompt length ${prompt.length}`);
 	assert.ok(prompt.includes("Instructions:"), "instructions section present");
 	assert.ok(
 		prompt.includes("Do not stop just because this turn is ending."),
@@ -2465,7 +2538,7 @@ test("buildGoalTurnPrompt: worst case still keeps the whole Instructions section
 		prompt.endsWith("- Do not stop just because this turn is ending."),
 		`prompt tail: ${JSON.stringify(prompt.slice(-80))}`,
 	);
-	assert.ok(!prompt.includes("o".repeat(2_000)), "the oversized objective is the part that was clipped");
+	assert.ok(!prompt.includes("d".repeat(2_100)), "the other oversized sections are the parts that were clipped");
 });
 
 test("buildGoalTurnPrompt: instructions state the plan-file contract", () => {

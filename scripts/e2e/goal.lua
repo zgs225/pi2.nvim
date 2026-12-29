@@ -56,6 +56,11 @@
 --       a point before the goal, whose branch already ends on a `{goal:null}`
 --       digest: a fresh `{goal:null}` digest is still appended (total +1), the
 --       active branch folds to no goal, and `/goal status` reports no goal.
+--   S19 long multiline objective: `/goal <9030-char fixture>` (fenced code
+--       block with bare `--vad-only` / `--input/--output`) starts, the
+--       objective is persisted byte-for-byte, and the goal-turn / evaluator
+--       prompts carry the objective tail (no 2000-char clip, no >4000 cap,
+--       no unknown-flag rejection, no newline collapse).
 --
 -- Hermetic: random port, temp `PI_CODING_AGENT_DIR`, temp session dirs, temp
 -- workspaces; no account and no network. Needs the pi binary only:
@@ -2535,6 +2540,145 @@ local function scenario_verify_output_cap(agent_dir)
 end
 
 -- ---------------------------------------------------------------------------
+-- S19: a long (>4000-char) multiline objective still starts a goal
+-- ---------------------------------------------------------------------------
+-- Regression: `/goal <PROMPT>` used to fail for a 9030-char markdown prompt
+-- whose fenced code block carries bare `--vad-only` / `--input/--output`
+-- tokens: unknown `--...` tokens were rejected as flags, the objective was
+-- capped at 4000 chars, and the goal-turn/evaluator prompts clipped it to
+-- 2000 chars (dropping the tail). The objective must round-trip verbatim
+-- (newlines/indentation included) and reach both prompts whole.
+
+---@param agent_dir string
+local function scenario_long_objective(agent_dir)
+    step("S19 long multiline objective (>4000 chars, bare --vad-only) starts and reaches both prompts whole")
+    local session_dir = RUN_ROOT .. "/s19/sessions"
+    local cwd = RUN_ROOT .. "/s19/cwd"
+    vim.fn.mkdir(cwd, "p")
+    local goal_file = write_goal_config("s19", { enabled = true })
+
+    local fixture = assert(read_file(PLUGIN_ROOT .. "/extensions/fixtures/goal-long-prompt.md"), "S19 fixture readable")
+    local objective = fixture:gsub("%s+$", "")
+    local tail = "按上述推荐项确认后，我就按第 4 节启动实现与验证。"
+    check(#objective > 4000, "S19 the fixture objective is >4000 chars", { chars = #objective })
+    check(objective:find("--vad-only", 1, true) ~= nil, "S19 the fixture objective contains --vad-only", {})
+    check(objective:find(tail, 1, true) ~= nil, "S19 the fixture objective ends with its unique tail line", {})
+
+    local start_index = #provider.requests
+    provider.script = function(req)
+        if req.kind == "goal" then
+            return text_response("Reviewed the long objective; the plan is confirmed and work is complete.")
+        end
+        if req.kind == "evaluator" then
+            return verdict_response({
+                verdict = "done",
+                reason = "the goal turn reviewed the full objective including its tail and confirmed the plan",
+                evidence = {
+                    "assistant text: Reviewed the long objective; the plan is confirmed and work is complete.",
+                },
+                progress = true,
+            })
+        end
+        return text_response("unexpected request")
+    end
+
+    local backend =
+        start_backend({ session_dir = session_dir, cwd = cwd, goal_file = goal_file, agent_dir = agent_dir })
+    local pinned = pin_model(backend, PROVIDER, MODEL_ID, "set_model (S19)")
+    check(pinned ~= nil and pinned.success ~= false, "S19 the fake model is selected", { stderr = backend.stderr })
+
+    local res = send_prompt(backend, "/goal " .. objective)
+    check(res ~= nil and res.success ~= false, "S19 the /goal command is accepted", {
+        res = res,
+        stderr = backend.stderr,
+    })
+    check(
+        res.data and res.data.disposition == "handled",
+        "S19 /goal is handled (no model run for the command itself)",
+        { res = res }
+    )
+
+    local achieved = wait_goal(session_dir, function(goal)
+        return goal.status == "achieved"
+    end, 90000, "S19 goal achieved")
+    check(achieved ~= nil, "S19 the long objective reaches `achieved` without extra prompts", {
+        stderr = backend.stderr,
+        notifies = notify_messages(backend),
+    })
+    check(
+        achieved.objective == objective,
+        "S19 the persisted objective equals the fixture byte-for-byte",
+        { chars = achieved.objective and #achieved.objective or nil, want = #objective }
+    )
+    check(
+        achieved.objective:find("```text\ntranscribe.cpp", 1, true) ~= nil,
+        "S19 the persisted objective keeps the fenced code block with newlines",
+        {}
+    )
+    check(achieved.objective:find("--vad-only", 1, true) ~= nil, "S19 the persisted objective keeps --vad-only", {})
+    check(
+        achieved.objective:find("--input/--output", 1, true) ~= nil,
+        "S19 the persisted objective keeps --input/--output",
+        {}
+    )
+    check(achieved.objective:find(tail, 1, true) ~= nil, "S19 the persisted objective keeps its tail", {})
+    step("S19 persisted objective is byte-identical to the 9030-char fixture")
+
+    local entries = read_session(session_dir)
+    local turns = custom_messages(entries, "pi2_goal_turn")
+    check(#turns >= 1, "S19 a `pi2_goal_turn` message was persisted", { count = #turns })
+    check(
+        type(turns[1].content) == "string" and turns[1].content:find("按上述推荐项确认后", 1, true) ~= nil,
+        "S19 the persisted goal-turn message carries the objective tail (no 2000-char clip)",
+        { content = type(turns[1].content) == "string" and turns[1].content:sub(-300) or turns[1].content }
+    )
+    check(
+        turns[1].content:find("--vad-only", 1, true) ~= nil,
+        "S19 the persisted goal-turn message carries --vad-only",
+        {}
+    )
+
+    local requests = requests_since(start_index)
+    local goal_turn_one = nil
+    for _, req in ipairs(requests_of_kind(requests, "goal")) do
+        if req.turn == 1 then
+            goal_turn_one = req
+            break
+        end
+    end
+    check(goal_turn_one ~= nil, "S19 a turn-1 goal request reached the provider", {})
+    check(
+        (goal_turn_one.goal_prompt ~= "" and goal_turn_one.goal_prompt or goal_turn_one.user_all):find(
+            "按上述推荐项确认后",
+            1,
+            true
+        ) ~= nil,
+        "S19 the first goal-turn request carries the objective tail (catches the 2000-char clip / packSections starvation)",
+        { user = goal_turn_one.user:sub(1, 300) }
+    )
+    check(
+        (goal_turn_one.goal_prompt ~= "" and goal_turn_one.goal_prompt or goal_turn_one.user_all):find(
+            "--vad-only",
+            1,
+            true
+        ) ~= nil,
+        "S19 the first goal-turn request carries --vad-only",
+        {}
+    )
+
+    local evaluators = requests_of_kind(requests, "evaluator")
+    check(#evaluators >= 1, "S19 the evaluator was consulted", { count = #evaluators })
+    check(
+        evaluators[1].user:find("按上述推荐项确认后", 1, true) ~= nil,
+        "S19 the evaluator request carries the objective tail (default evaluator_max_chars=20000 fits the 9030-char objective whole)",
+        { user = evaluators[1].user:sub(1, 300) }
+    )
+    step("S19 goal-turn + evaluator prompts carry the full long objective")
+
+    stop_backend(backend)
+end
+
+-- ---------------------------------------------------------------------------
 -- S10: ownership — a user turn settled while an evaluation is in flight
 -- ---------------------------------------------------------------------------
 
@@ -3336,6 +3480,7 @@ local function main()
     scenario_stop_policy(agent_dir)
     scenario_resume_auto(agent_dir, s1_session)
     scenario_corrupt_config(agent_dir)
+    scenario_long_objective(agent_dir)
 
     print(
         (
@@ -3346,7 +3491,9 @@ local function main()
             .. "digest, a goal-only session gets an auto title from title.ts, resuming a goal-less\n"
             .. "session writes no redundant digest while an achieved goal still re-emits one, and a\n"
             .. "/tree branch switch back to a pre-goal leaf still appends a {goal:null} digest, and a\n"
-            .. "verbose but green (exit 0) verify still achieves despite exceeding the output cap — in %.2fs"
+            .. "verbose but green (exit 0) verify still achieves despite exceeding the output cap, and a\n"
+            .. "long (>4000-char) multiline objective with bare --vad-only reaches the goal-turn and\n"
+            .. "evaluator prompts whole — in %.2fs"
         ):format(#provider.requests, (uv.hrtime() - run_started) / 1e9)
     )
     print("RUN_ROOT kept for debugging: " .. RUN_ROOT)

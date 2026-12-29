@@ -33,13 +33,15 @@ Start arguments (`--flag=value` and `--flag value` both work; single or double q
 
 | Flag / field | Meaning |
 | --- | --- |
-| `<objective>` | Required, up to 4000 characters after trimming; multi-line text is allowed from the prompt/API. |
+| `<objective>` | Required, up to 20000 characters after trimming; multi-line text is allowed from the prompt/API, with newlines, indentation and repeated spaces preserved verbatim. |
 | `--done <text>` | Optional "done when" acceptance criteria, up to 4000 characters. When omitted, the objective itself is the acceptance bar. |
 | `--turns N` | Turn budget: any non-negative integer up to `2^53 - 1` (the extension rejects anything outside the JavaScript safe-integer range; there is no other upper limit). Defaults to `goal.default_turns` (100). `0` means **no turn budget** (unlimited). |
 | `--tokens N` | Token budget over the accumulated `total_tokens` of the goal's own turns (input + output + cache read/write). Any non-negative integer; `0` (the default) means unlimited. |
 | `--cost X` | Cost budget in USD over the goal's own turns (the backend's reported estimates). A non-negative number; `0` (the default) means unlimited. |
 | `--time <dur>` | Active wall-clock budget: `90s`, `10m`, `2h`, `1d`. Time spent paused, achieved or blocked does not count. `0` (the default) means unlimited. |
 | `--verify <cmd>` | Optional verification command, up to 2000 characters, run through `sh -c` when the evaluator says done. |
+
+Only the six documented flags are parsed as flags (`--done`, `--verify`, `--turns`, `--tokens`, `--cost`, `--time`). Any other unquoted `--...` token — for example `--vad-only` inside pasted markdown or a code block — is not an error: it stays in the objective verbatim. A standalone `--` ends flag parsing, so everything after it is objective text (the escape hatch for a literal known-flag token you want kept as text); quoted tokens are never treated as flags. When a recognized flag is removed from between objective tokens, the seam becomes one space.
 
 `/goal` also accepts the internal form `/goal __update <base64url>` used by the frontend edit form; it is not a user-facing command. Argument completion in the prompt offers the subcommands and flags with short hints (see [Completion](usage.md#completion)).
 
@@ -133,7 +135,7 @@ A goal lives in exactly one **session branch** (see [Persistence and branches](#
 
 ## Independent evaluator
 
-After every goal-driven turn settles without abort/error, the backend asks an **independent evaluator model** — with no tools — to judge the turn. It sees only the goal brief (objective, done when, verify command, turn count), a bounded transcript excerpt from that goal turn (assistant text plus tool-call/result summary), and the most recent verdicts. The excerpt is capped by `goal.evaluator_max_chars` (default 20000); evidence is extracted from the branch after the latest `pi2_goal_turn` marker. User turns and unrelated conversation are not part of the evaluated excerpt. The evaluator also sees the bounded verdict ledger — one one-liner per verdict (up to 8, tagged `[evaluator]`/`[verify]`) plus up to 8 de-duplicated evidence items from the last 5 verdicts, in a 3000-character budget that drops evidence first and always keeps the newest verdict — and the [plan file](#plan-file-pigoalmd), which is explicitly framed as the agent's own claim and can never count as evidence for `done`.
+After every goal-driven turn settles without abort/error, the backend asks an **independent evaluator model** — with no tools — to judge the turn. It sees only the goal brief (objective, done when, verify command, turn count), a bounded transcript excerpt from that goal turn (assistant text plus tool-call/result summary), and the most recent verdicts. The excerpt is capped by `goal.evaluator_max_chars` (default 20000); evidence is extracted from the branch after the latest `pi2_goal_turn` marker. The objective in the evaluator prompt is capped at `min(20000, max(2000, floor(evaluator_max_chars / 2)))` (10000 at the default), and the combined prompt length stays bounded by `goal.evaluator_max_chars` with evidence trimmed first. User turns and unrelated conversation are not part of the evaluated excerpt. The evaluator also sees the bounded verdict ledger — one one-liner per verdict (up to 8, tagged `[evaluator]`/`[verify]`) plus up to 8 de-duplicated evidence items from the last 5 verdicts, in a 3000-character budget that drops evidence first and always keeps the newest verdict — and the [plan file](#plan-file-pigoalmd), which is explicitly framed as the agent's own claim and can never count as evidence for `done`.
 
 The evaluator replies with one JSON object:
 

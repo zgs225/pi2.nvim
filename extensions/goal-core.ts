@@ -332,12 +332,12 @@ export interface TurnEvidence {
 /* ------------------------------------------------------------------ */
 
 const MAX_HISTORY = 50;
-const MAX_OBJECTIVE = 4000;
+const MAX_OBJECTIVE = 20000;
 const MAX_DONE_WHEN = 4000;
 const MAX_VERIFY = 2000;
 const MAX_ASSISTANT_TEXT = 6000;
 const MAX_TOOL_SUMMARY = 6000;
-const MAX_GOAL_TURN_PROMPT = 10000;
+const MAX_GOAL_TURN_PROMPT = 24000;
 /** Byte-constant cap for the plan section of either prompt (`clipText`, head). */
 const MAX_PLAN_TEXT = 4000;
 /** Hard budget of the evaluator's accumulated verdict ledger, computed inside it. */
@@ -510,7 +510,7 @@ function cloneGoal(goal: GoalState): GoalState {
 /* ------------------------------------------------------------------ */
 
 /**
- * Validate and normalize a full goal input. `objective` is required (1..4000
+ * Validate and normalize a full goal input. `objective` is required (1..20000
  * chars after trim, newlines allowed); `done_when` 0..4000 and `verify`
  * 0..2000 after trim; `turns` omitted → `cfg.default_turns`, otherwise a
  * non-negative integer (0 = no turn budget). NUL bytes and wrong types are
@@ -677,7 +677,14 @@ export function validateGoalPatch(raw: unknown): { patch?: GoalInput; error?: st
 /* ------------------------------------------------------------------ */
 
 interface Token {
+	/** Decoded value (quotes stripped, escapes resolved). */
 	value: string;
+	/** Exact original slice of the input (quotes and escapes preserved). */
+	raw: string;
+	/** Offset of the token's first char in the input. */
+	start: number;
+	/** Offset just past the token's last char in the input. */
+	end: number;
 	/** True when the token's first character came from a quote (not a flag). */
 	quoted_start: boolean;
 }
@@ -688,13 +695,28 @@ function tokenizeArgs(input: string): { tokens?: Token[]; error?: string } {
 	let inToken = false;
 	let quotedStart = false;
 	let quote: '"' | "'" | null = null;
+	let start = -1;
 
-	const finish = () => {
+	const finish = (endPos: number) => {
 		if (inToken) {
-			tokens.push({ value: current, quoted_start: quotedStart });
+			tokens.push({
+				value: current,
+				raw: input.slice(start, endPos),
+				start,
+				end: endPos,
+				quoted_start: quotedStart,
+			});
 			current = "";
 			inToken = false;
 			quotedStart = false;
+			start = -1;
+		}
+	};
+
+	const begin = (pos: number) => {
+		if (!inToken) {
+			inToken = true;
+			start = pos;
 		}
 	};
 
@@ -704,12 +726,12 @@ function tokenizeArgs(input: string): { tokens?: Token[]; error?: string } {
 			if (ch === "\\" && quote === '"') {
 				const next = input[i + 1];
 				if (next === '"' || next === "\\") {
-					inToken = true;
+					begin(i);
 					current += next;
 					i += 1;
 					continue;
 				}
-				inToken = true;
+				begin(i);
 				current += ch;
 				continue;
 			}
@@ -717,45 +739,45 @@ function tokenizeArgs(input: string): { tokens?: Token[]; error?: string } {
 				quote = null;
 				continue;
 			}
-			inToken = true;
+			begin(i);
 			current += ch;
 			continue;
 		}
 		if (ch === '"' || ch === "'") {
 			if (!inToken) {
-				inToken = true;
 				quotedStart = true;
 			}
+			begin(i);
 			quote = ch;
 			continue;
 		}
 		if (ch === "\\") {
 			const next = input[i + 1];
 			if (next === '"' || next === "\\") {
-				inToken = true;
+				begin(i);
 				current += next;
 				i += 1;
 				continue;
 			}
 			if (next !== undefined && /\s/.test(next)) {
-				inToken = true;
+				begin(i);
 				current += next;
 				i += 1;
 				continue;
 			}
-			inToken = true;
+			begin(i);
 			current += ch;
 			continue;
 		}
 		if (/\s/.test(ch)) {
-			finish();
+			finish(i);
 			continue;
 		}
-		inToken = true;
+		begin(i);
 		current += ch;
 	}
 	if (quote !== null) return { error: "unterminated quote" };
-	finish();
+	finish(input.length);
 	return { tokens };
 }
 
@@ -799,6 +821,7 @@ export function parseDurationArg(raw: string): number | undefined {
 }
 
 const SUBCOMMAND_RE = /^(status|history|pause|resume|clear|edit)(?:[ \t\r\n]+([\s\S]*))?$/;
+const KNOWN_GOAL_FLAGS = new Set(["--done", "--verify", "--turns", "--tokens", "--cost", "--time"]);
 const UPDATE_RE = /^__update(?:[ \t\r\n]+([\s\S]*))?$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
 
@@ -807,10 +830,17 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
  *
  * Empty → status. Bare subcommands (status/history/pause/resume/clear/edit)
  * take no arguments. `__update <base64url>` is the internal update payload.
- * Anything else starts a goal: `--done` / `--verify` / `--turns` / `--tokens` /
- * `--cost` / `--time` may appear anywhere, accept `--flag=VALUE` or
- * `--flag VALUE`, and honor single/double quotes plus `\"` / `\\` backslash
- * escapes. Non-flag tokens join into the objective with single spaces.
+ * Anything else starts a goal: only the six documented flags `--done` /
+ * `--verify` / `--turns` / `--tokens` / `--cost` / `--time` are parsed as
+ * flags (in `--flag=VALUE` or `--flag VALUE` form); any other unquoted
+ * `--...` token is ordinary objective text, never an error. A standalone
+ * unquoted `--` ends flag parsing: every following token is objective text.
+ * Single/double quotes plus `\"` / `\\` backslash escapes are honored, and
+ * quoted tokens are never treated as flags. The objective keeps its original
+ * whitespace verbatim (newlines, indentation, repeated spaces between
+ * objective tokens); where a flag token (or `--`) was removed between two
+ * objective tokens, they are joined with a single space. The final objective
+ * is trimmed.
  * Returned `input` is raw (not normalized): `--turns` / `--tokens` must still
  * parse as a non-negative integer here, `--cost` as a non-negative number and
  * `--time` as a duration (`90s` / `10m` / `2h` / `1d`).
@@ -844,7 +874,9 @@ export function parseGoalCommand(args: string): GoalCommand {
 	if (tokenized.error !== undefined) return { kind: "error", error: tokenized.error };
 	const tokens = tokenized.tokens ?? [];
 
-	const objectiveWords: string[] = [];
+	const objectiveTokens: Token[] = [];
+	const objectiveGapBefore = new Map<Token, boolean>();
+	let pendingGap = false;
 	let doneWhen: string | undefined;
 	let verify: string | undefined;
 	let turns: number | undefined;
@@ -852,10 +884,23 @@ export function parseGoalCommand(args: string): GoalCommand {
 	let cost: number | undefined;
 	let wall: number | undefined;
 
+	let endedFlags = false;
 	for (let i = 0; i < tokens.length; i += 1) {
 		const token = tokens[i];
-		if (token.quoted_start || !token.value.startsWith("--")) {
-			objectiveWords.push(token.value);
+		if (
+			endedFlags ||
+			token.quoted_start ||
+			!token.value.startsWith("--") ||
+			token.value === "--"
+		) {
+			if (!endedFlags && !token.quoted_start && token.value === "--") {
+				endedFlags = true;
+				pendingGap = true;
+				continue;
+			}
+			objectiveTokens.push(token);
+			objectiveGapBefore.set(token, pendingGap);
+			pendingGap = false;
 			continue;
 		}
 		let flag = token.value;
@@ -865,6 +910,14 @@ export function parseGoalCommand(args: string): GoalCommand {
 			flag = token.value.slice(0, eq);
 			inline = token.value.slice(eq + 1);
 		}
+		const knownFlags = KNOWN_GOAL_FLAGS;
+		if (!knownFlags.has(flag)) {
+			objectiveTokens.push(token);
+			objectiveGapBefore.set(token, pendingGap);
+			pendingGap = false;
+			continue;
+		}
+		pendingGap = true;
 		const takeValue = (): string | undefined => {
 			if (inline !== undefined) return inline;
 			if (i + 1 >= tokens.length) return undefined;
@@ -916,12 +969,22 @@ export function parseGoalCommand(args: string): GoalCommand {
 				};
 			}
 			wall = parsed;
-		} else {
-			return { kind: "error", error: `unknown flag: ${flag}` };
 		}
 	}
 
-	const input: GoalInput = { objective: objectiveWords.join(" ") };
+	let objective = "";
+	let prevEnd = -1;
+	for (const token of objectiveTokens) {
+		const text = token.quoted_start ? token.value : token.raw;
+		if (prevEnd >= 0) {
+			objective += objectiveGapBefore.get(token) ? " " : rawArgs.slice(prevEnd, token.start);
+		}
+		objective += text;
+		prevEnd = token.end;
+	}
+	objective = objective.trim();
+
+	const input: GoalInput = { objective };
 	if (doneWhen !== undefined) input.done_when = doneWhen;
 	if (verify !== undefined) input.verify = verify;
 	if (turns !== undefined) input.turns = turns;
@@ -1956,24 +2019,36 @@ export function ownedPlanText(planText: unknown, goalId: string): string {
  * into one prompt of at most `max` characters.
  *
  * The tail (the Instructions section) is computed first and never clipped: the
- * remaining budget is shared among the middle sections with a max-min fair
- * allocation, so no single oversized section (an objective at its 2000-char
- * cap, a 4000-char plan) can starve the ones behind it. A section whose natural
- * text fits its share is kept whole; only the sections that do not fit the
- * total budget lose characters, and they lose them at the tail of the text
- * (`clipText`).
+ * remaining budget is shared among the middle sections with a true max-min
+ * fair allocation, so no single oversized section (an objective at its
+ * 20000-char cap, a 4000-char plan) can starve the ones behind it. Sections
+ * whose natural length fits an equal share of the remaining budget are kept
+ * whole and their budget is removed before the share is recomputed for the
+ * rest; only when no remaining section fits the equal share are the remaining
+ * sections clipped to that share. Sections that do not fit lose characters at
+ * the tail of the text (`clipText`).
  */
 function packSections(head: string, flexible: string[], tail: string, max: number): string {
 	const separators = 2 * (flexible.length + 1);
 	let remaining = max - head.length - tail.length - separators;
-	const allocated: string[] = [];
-	let pending = flexible.length;
-	for (const section of flexible) {
-		const share = pending > 0 ? Math.max(0, Math.floor(remaining / pending)) : 0;
-		const text = section.length <= share ? section : clipText(section, share);
-		allocated.push(text);
-		remaining -= text.length;
-		pending -= 1;
+	const allocated: string[] = new Array(flexible.length).fill("");
+	const pending = new Set(flexible.map((_, index) => index));
+	while (pending.size > 0) {
+		const share = Math.max(0, Math.floor(remaining / pending.size));
+		let progressed = false;
+		for (const index of [...pending]) {
+			if (flexible[index].length <= share) {
+				allocated[index] = flexible[index];
+				remaining -= flexible[index].length;
+				pending.delete(index);
+				progressed = true;
+			}
+		}
+		if (!progressed) break;
+	}
+	if (pending.size > 0) {
+		const share = Math.max(0, Math.floor(remaining / pending.size));
+		for (const index of pending) allocated[index] = clipText(flexible[index], share);
 	}
 	return [head, ...allocated.filter((text) => text !== ""), tail].join("\n\n");
 }
@@ -1994,14 +2069,15 @@ function packSections(head: string, flexible: string[], tail: string, max: numbe
  * `PLAN_NOTE_PREFIX` and `context_with_system` in `extensions/goal.ts`).
  *
  * The Instructions section is never clipped: earlier sections are trimmed to
- * fit `MAX_GOAL_TURN_PROMPT`, because a single final clip could drop the whole
- * Instructions block (measured: a worst-case prompt was 10 371 chars).
+ * fit `MAX_GOAL_TURN_PROMPT` (24000), because a single final clip could drop
+ * the whole Instructions block (with the 20000-char objective cap the
+ * worst-case prompt is far larger than the old 10000-char budget).
  */
 export function buildGoalTurnPrompt(goal: GoalState, cfg: GoalConfig, planText?: string): string {
 	const header = `[pi2-goal] This is an automated goal turn #${goal.turns_used} (goal: ${goal.id}; turn budget: ${formatBudgetSummary(goal)}).`;
 
 	const flexible: string[] = [];
-	flexible.push(`Objective:\n${clipText(goal.objective, 2000)}`);
+	flexible.push(`Objective:\n${clipText(goal.objective, MAX_OBJECTIVE)}`);
 	const doneWhen = goal.done_when.trim();
 	flexible.push(
 		`Done when:\n${
@@ -2165,8 +2241,9 @@ export function buildEvaluatorPrompt(
 			: DEFAULT_GOAL_CONFIG.evaluator_max_chars;
 	const max = Math.max(0, configuredMax);
 
+	const objectiveCap = Math.min(MAX_OBJECTIVE, Math.max(2000, Math.floor(max / 2)));
 	const head: string[] = [];
-	head.push(`Objective: ${clipText(goal.objective, 2000)}`);
+	head.push(`Objective: ${clipText(goal.objective, objectiveCap)}`);
 	const doneWhen = goal.done_when.trim();
 	head.push(
 		`Done when: ${

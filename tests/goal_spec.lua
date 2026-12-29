@@ -845,6 +845,31 @@ describe("goal core", function()
             assert.are.equal(0, #s.rpc_sent)
         end)
 
+        it("preserves a >4000-char multiline objective with bare --flags in one quoted prompt", function()
+            -- Regression: a long markdown objective whose fenced code block
+            -- carries bare `--vad-only` / `--input/--output` tokens must
+            -- survive quoting verbatim (newlines included) so the backend
+            -- parser sees the whole objective, not a rejected flag.
+            local lines = { "# plan", "", "```text", "  run --vad-only --input/--output out.wav", "```" }
+            for i = 1, 220 do
+                lines[#lines + 1] = ("line %d: keep the objective text intact with --vad-only mentioned"):format(i)
+            end
+            lines[#lines + 1] = "按上述推荐项确认后，我就按第 4 节启动实现与验证。"
+            local objective = table.concat(lines, "\n")
+            assert.is_true(#objective > 4000, "fixture objective must exceed 4000 chars")
+
+            local s = new_session()
+            assert.is_true(Goal.start(objective, s))
+            assert.are.equal(1, #s.rpc_sent)
+            local message = s.rpc_sent[1].message
+            assert.are.equal("prompt", s.rpc_sent[1].type)
+            assert.is_true(message:sub(1, 7) == '/goal "', "prompt starts with the quoted /goal prefix")
+            assert.is_truthy(message:find(objective, 1, true), "the original objective survives quoting verbatim")
+            assert.is_truthy(message:find("--vad-only", 1, true))
+            assert.is_truthy(message:find("--input/--output", 1, true))
+            assert.is_truthy(message:find("```text\n  run --vad-only", 1, true), "newlines/indentation preserved")
+        end)
+
         it("rejects empty objectives and invalid turns without sending", function()
             local s = new_session()
             for _, opts in ipairs({
