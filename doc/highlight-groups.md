@@ -275,7 +275,7 @@ Chat loop task cards (`lua/pi/ui/loop_card.lua`), grouped loop rows in `:PiSessi
 | `PiGoalBlocked` | Blocked goal status and `blocked` verdicts in the Goal panel, and the statusline `◎ blocked` (from `DiagnosticError`) |
 | `PiGoalSection` | Dimmed field labels in the Goal panel — status, objective, done when, verify command, turns, evaluator usage, latest verdict fields and history labels (from `Comment`) |
 
-The Goal panel reuses `PiPanelTitle` for its panel chrome (title, the `? help · q close` hint line and the empty-state detail).
+The Goal panel reuses `PiPanelTitle` for its panel chrome (the title line, and the empty-state detail / `? help · q close` hint shown only while no goal is listed).
 
 ## Goal form
 

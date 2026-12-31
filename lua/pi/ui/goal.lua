@@ -93,15 +93,20 @@ local active = {}
 local TITLE_SPEC = {
     name = "Goal",
     noun = "goals",
-    hint = "? help · q close",
 }
 
 local HEADER_LINES = PanelHeader.header_lines(TITLE_SPEC)
+
+--- The empty-state hint: `?` is the shortcut overlay, `q` closes. Like the
+--- :PiTasks / :PiLoops panels, the hint is shown only while the panel is
+--- empty; a panel with a goal carries no hint line under the title.
+local EMPTY_HINT = "? help · q close"
 
 ---@type pi.PanelEmpty
 local EMPTY_NO_GOAL = {
     headline = "No goal in this session",
     detail = "start one with /goal <objective> ...",
+    hint = EMPTY_HINT,
 }
 
 ---@param text any

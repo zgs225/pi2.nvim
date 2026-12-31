@@ -340,7 +340,7 @@ describe("goal panel", function()
             assert.is_false(vim.bo[b].swapfile)
             assert.is_false(vim.bo[b].buflisted)
             assert.are.equal(-1, vim.bo[b].undolevels)
-            assert.are.equal(4, Panel._header_lines())
+            assert.are.equal(3, Panel._header_lines())
 
             Panel.toggle()
             assert.is_nil(Panel.win(tab))
@@ -460,14 +460,15 @@ describe("goal panel", function()
             end
         end)
 
-        it("renders the keybinding hint as buffer line 3 under a four-line header", function()
+        it("renders no keybinding hint under the title when a goal is present", function()
             goals_by_session[session] = make_goal()
             Panel.open()
-            assert.are.equal(4, Panel._header_lines())
+            assert.are.equal(3, Panel._header_lines())
             local lines = panel_lines()
             assert.are.equal("", lines[1])
-            assert.are.equal("  ? help · q close", lines[3])
-            assert.are.equal("  Status: paused (no_progress)", lines[5])
+            assert.are.equal("", lines[3])
+            assert.are.equal("  Status: paused (no_progress)", lines[4])
+            assert.is_nil(panel_text():find("? help · q close", 1, true))
         end)
 
         it("renders unlimited turns, missing fields and empty verdict/history", function()
@@ -548,6 +549,17 @@ describe("goal panel", function()
             assert.are.equal("  ◎ Goal", panel_lines()[2])
             assert.is_truthy(text:find("No goal in this session", 1, true))
             assert.is_truthy(text:find("start one with /goal <objective> ...", 1, true))
+            -- Like :PiTasks / :PiLoops, the hint belongs to the empty state:
+            -- it appears only while no goal is listed, after a blank line.
+            local lines = panel_lines()
+            local hint_row = nil
+            for i, line in ipairs(lines) do
+                if line:find("? help · q close", 1, true) then
+                    hint_row = i
+                end
+            end
+            assert.is_not_nil(hint_row)
+            assert.are.equal("", lines[hint_row - 1])
         end)
 
         it("titles the panel with the goal glyph and the status only", function()
