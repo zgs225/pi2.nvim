@@ -687,7 +687,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.are.equal(nil, next(run.active_tools or {}), "no live activity is rebuilt")
         local summary = line_at(h, h:_run_summary_row(run))
         assert.are.equal(h:_run_summary_text(run), summary, "the summary stays static")
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH .. " · 1 failed", summary)
+        assert.are.equal(FOLD .. "1 step · " .. DISPATCH .. " · aborted · 1 failed", summary)
         assert.is_false(has_duration(summary), "an aborted summary renders no duration")
 
         -- Later attempts never reopen it either.

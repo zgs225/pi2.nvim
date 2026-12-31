@@ -192,6 +192,61 @@ describe("pi-web-access tool renderers (issue #51)", function()
         end)
     end)
 
+    describe("grouped live rows", function()
+        it("shows the web_search query summary in the live activity row", function()
+            Config.options.assistant_render = "grouped"
+            local h = History.new(972)
+            local win = vim.api.nvim_open_win(h:buf(), false, {
+                relative = "editor",
+                row = 1,
+                col = 1,
+                width = 120,
+                height = 40,
+                style = "minimal",
+            })
+            h:set_win(win)
+            pump(60)
+            h:on_agent_start(os.time({ year = 2026, month = 7, day = 24, hour = 21, min = 53, sec = 0 }))
+            pump(60)
+            h:on_tool_start("web_search", "gq1", { queries = { "alpha", "beta", "gamma", "delta" } })
+            assert.is_true(
+                vim.wait(5000, function()
+                    return h._run ~= nil and h._run.live_lines ~= nil
+                end, 5),
+                "the open grouped run paints its activity row"
+            )
+            pump(60)
+            local run = h._run
+            local pos = vim.api.nvim_buf_get_extmark_by_id(h:buf(), h:ns(), run.live_lines, { details = true })
+            assert.is_truthy(pos[3] and pos[3].virt_lines, "the activity row carries virt_lines")
+            local chunks = pos[3].virt_lines[1]
+            local texts = {}
+            for _, chunk in ipairs(chunks) do
+                texts[#texts + 1] = chunk[1]
+            end
+            local row = table.concat(texts)
+            assert.is_true(row:find("web_search", 1, true) ~= nil, "the live row names the tool: " .. row)
+            assert.is_true(
+                row:find("alpha · beta · gamma · …(+1)", 1, true) ~= nil,
+                "the live row shows the query summary: " .. row
+            )
+        end)
+
+        it("pins a failed grep row with its core pattern detail", function()
+            Config.options.assistant_render = "grouped"
+            local h = History.new(973)
+            h:on_agent_start(os.time({ year = 2026, month = 7, day = 24, hour = 21, min = 54, sec = 0 }))
+            pump(60)
+            h:on_tool_start("grep", "gg1", { pattern = "needle", path = "src" })
+            pump(60)
+            h:on_tool_end("grep", "gg1", result_text("grep exploded"), true)
+            pump(120)
+            local buf = h:buf()
+            assert.is_true(#rows_with(buf, "/needle/ in src") >= 1, table.concat(lines_of(buf), "\n"))
+            assert.is_true(#rows_with(buf, "grep exploded") >= 1)
+        end)
+    end)
+
     describe("replay compatibility", function()
         it("renders plain-string result content from replayed toolResult", function()
             local h = History.new(971)

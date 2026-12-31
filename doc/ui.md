@@ -479,15 +479,16 @@ opening the [Loop Console](#loop-console-piloop-console) at that loop. See
   (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
   the last tool's end while live; on replay it is derived from the session's recorded timestamps
   (assistant message start to the last finished tool or assistant message end), not the replay
-  clock, and is omitted when a legacy record carries no timing data. An aborted run also omits the
-  duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`).
+  clock, and is omitted when a legacy record carries no timing data. An aborted run instead shows
+  an explicit `aborted` in the duration's place and no duration (deterministic rendering: `N failed`,
+  pinned failure rows and emission order, no `…ms`).
   A sub-millisecond span is never rendered as `0ms`, and expanded member tool blocks keep their own
   `Took …` from recorded `durationMs`. Nothing actionable hides: failed calls stay visible as one
   pinned row each (never merged or capped), followed by a per-file ledger of the files the run
   changed successfully — one row per file with its verbs (`write, 2 edits`), workspace-relative
   path and summed diffstat, optionally under a factored directory header, capped by
   `assistant_files_max` (default `10`, `0` = every file) with a `⋯ +N more files` row. A failed
-  call row reads `   <icon> <tool>  <input summary> — <why>` (single ` — ` without a detail; the
+  call row reads `   <icon> <tool>  <core-parameter detail> — <why>` (single ` — ` without a detail; the
   failure glyph defaults to ``, configurable via `labels.tool_failure`); a duplicate leading
   failure mark in the reason (`✗`, `✘`, `✕`, `×` or the configured label) is stripped,
   `edit`/`write` details use the workspace-relative path, and an empty/non-text failure falls back
@@ -532,10 +533,14 @@ below it, as virtual lines on it:
 ```
 
 - One row per executing tool call, oldest first: after the two-space indent the tool's own icon and
-  display name in `PiToolHeader`, the detail string its block header shows in `PiToolCall`, and past
-  three concurrent calls a ` (+N)` on the last row in `PiToolStatus`. The activity rows carry no
+  display name in `PiToolHeader`, a one-line detail of the call's core parameters in `PiToolCall`
+  (its query, url, claim, pattern, task label or message summary — the RPC tool name is never
+  changed, optional flags such as timeouts are not added, and `read`/`edit`/`write` paths are
+  workspace-relative), and past three concurrent calls a ` (+N)` on the last tool row in
+  `PiToolStatus`. While a thought is streaming it always keeps the last row, so at most two tool
+  rows show and ` (+N)` counts only the hidden tools. The activity rows carry no
   spinner, so each icon sits in the same column as a pinned row's icon.
-- The streaming thought gets its own row, after the calls, with the thinking icon
+- The streaming thought gets its own row, always the last one, after the calls, with the thinking icon
   (`labels.thinking`) in `PiThinking` and a rolling tail of the text being generated in
   `PiThinkingPreview` — or `thinking…` before text arrives. With the run open and nothing executing,
   the row reads `working…` in `PiToolStatus`.
@@ -546,8 +551,9 @@ below it, as virtual lines on it:
   `PiToolStatus` and its own icon. The run's live elapsed time is appended to the first activity row
   (` · 1.4s`), so it ticks up while a long call runs — while live, the summary row itself omits the
   duration.
-- Rows are capped to the window width and shortened with `…` — a tool detail from its head, the
-  thinking preview from its tail — so they fit without clipping at the edge. The budget is computed
+- Rows are capped to the window width and shortened with `…` — a tool detail is middle-elided
+  (head and tail kept, tail-heavy), the thinking preview keeps its tail — so they fit without
+  clipping at the edge. The budget is computed
   with `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a
   single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or
   more cells wider than the window, and because virtual lines do not wrap its tail (the elapsed

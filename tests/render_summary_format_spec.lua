@@ -207,18 +207,123 @@ describe("quiet render summary formatting", function()
     end)
 
     describe("tool_row_detail", function()
-        it("reuses the renderer's inline_text", function()
-            assert.are.equal("a.lua", Tools.tool_row_detail("read", { path = "a.lua" }))
-        end)
+        -- One row per tool: { tool, args, base, expected }. `expected = false`
+        -- means nil. The detail is the tool's CORE parameters (RPC name
+        -- untouched, optional flags omitted), with paths shortened against
+        -- the session cwd (`base`); `read` keeps the workspace-relative path
+        -- instead of collapsing to a bare basename.
+        local cases = {
+            { "read", { path = "a.lua" }, nil, "a.lua" },
+            { "read", { path = "/work/project/src/a.lua" }, "/work/project", "src/a.lua" },
+            { "read", nil, nil, false },
+            { "read", { path = "  " }, nil, false },
+            {
+                "grep",
+                { pattern = "foo", path = "src", glob = "*.lua", limit = 9 },
+                "/work/project",
+                "/foo/ in src (*.lua) limit 9",
+            },
+            { "grep", { pattern = "needle" }, nil, "/needle/ in ." },
+            { "grep", { pattern = "foo", path = "/work/project/src" }, "/work/project", "/foo/ in src" },
+            { "grep", {}, nil, false },
+            { "find", { pattern = "*.lua", path = "src", limit = 3 }, nil, "*.lua in src (limit 3)" },
+            { "find", { pattern = "  " }, nil, false },
+            { "glob", { pattern = "*.md" }, nil, "*.md in ." },
+            { "ls", {}, nil, "." },
+            { "ls", { path = "src" }, nil, "src" },
+            { "web_search", { query = "lua 5.4" }, nil, "lua 5.4" },
+            { "web_search", { queries = { "a", "b", "c", "d", "e" } }, nil, "a · b · c · …(+2)" },
+            { "web_search", { queries = {} }, nil, false },
+            { "web_search", { query = 42 }, nil, false },
+            { "fetch_content", { url = "https://a" }, nil, "https://a" },
+            { "fetch_content", { urls = { "https://a", "https://b", "https://c" } }, nil, "https://a · …(+2)" },
+            { "source_check", { claim = "earth is flat" }, nil, "earth is flat" },
+            { "source_check", { claim = "  " }, nil, false },
+            {
+                "get_search_content",
+                { responseId = "r1", query = "q", queryIndex = 2, url = "https://x", urlIndex = 0 },
+                nil,
+                "r1 · q · queryIndex 2 · https://x · urlIndex 0",
+            },
+            {
+                "wait_task",
+                { task_id = "abc123", ["until"] = "ready", timeout_ms = 5000 },
+                nil,
+                'abc123 · until "ready"',
+            },
+            { "wait_task", {}, nil, false },
+            { "stop_task", { task_id = "abc123" }, nil, "abc123" },
+            {
+                "task_input",
+                { task_id = "abc123", data = "hello\nworld", newline = false },
+                nil,
+                "abc123 → hello world",
+            },
+            { "codemode", { code = "\n  await search('x')\nnext" }, nil, "await search('x')" },
+            { "vision", { model = "gpt-x" }, nil, "gpt-x" },
+            { "vision", {}, nil, false },
+            {
+                "message_subagent",
+                { target = "abcdef1234567890", message = "use plan B" },
+                nil,
+                "…567890 · use plan B",
+            },
+            { "wait_subagents", { batch_id = "b1", timeout_ms = 120000 }, nil, "batch b1" },
+            {
+                "dispatch_subagents",
+                { items = { { task = "review auth", name = "auth-review" }, { task = "fix schema" } } },
+                nil,
+                "auth-review · …(+1)",
+            },
+            -- A single dispatch item goes through the inline_text path.
+            {
+                "dispatch_subagents",
+                { items = { { task = "review auth", name = "auth-review" } } },
+                nil,
+                "auth-review",
+            },
+            { "dispatch_subagents", { items = { { task = "review auth" } } }, nil, "review auth" },
+            -- Unknown/MCP fallback: deterministic, sorted-key order only.
+            { "some_mcp_tool", { urls = { "u1", "u2" } }, nil, "u1 · …(+1)" },
+            { "some_mcp_tool", { title = "My note", foo = "bar" }, nil, "My note" },
+            { "bash", { command = "ls -la" }, nil, "ls -la" },
+            -- A tool with no meaningful input yields no detail.
+            { "list_subagents", {}, nil, false },
+            { "list_subagents", nil, nil, false },
+        }
+        for _, case in ipairs(cases) do
+            local tool, args, base, expected = case[1], case[2], case[3], case[4]
+            it(("tool_row_detail(%s) -> %s"):format(tool, vim.inspect(expected)), function()
+                if expected == false then
+                    assert.is_nil(Tools.tool_row_detail(tool, args, base))
+                else
+                    assert.are.equal(expected, Tools.tool_row_detail(tool, args, base))
+                end
+            end)
+        end
 
-        it("falls back to the identifying argument of a block tool", function()
-            assert.are.equal("ls -la", Tools.tool_row_detail("bash", { command = "ls -la" }))
-            assert.are.equal("needle", Tools.tool_row_detail("grep", { pattern = "needle" }))
+        it("reuses the renderer's inline_text when there is no row_detail", function()
+            assert.are.equal("…567890", Tools.tool_row_detail("stop_subagents", { targets = { "abcdef1234567890" } }))
         end)
 
         it("returns nil without arguments", function()
             assert.is_nil(Tools.tool_row_detail("read", nil))
             assert.is_nil(Tools.tool_row_detail("bash", {}))
+        end)
+
+        it("never errors on malformed per-tool input", function()
+            for _, case in ipairs({
+                { "grep", { pattern = 42, path = 42 } },
+                { "web_search", { queries = "nope" } },
+                { "message_subagent", { target = 42, message = 42 } },
+                { "dispatch_subagents", { items = "nope" } },
+                { "codemode", { code = 42 } },
+                { "unknown_tool", 42 },
+            }) do
+                local ok, result = pcall(Tools.tool_row_detail, case[1], case[2], "/work/project")
+                assert.is_true(ok, case[1] .. " must not error on malformed input")
+                assert.is_true(result == nil or type(result) == "string", case[1] .. " yields nil or a string")
+            end
         end)
 
         it("shortens edit/write paths relative to the session cwd", function()

@@ -578,7 +578,7 @@ describe("grouped render: parallel tool calls", function()
             return h
         end
 
-        it("renders byte-identical aborted runs without a duration token", function()
+        it("renders byte-identical aborted runs with an explicit aborted marker and no duration token", function()
             local h1 = abort_fixture(TAB + 20)
             local h2 = abort_fixture(TAB + 21)
             assert.are.same(lines_of(h1), lines_of(h2), "aborted grouped rendering is deterministic")
@@ -587,7 +587,7 @@ describe("grouped render: parallel tool calls", function()
             assert.is_true(run.aborted, "affected run marked aborted")
             assert.are.equal(0, run.elapsed_ms, "aborted run keeps zero elapsed time")
             local summary = lines_of(h1)[h1:_run_summary_row(run) + 1]
-            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · 2 failed"
+            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · aborted · 2 failed"
             assert.are.equal(expected, summary, "aborted summary omits duration")
             assert.is_nil(summary:find("%d+ms"), "no ms duration token in the aborted summary")
             assert.is_nil(summary:find("%d+s"), "no seconds duration token in the aborted summary")
@@ -615,9 +615,14 @@ describe("grouped render: parallel tool calls", function()
 
             local expanded_footers = rows_with(h1, Config.options.labels.tool_failure)
             assert.are.equal(2, #expanded_footers, "exactly one failure footer per aborted block")
-            -- Each expanded block now carries the abort message twice: once in
-            -- its body and once as the grouped failure footer's reason.
-            assert.are.equal(4, #rows_with(h1, "aborted"), "each block carries the abort message in body and footer")
+            -- Each expanded block carries the abort message twice: once in
+            -- its body and once as the grouped failure footer's reason; the
+            -- run summary row adds one more `aborted` marker.
+            assert.are.equal(
+                5,
+                #rows_with(h1, "aborted"),
+                "each block carries the abort message in body and footer, plus the summary marker"
+            )
             assert.is_true(expanded_footers[1] < headers[2], "first footer belongs to the first block")
             assert.is_true(expanded_footers[2] > headers[2], "second footer belongs to the second block")
 
