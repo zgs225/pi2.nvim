@@ -143,7 +143,9 @@ on the shared panel buffer (filetype `pi-goal`):
 | `<Esc>` | Close the panel |
 | `?` | Toggle a help overlay listing these keys |
 
-A dim `PiPanelTitle` hint line under the title reads `? help · q close`.
+While the panel is empty (no goal), its empty state carries the dim
+`PiPanelTitle` hint `? help · q close`; with a goal present there is no hint
+line under the title.
 
 ## Goal form (`/goal edit`, `:PiGoal edit`)
 

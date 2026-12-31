@@ -279,7 +279,7 @@ tab session's single [goal](goal.md), in the shared side-panel container at the 
 options (defaults: right column, `width = 0.2`, `height = 0.4`, `order = 2`, `auto_open = true` —
 opens without stealing focus when the active session has an active goal — and `open_with_chat =
 false`). With no session it shows the panel's empty state; with no goal it shows
-`No goal in this session` (also when the tab has no session) with the detail `start one with /goal <objective> ...`. With a goal it
+`No goal in this session` (also when the tab has no session) with the detail `start one with /goal <objective> ...` and the `? help · q close` hint. With a goal it
 shows the shared panel header — the goal glyph from `labels.goal_message` (default `◎`), the panel
 name and the status (`◎ Goal · active`, or `◎ Goal · paused (<paused_reason>)`; the goal id is not
 shown) — then rows for `Status`,
@@ -308,8 +308,8 @@ clears that closed-goal memory.
 | `<Esc>` | Close the panel |
 | `?` | Toggle the help overlay |
 
-All keys are buffer-local on the `pi-goal` panel buffer; a dim `PiPanelTitle` hint line under the
-title reads `? help · q close` (the rows start one line lower), and `?` opens a focusless help float
+All keys are buffer-local on the `pi-goal` panel buffer;
+`?` opens a focusless help float
 titled ` goal ` listing `<Space>` pause/resume, `e` edit, `x` clear, `q` / `<Esc>` close and `?` help.
 The Goal form is a separate read-only, single-screen modal float (title `Edit goal`, filetype
 `pi-goal-form`) opened by `/goal edit`, `:PiGoal edit` or `e` in the Goal panel; it needs an existing
