@@ -174,6 +174,26 @@ describe("todo tool_ui", function()
             }, lines)
         end)
 
+        it("omits the progress line when include_progress is false (chat body)", function()
+            Config.setup({ title = { lang = "en" } })
+            local lines = TodoToolUi.format_lines(details, { include_progress = false })
+            assert.are_same({
+                "✓ done task",
+                "◐ Doing the work",
+                "○ waiting task",
+            }, lines)
+        end)
+
+        it("omits the zh progress line when include_progress is false", function()
+            Config.setup({ title = { lang = "zh" } })
+            local lines = TodoToolUi.format_lines(details, { include_progress = false })
+            assert.are_same({
+                "✓ done task",
+                "◐ Doing the work",
+                "○ waiting task",
+            }, lines)
+        end)
+
         it("falls back to content when activeForm is missing", function()
             Config.setup({ title = { lang = "en" } })
             local lines = TodoToolUi.format_lines({
@@ -353,7 +373,12 @@ describe("todo_write renderer", function()
         local text = table.concat(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false), "\n")
         assert.not_matches("%(%d items%)", text)
         assert.not_matches("%(%d 项%)", text)
-        assert.matches("1/3 completed", text)
+        -- The progress count moved to the block header inline status; the
+        -- body is the checklist only.
+        local buffer_lines = vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false)
+        assert.is_false(has_exact_line(buffer_lines, "1/3 completed"), text)
+        assert.is_false(has_exact_line(buffer_lines, "  1/3 completed"), text)
+        assert.are.equal("1/3 completed", Tools.get_renderer("todo_write").inline_status(result, false))
         assert.matches("✓ first", text)
         assert.matches("◐ Doing second", text)
         assert.matches("○ third", text)
@@ -395,6 +420,13 @@ describe("todo_write renderer", function()
         local text = table.concat(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false), "\n")
         assert.matches("Error: 2 items are in_progress", text)
         assert.not_matches("keep me", text)
+        -- The validation path never shows a progress badge in the header.
+        assert.is_nil(Tools.get_renderer("todo_write").inline_status({
+            details = { todos = previous, completed = 0, total = 1, error = "2 items are in_progress" },
+        }, false))
+        assert.is_nil(Tools.get_renderer("todo_write").inline_status({
+            details = { todos = previous, completed = 0, total = 1 },
+        }, true))
     end)
 
     it("renders every item even when todo.max_items is smaller", function()
@@ -415,7 +447,14 @@ describe("todo_write renderer", function()
         }, false)
         vim.wait(100)
         local text = table.concat(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false), "\n")
-        assert.matches("0/4 completed", text)
+        local buffer_lines = vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false)
+        assert.is_false(has_exact_line(buffer_lines, "0/4 completed"), text)
+        assert.are.equal(
+            "0/4 completed",
+            Tools.get_renderer("todo_write").inline_status({
+                details = { todos = todos, completed = 0, total = 4 },
+            }, false)
+        )
         for i = 1, 4 do
             assert.matches("○ task " .. i, text)
         end

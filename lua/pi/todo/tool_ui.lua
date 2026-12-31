@@ -336,17 +336,22 @@ end
 --- activeForm-or-content" (in_progress), "○ content" (pending). Truncation
 --- via opts.max_items keeps the first max_items item lines and appends a
 --- "… N more" tail. Returns {} when the details carry no todos.
+--- `opts.include_progress = false` skips the progress header line (the chat
+--- renderer moves the count to the block header's inline status instead);
+--- any other value keeps the default header.
 ---@param details? table
----@param opts? { max_items?: integer }
+---@param opts? { max_items?: integer, include_progress?: boolean }
 ---@return string[]
 function M.format_lines(details, opts)
     local lines = {}
     if type(details) ~= "table" or type(details.todos) ~= "table" then
         return lines
     end
-    local progress = M.progress_text(details)
-    if progress then
-        lines[#lines + 1] = progress
+    if not (type(opts) == "table" and opts.include_progress == false) then
+        local progress = M.progress_text(details)
+        if progress then
+            lines[#lines + 1] = progress
+        end
     end
 
     local item_lines = {}

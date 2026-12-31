@@ -243,7 +243,34 @@ describe("quiet render summary formatting", function()
                 "get_search_content",
                 { responseId = "r1", query = "q", queryIndex = 2, url = "https://x", urlIndex = 0 },
                 nil,
-                "r1 · q · queryIndex 2 · https://x · urlIndex 0",
+                "q · https://x",
+            },
+            -- query replaces queryIndex and hides the responseId handle.
+            {
+                "get_search_content",
+                { responseId = "r1", query = "q", queryIndex = 2 },
+                nil,
+                "q",
+            },
+            -- url replaces urlIndex and hides the responseId handle.
+            {
+                "get_search_content",
+                { responseId = "r1", url = "https://x", urlIndex = 0 },
+                nil,
+                "https://x",
+            },
+            -- No query/url: responseId plus index selectors as the fallback.
+            {
+                "get_search_content",
+                { responseId = "abc123", urlIndex = 1 },
+                nil,
+                "abc123 · urlIndex 1",
+            },
+            {
+                "get_search_content",
+                { responseId = "abc123", queryIndex = 2 },
+                nil,
+                "abc123 · queryIndex 2",
             },
             {
                 "wait_task",
