@@ -1538,12 +1538,13 @@ end
 ---@param tool_name string
 ---@param tool_input? table
 ---@param seq? integer
+---@param base? string workspace base for path relativization in the detail
 ---@return pi.HistoryRunActiveTool
-local function make_active_tool(tool_name, tool_input, seq)
+local function make_active_tool(tool_name, tool_input, seq, base)
     return {
         name = tool_name,
         display_name = Tools.flatten_line(Tools.tool_display_name(tool_name, tool_input)),
-        detail = Tools.tool_row_detail(tool_name, tool_input),
+        detail = Tools.tool_row_detail(tool_name, tool_input, base),
         seq = seq or 0,
     }
 end
@@ -1671,7 +1672,10 @@ function History:_run_summary_text(run)
     end
     -- A live run leaves the duration to the animated tail (`_run_sync_live`),
     -- which ticks it. The sealed row keeps it here, where it has always been.
-    if not run.aborted and not self:_run_is_live(run) then
+    -- An aborted run takes the duration's slot instead: `aborted`, no duration.
+    if run.aborted then
+        parts[#parts + 1] = "aborted"
+    elseif not self:_run_is_live(run) then
         local duration = format_run_duration(run.elapsed_ms)
         if duration then
             parts[#parts + 1] = duration
@@ -1726,8 +1730,10 @@ function History:_run_render_summary(run)
     self:_run_sync_live(run)
 end
 
---- Display rows the live activity row may use for executing calls; further
---- parallel calls collapse into ` (+N)` on the last row.
+--- Display rows the live activity row may use: the thinking row, when present,
+--- always takes one of them, so at most `LIVE_ACTIVITY_ROWS - 1` executing
+--- calls show; further parallel calls collapse into ` (+N)` (thinking not
+--- counted) on the last displayed tool row.
 local LIVE_ACTIVITY_ROWS = 3
 
 --- Chunks of the live activity row of an open run: one line per executing call
@@ -1765,8 +1771,9 @@ function History:_run_live_virt_lines(run)
         local chunks = { { indent, "PiToolStatus" } }
         return chunks, vim.fn.strdisplaywidth(indent)
     end
-    --- Append `text` when it fits the window; the under-cap slice is the HEAD
-    --- for an argument detail and the TAIL for streaming thought (`tail_mode`).
+    --- Append `text` when it fits the window; an over-cap tool detail elides
+    --- its middle (`Tools.truncate_line`, tail-heavy), while streaming thought
+    --- keeps only its TAIL (`tail_mode`, `Text.thinking_tail`).
     local function add(chunks, used, text, hl, tail_mode)
         if type(text) ~= "string" or text == "" then
             return used
@@ -1780,7 +1787,7 @@ function History:_run_live_virt_lines(run)
             return used
         end
         if vim.fn.strdisplaywidth(text) > room then
-            text = tail_mode and Text.thinking_tail(text, room) or Text.thinking_head(text, room)
+            text = tail_mode and Text.thinking_tail(text, room) or Tools.truncate_line(text, room)
         end
         chunks[#chunks + 1] = { text, hl }
         return used + vim.fn.strdisplaywidth(text)
@@ -1791,9 +1798,16 @@ function History:_run_live_virt_lines(run)
         add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
         return { chunks }
     end
-    local limit = math.min(#activity, LIVE_ACTIVITY_ROWS)
+    -- Tools come first, thinking last (`Tools.run_live_activity`). Thinking
+    -- always shows (one row), so tools get the remaining budget; overflow
+    -- counts tools only and rides on the last displayed tool row.
+    local has_thinking = #activity > 0 and activity[#activity].kind == "thinking"
+    local tool_count = has_thinking and #activity - 1 or #activity
+    local tool_limit = math.min(tool_count, has_thinking and LIVE_ACTIVITY_ROWS - 1 or LIVE_ACTIVITY_ROWS)
+    local hidden_tools = tool_count - tool_limit
+    local limit = tool_limit + (has_thinking and 1 or 0)
     for i = 1, limit do
-        local act = activity[i]
+        local act = (has_thinking and i > tool_limit) and activity[#activity] or activity[i]
         local chunks, used = new_line()
         if act.kind == "thinking" then
             used = add(chunks, used, (act.icon or "") .. " ", "PiThinking")
@@ -1810,8 +1824,8 @@ function History:_run_live_virt_lines(run)
                 used = add(chunks, used, act.detail, "PiToolCall")
             end
         end
-        if i == limit and #activity > limit then
-            used = add(chunks, used, " (+" .. (#activity - limit) .. ")", "PiToolStatus")
+        if hidden_tools > 0 and i == tool_limit then
+            used = add(chunks, used, " (+" .. hidden_tools .. ")", "PiToolStatus")
         end
         if i == 1 then
             add(chunks, used, duration and (" · " .. duration) or "", "PiToolStatus")
@@ -2904,7 +2918,7 @@ function History:revive_inflight_run()
         earliest_started = run.start_ms
     end
     for _, member in ipairs(unfinished) do
-        run.active_tools[member.id] = make_active_tool(member.name or "tool", member.input, member.seq)
+        run.active_tools[member.id] = make_active_tool(member.name or "tool", member.input, member.seq, self._cwd)
         if type(member.started_at) == "number" then
             earliest_started = earliest_started and math.min(earliest_started, member.started_at) or member.started_at
         end
@@ -6313,11 +6327,11 @@ function History:on_tool_start(tool_name, tool_call_id, tool_input, opts)
                 run.steps = run.steps + 1
                 run.tool_names[#run.tool_names + 1] = tool_name
                 -- Live state for the activity row: this call is executing
-                -- until its matching end arrives. Name and detail are the same
-                -- strings the tool's own block shows, so the two never
-                -- disagree.
+                -- until its matching end arrives. The display name and the
+                -- core-parameter detail come from the shared tool helpers, so
+                -- live, replayed and expanded views share one vocabulary.
                 if not replay and type(tool_call_id) == "string" then
-                    run.active_tools[tool_call_id] = make_active_tool(tool_name, tool_input, seq)
+                    run.active_tools[tool_call_id] = make_active_tool(tool_name, tool_input, seq, self._cwd)
                 end
                 if replay then
                     if run.replay then

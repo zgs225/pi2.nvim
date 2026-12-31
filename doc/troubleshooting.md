@@ -164,7 +164,8 @@ summary row counts them, collapsed pinned rows put failures first and aggregate 
 `edit` / `write` calls into one ledger row per file (not one row per call) — every pinned row is a
 single line width-fitted to the history column, re-fitting on resize — expanding restores each
 call's own block (a failed member's footer carries its failure reason), and a late end event on a
-run member never disturbs content after the run, while an aborted run omits its wall-time duration.
+run member never disturbs content after the run, while an aborted run shows an explicit `aborted`
+marker in place of its wall-time duration.
 `make e2e-parallel-tools` is the real-backend proof: one assistant message with two
 bash calls shows plain overlap (two starts before any end, ends in completion order), and a second
 scenario has both calls stream interleaved `tool_execution_update` events with each block's live

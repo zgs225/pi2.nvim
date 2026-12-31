@@ -596,7 +596,7 @@ describe("grouped render: live run activity row", function()
         h:clear()
     end)
 
-    it("freezes the row on abort: no activity row and no duration", function()
+    it("freezes the row on abort: no activity row, no duration, an explicit aborted marker", function()
         local h = new_history(TAB + 7)
         h:on_agent_start(os.time({ year = 2026, month = 7, day = 24, hour = 21, min = 48, sec = 0 }))
         pump()
@@ -621,7 +621,11 @@ describe("grouped render: live run activity row", function()
 
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the aborted row is the static summary")
-        assert.are.equal(FOLD .. "1 step · bash · 1 failed", text, "aborted summary is fold + parts")
+        assert.are.equal(
+            FOLD .. "1 step · bash · aborted · 1 failed",
+            text,
+            "aborted summary is fold + parts + aborted"
+        )
         assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "the aborted summary has no thinking icon")
         assert.is_false(has_duration(text), "an aborted summary renders no duration, got: " .. text)
         assert.is_truthy(text:find("boom", 1, true) ~= nil or #rows_with(h, "boom") >= 1, "the abort message renders")
@@ -770,6 +774,67 @@ describe("grouped render: live run activity row", function()
         assert.is_nil(row_text(rendered[2]):find("(+", 1, true), "earlier rows carry no overflow count")
         assert.is_true(row_text(rendered[1]):find("cmd-1", 1, true) ~= nil, "row 1 names the oldest call")
         assert.is_true(row_text(rendered[3]):find("cmd-3", 1, true) ~= nil, "row 3 names the third call")
+
+        h:clear()
+    end)
+
+    it("keeps thinking as the last row and caps tools at 2 while thinking streams", function()
+        local h = new_history(TAB + 10)
+        h:on_agent_start(os.time({ year = 2026, month = 7, day = 24, hour = 21, min = 51, sec = 0 }))
+        pump()
+        h:on_thinking_start()
+        h:on_thinking_delta("weighing the evidence for the claim")
+        local run = wait_live(h, "the thinking run's activity row")
+        for i = 1, 4 do
+            h:on_tool_start("bash", "tw-" .. i, { command = "cmd-think-" .. i })
+            pump(20)
+        end
+        wait_for(function()
+            local n = 0
+            for _ in pairs(run.active_tools or {}) do
+                n = n + 1
+            end
+            return n == 4 and run.active_thinking
+        end, "four calls and the thought to register as executing")
+        wait_for(function()
+            return #activity_lines(h, run) == 3
+        end, "the activity row to settle at 3 rows")
+
+        local lines = activity_lines(h, run)
+        assert.are.equal(3, #lines, "2 tool rows + the thinking row")
+        assert.is_true(row_text(lines[1]):find("cmd-think-1", 1, true) ~= nil, "row 1 is the oldest call")
+        assert.is_true(row_text(lines[2]):find("cmd-think-2", 1, true) ~= nil, "row 2 is the second call")
+        assert.is_true(
+            row_text(lines[2]):find(" (+2)", 1, true) ~= nil,
+            "the overflow counts only hidden tools, on the last tool row"
+        )
+        assert.is_nil(row_text(lines[3]):find("cmd-think", 1, true), "the last row is not a tool row")
+        assert.is_true(row_text(lines[3]):find("evidence", 1, true) ~= nil, "thinking stays the last row")
+        assert.are.same(
+            Config.options.labels.thinking .. " ",
+            lines[3][2][1],
+            "the last row carries the thinking label"
+        )
+
+        h:clear()
+    end)
+
+    it("middle-elides an over-width tool detail, keeping the tail", function()
+        local h = new_history(TAB + 11)
+        h:on_agent_start(os.time({ year = 2026, month = 7, day = 24, hour = 21, min = 52, sec = 0 }))
+        pump()
+        local head = string.rep("h", 60)
+        local tail = string.rep("t", 60)
+        h:on_tool_start("bash", "wide-1", { command = head .. "MIDDLE" .. tail })
+        local run = wait_live(h, "the wide-call activity row")
+        wait_for(function()
+            return activity_text(h, run):find("…", 1, true) ~= nil
+        end, "the detail to elide")
+
+        local text = activity_text(h, run)
+        assert.is_true(text:find("MIDDLE", 1, true) == nil, "the middle is elided")
+        assert.is_true(text:find(string.rep("t", 40), 1, true) ~= nil, "the detail tail survives the elision")
+        assert.is_true(text:find(head:sub(1, 20), 1, true) ~= nil, "the detail head survives (40/60 split)")
 
         h:clear()
     end)

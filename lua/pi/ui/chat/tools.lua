@@ -1198,6 +1198,7 @@ end
 ---@field always_expanded? boolean  never auto-collapse: no line-count threshold and no window-width elision
 ---@field inline? boolean|fun(args: table?): boolean  render as a single line (no header/footer)
 ---@field display_name? fun(args: table?): string?  user-facing tool label (defaults to RPC tool name)
+---@field row_detail? fun(args: table?, base: string?): string?  buffer-free one-line core-parameter detail for grouped rows (nil -> inline_text/fallback)
 ---@field inline_text? fun(history: pi.ChatHistory, args: table?): string?  text to show after tool name
 ---@field inline_result_text? fun(args: table?, result: table?, is_error: boolean?): string?  detail to render instead of `inline_text`'s once the result is known (rewrites the inline row's detail when it differs)
 ---@field inline_status? fun(result: table?, is_error: boolean?): string?  extra text next to status icon
@@ -1290,6 +1291,246 @@ local function wait_task_label(task_id)
         command = vim.fn.strcharpart(command, 0, WAIT_TASK_COMMAND_WIDTH - 1) .. "…"
     end
     return command .. " · " .. task_id
+end
+
+--- Core-parameter row details for grouped rendering: pure/buffer-free one-liners
+--- (`args`, `base`) -> core detail string, or nil. Shared with `on_start` assembly
+--- where the shape matches, so the two cannot drift.
+---
+--- `detail_dir_path` is the buffer-free counterpart of `display_dir_path`: a
+--- relative path is verbatim, an absolute one is shortened against `base`
+--- (left absolute when no base is known instead of guessing the process cwd).
+---@param path string directory argument (already defaulted / optional-checked)
+---@param base string?
+---@return string
+local function detail_dir_path(path, base)
+    if not Path.is_absolute(path) then
+        return path
+    end
+    if type(base) ~= "string" or vim.trim(base) == "" then
+        return path
+    end
+    if Path.resolve(path, base) == Path.resolve(base, nil) then
+        return "."
+    end
+    return Path.display(path, { base = base })
+end
+
+--- Truncate flattened `text` to `width` display columns with "…" (the
+--- `WAIT_TASK_UNTIL_WIDTH` rule on_start uses for the wait needle).
+---@param text string flattened
+---@param width integer
+---@return string
+local function truncate_detail(text, width)
+    if vim.fn.strdisplaywidth(text) > width then
+        return vim.fn.strcharpart(text, 0, width - 1) .. "…"
+    end
+    return text
+end
+
+--- Flattened first non-empty line of `value`, or nil when there is none.
+---@param value any
+---@return string?
+local function first_detail_line(value)
+    if type(value) ~= "string" then
+        return nil
+    end
+    for _, line in ipairs(vim.split(value, "\n", { plain = true })) do
+        local flat = vim.trim(M.flatten_line(line))
+        if flat ~= "" then
+            return flat
+        end
+    end
+    return nil
+end
+
+--- Non-empty string entries of an array argument, flattened and trimmed.
+---@param value any expected `string[]`
+---@return string[] items
+local function detail_string_items(value)
+    local items = {} ---@type string[]
+    if type(value) ~= "table" then
+        return items
+    end
+    for _, entry in ipairs(value) do
+        if type(entry) == "string" then
+            local flat = vim.trim(M.flatten_line(entry))
+            if flat ~= "" then
+                items[#items + 1] = flat
+            end
+        end
+    end
+    return items
+end
+
+--- `grep` core line: `/<pattern>/ in <path> [(<glob>)] [limit <n>]` (no limit
+--- suffix when `limit` is absent; `on_start` appends the same suffixes).
+---@param args table?
+---@param base string?
+---@return string?
+local function grep_row_detail(args, base)
+    if type(args) ~= "table" then
+        return nil
+    end
+    if type(args.pattern) ~= "string" or vim.trim(args.pattern) == "" then
+        return nil
+    end
+    local pattern = args.pattern
+    local path = detail_dir_path(M.optional_arg(args.path) or ".", base)
+    local line = string.format("/%s/ in %s", pattern, path)
+    local glob = M.optional_arg(args.glob)
+    if glob then
+        line = line .. string.format(" (%s)", glob)
+    end
+    if args.limit ~= nil then
+        line = line .. string.format(" limit %s", args.limit)
+    end
+    return line
+end
+
+--- `find`/`glob` core line: `<pattern> in <path> [(limit <n>)]`.
+---@param args table?
+---@param base string?
+---@return string?
+local function find_row_detail(args, base)
+    if type(args) ~= "table" then
+        return nil
+    end
+    if type(args.pattern) ~= "string" or vim.trim(args.pattern) == "" then
+        return nil
+    end
+    local pattern = args.pattern
+    local path = detail_dir_path(M.optional_arg(args.path) or ".", base)
+    local line = string.format("%s in %s", pattern, path)
+    if args.limit ~= nil then
+        line = line .. string.format(" (limit %s)", args.limit)
+    end
+    return line
+end
+
+--- `ls` core line: `<path> [(limit <n>)]`, path defaulting to `.`.
+---@param args table?
+---@param base string?
+---@return string?
+local function ls_row_detail(args, base)
+    if type(args) ~= "table" then
+        return nil
+    end
+    local line = detail_dir_path(M.optional_arg(args.path) or ".", base)
+    if args.limit ~= nil then
+        line = line .. string.format(" (limit %s)", args.limit)
+    end
+    return line
+end
+
+--- `web_search` core line: the single query, or up to three queries joined
+--- with " · " plus a `…(+N)` tail for the rest (mirrors `on_start`).
+---@param args table?
+---@return string?
+local function web_search_row_detail(args)
+    if type(args) ~= "table" then
+        return nil
+    end
+    if type(args.query) == "string" and vim.trim(args.query) ~= "" then
+        return vim.trim(M.flatten_line(args.query))
+    end
+    local queries = args.queries
+    if type(queries) ~= "table" or #queries == 0 then
+        return nil
+    end
+    local parts = {} ---@type string[]
+    for i = 1, math.min(#queries, 3) do
+        if type(queries[i]) == "string" and vim.trim(queries[i]) ~= "" then
+            parts[#parts + 1] = vim.trim(M.flatten_line(queries[i]))
+        end
+    end
+    if #parts == 0 then
+        return nil
+    end
+    local line = table.concat(parts, " · ")
+    if #queries > 3 then
+        line = line .. " · …(+" .. (#queries - 3) .. ")"
+    end
+    return line
+end
+
+--- `fetch_content` core line: the single url, or the first non-empty entry of
+--- `urls` plus a `…(+N)` tail counting the remaining non-empty entries.
+---@param args table?
+---@return string?
+local function fetch_content_row_detail(args)
+    if type(args) ~= "table" then
+        return nil
+    end
+    if type(args.url) == "string" and vim.trim(args.url) ~= "" then
+        return vim.trim(args.url)
+    end
+    local urls = detail_string_items(args.urls)
+    if #urls == 0 then
+        return nil
+    end
+    local line = urls[1]
+    if #urls > 1 then
+        line = line .. " · …(+" .. (#urls - 1) .. ")"
+    end
+    return line
+end
+
+--- `get_search_content` core line: the parts `on_start` joins with " · ".
+---@param args table?
+---@return string?
+local function search_content_row_detail(args)
+    if type(args) ~= "table" then
+        return nil
+    end
+    local parts = {} ---@type string[]
+    for _, key in ipairs({ "responseId", "query" }) do
+        local value = M.optional_arg(args[key])
+        if value then
+            parts[#parts + 1] = value
+        end
+    end
+    if type(args.queryIndex) == "number" then
+        parts[#parts + 1] = "queryIndex " .. args.queryIndex
+    end
+    local url = M.optional_arg(args.url)
+    if url then
+        parts[#parts + 1] = url
+    end
+    if type(args.urlIndex) == "number" then
+        parts[#parts + 1] = "urlIndex " .. args.urlIndex
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return table.concat(parts, " · ")
+end
+
+--- `wait_task` body line minus the timeout suffix: the task label plus the
+--- quoted `until` needle, when present (shared with `on_start`).
+---@param args table?
+---@return string?
+local function wait_task_row_detail(args)
+    if type(args) ~= "table" or type(args.task_id) ~= "string" or vim.trim(args.task_id) == "" then
+        return nil
+    end
+    local line = wait_task_label(args.task_id)
+    local needle = M.optional_arg(args["until"])
+    if needle then
+        needle = truncate_detail(M.flatten_line(needle), WAIT_TASK_UNTIL_WIDTH)
+        line = string.format('%s · until "%s"', line, needle)
+    end
+    return line
+end
+
+--- `stop_task` body line minus the grace/timeout suffix.
+---@param args table?
+---@return string?
+local function stop_task_row_detail(args)
+    if type(args) ~= "table" or type(args.task_id) ~= "string" or vim.trim(args.task_id) == "" then
+        return nil
+    end
+    return wait_task_label(args.task_id)
 end
 
 --- Header status for a `wait_task` block: why the wait returned.
@@ -1509,6 +1750,12 @@ local renderers = {
     vision = {
         input_visible = 1,
         output_visible = 8,
+        row_detail = function(args)
+            if type(args) == "table" and type(args.model) == "string" and vim.trim(args.model) ~= "" then
+                return args.model
+            end
+            return nil
+        end,
         on_start = function(history, args)
             if args and type(args.model) == "string" and args.model ~= "" then
                 render_body_line(history, args.model)
@@ -1549,6 +1796,7 @@ local renderers = {
     wait_task = {
         input_visible = 1,
         output_visible = 6,
+        row_detail = wait_task_row_detail,
         on_start = function(history, args)
             if not (args and type(args.task_id) == "string") then
                 return
@@ -1560,14 +1808,12 @@ local renderers = {
             -- What the wait is looking for belongs in the body: a bare
             -- `wait_task · id` reads the same whether it waits for an exit or
             -- for a readiness line, and the needle is the only thing that says
-            -- which.
-            local needle = M.optional_arg(args["until"])
-            if needle then
-                needle = M.flatten_line(needle)
-                if vim.fn.strdisplaywidth(needle) > WAIT_TASK_UNTIL_WIDTH then
-                    needle = vim.fn.strcharpart(needle, 0, WAIT_TASK_UNTIL_WIDTH - 1) .. "…"
-                end
-                line = string.format('%s · until "%s"', line, needle)
+            -- which. `wait_task_row_detail` owns that suffix; this row just
+            -- inserts the timeout ahead of it.
+            local needle_text = M.optional_arg(args["until"])
+            if needle_text then
+                needle_text = truncate_detail(M.flatten_line(needle_text), WAIT_TASK_UNTIL_WIDTH)
+                line = string.format('%s · until "%s"', line, needle_text)
             end
             render_body_line(history, line)
         end,
@@ -1587,6 +1833,7 @@ local renderers = {
     stop_task = {
         input_visible = 1,
         output_visible = 6,
+        row_detail = stop_task_row_detail,
         on_start = function(history, args)
             if not (args and type(args.task_id) == "string") then
                 return
@@ -1612,6 +1859,23 @@ local renderers = {
     task_input = {
         input_visible = 2,
         output_visible = 6,
+        row_detail = function(args)
+            if type(args) ~= "table" or type(args.task_id) ~= "string" or vim.trim(args.task_id) == "" then
+                return nil
+            end
+            local line = wait_task_label(args.task_id)
+            local data = first_detail_line(args.data)
+            if type(args.data) == "string" and vim.trim(args.data) ~= "" then
+                local flat = vim.trim(M.flatten_line(args.data))
+                if flat ~= "" then
+                    data = flat
+                end
+            end
+            if data then
+                return line .. " → " .. data
+            end
+            return line
+        end,
         on_start = function(history, args)
             if not (args and type(args.task_id) == "string") then
                 return
@@ -1676,6 +1940,12 @@ local renderers = {
     codemode = {
         input_visible = 1,
         output_visible = 3,
+        row_detail = function(args)
+            if type(args) ~= "table" then
+                return nil
+            end
+            return first_detail_line(args.code)
+        end,
         -- The live rows come from the message, not from the tool input.
         on_update = function(_, _, msg)
             return codemode_live_rows(msg)
@@ -1740,6 +2010,19 @@ local renderers = {
     },
     read = {
         inline = true,
+        row_detail = function(args, base)
+            if type(args) ~= "table" then
+                return nil
+            end
+            local path = args.path
+            if type(path) ~= "string" or vim.trim(path) == "" then
+                path = args.file_path
+            end
+            if type(path) ~= "string" or vim.trim(path) == "" then
+                return nil
+            end
+            return Path.display(path, { base = (type(base) == "string" and base ~= "") and base or nil })
+        end,
         -- The inline line is the highest-frequency path in the history, so it
         -- shows the file name only. Lossy: `gf` resolves the real path from the
         -- block's arguments, not from this text.
@@ -1917,6 +2200,7 @@ local renderers = {
     web_search = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = web_search_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -1948,6 +2232,7 @@ local renderers = {
     fetch_content = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = fetch_content_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -1971,6 +2256,13 @@ local renderers = {
     source_check = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = function(args)
+            if type(args) ~= "table" or type(args.claim) ~= "string" or vim.trim(args.claim) == "" then
+                return nil
+            end
+            local flat = vim.trim(M.flatten_line(args.claim))
+            return flat ~= "" and flat or nil
+        end,
         on_start = function(history, args)
             if args and type(args.claim) == "string" and args.claim ~= "" then
                 render_body_line(history, args.claim)
@@ -1981,6 +2273,7 @@ local renderers = {
     get_search_content = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = search_content_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -2052,6 +2345,16 @@ local renderers = {
     dispatch_subagents = {
         inline = function(args)
             return SubToolUi.dispatch_inline(args)
+        end,
+        row_detail = function(args)
+            if type(args) ~= "table" or type(args.items) ~= "table" or #args.items <= 1 then
+                return nil
+            end
+            local line = SubToolUi.item_label(args.items[1])
+            if #args.items > 1 then
+                line = line .. " · …(+" .. (#args.items - 1) .. ")"
+            end
+            return line
         end,
         display_name = function()
             return SubToolUi.display_name("dispatch_subagents")
@@ -2179,6 +2482,12 @@ local renderers = {
     },
     wait_subagents = {
         inline = true,
+        row_detail = function(args)
+            if type(args) ~= "table" then
+                return nil
+            end
+            return SubToolUi.batch_items_text(args.batch_id)
+        end,
         display_name = function()
             return SubToolUi.display_name("wait_subagents")
         end,
@@ -2204,6 +2513,22 @@ local renderers = {
     },
     message_subagent = {
         inline = true,
+        row_detail = function(args, base)
+            if type(args) ~= "table" or type(args.target) ~= "string" or vim.trim(args.target) == "" then
+                return nil
+            end
+            local name = SubToolUi.child_name(args.target, base) or SubToolUi.short_id(args.target)
+            if not name or name == "" then
+                return nil
+            end
+            if type(args.message) == "string" then
+                local msg = vim.trim(M.flatten_line(args.message))
+                if msg ~= "" then
+                    return name .. " · " .. msg
+                end
+            end
+            return name
+        end,
         display_name = function()
             return SubToolUi.display_name("message_subagent")
         end,
@@ -2294,6 +2619,7 @@ local renderers = {
     grep = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = grep_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -2315,6 +2641,7 @@ local renderers = {
     find = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = find_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -2332,6 +2659,7 @@ local renderers = {
     ls = {
         input_visible = 1,
         output_visible = 1,
+        row_detail = ls_row_detail,
         on_start = function(history, args)
             if not args then
                 return
@@ -3024,13 +3352,62 @@ function M.strip_failure_mark(text, failure_label)
     return vim.trim(text)
 end
 
+--- Deterministic fallback detail for a tool with no `row_detail`/`inline_text`
+--- answer: the fixed core keys first, then the other common string keys, then
+--- the alphabetically first string-array argument. Sorted keys only — never
+--- raw `pairs` order, which would reshuffle between calls.
+---@param tool_input table
+---@return string?
+local function fallback_row_detail(tool_input)
+    for _, key in ipairs({
+        "path",
+        "file_path",
+        "command",
+        "cmd",
+        "pattern",
+        "query",
+        "url",
+        "title",
+        "name",
+        "text",
+        "id",
+    }) do
+        local value = tool_input[key]
+        if type(value) == "string" and vim.trim(value) ~= "" then
+            return M.flatten_line(value)
+        end
+    end
+    local keys = {} ---@type string[]
+    for key in pairs(tool_input) do
+        if type(key) == "string" then
+            keys[#keys + 1] = key
+        end
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+        local value = tool_input[key]
+        if type(value) == "table" then
+            local items = detail_string_items(value)
+            if #items > 0 then
+                local line = items[1]
+                if #items > 1 then
+                    line = line .. " · …(+" .. (#items - 1) .. ")"
+                end
+                return line
+            end
+        end
+    end
+    return nil
+end
+
 --- One-line detail of a tool call (read path, bash command, grep pattern), or
 --- nil when the tool has nothing worth a row.
 ---
---- Prefers the renderer's own `inline_text` — the same string the classic inline
---- row shows — so the quiet renderer never invents a second vocabulary for a
---- tool. The key fallback covers block tools, which have no inline text. For
---- `edit` / `write`, the path is shortened relative to `base` like the ledger.
+--- Priority: the `edit`/`write` path special case, then the renderer's
+--- buffer-free `row_detail` (core parameters, RPC name untouched), then its
+--- `inline_text` — the same string the classic inline row shows — so the quiet
+--- renderer never invents a second vocabulary for a tool. Fixed/arrays keys
+--- cover tools with neither hook.
 ---@param tool_name string
 ---@param tool_input? table tool call arguments
 ---@param base? string session cwd used to shorten edit/write paths
@@ -3050,19 +3427,19 @@ function M.tool_row_detail(tool_name, tool_input, base)
         end
     end
     local renderer = M.get_renderer(tool_name)
+    if renderer and type(renderer.row_detail) == "function" then
+        local ok, detail = pcall(renderer.row_detail, tool_input, base)
+        if ok and type(detail) == "string" and vim.trim(detail) ~= "" then
+            return M.flatten_line(detail)
+        end
+    end
     if type(renderer.inline_text) == "function" then
         local ok, detail = pcall(renderer.inline_text, nil, tool_input)
         if ok and type(detail) == "string" and vim.trim(detail) ~= "" then
             return M.flatten_line(detail)
         end
     end
-    for _, key in ipairs({ "path", "file_path", "command", "cmd", "pattern", "query", "url" }) do
-        local value = tool_input[key]
-        if type(value) == "string" and vim.trim(value) ~= "" then
-            return M.flatten_line(value)
-        end
-    end
-    return nil
+    return fallback_row_detail(tool_input)
 end
 
 return M
