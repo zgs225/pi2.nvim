@@ -496,8 +496,9 @@ describe("stop_task / list_tasks renderer", function()
         assert.is_true(#rows_with(buf, "make test · c0ffee1 · done · 3.0s") == 1, lines)
         -- The id leads the extension's own text; the row must not.
         assert.is_false(lines:find("[running, stdin open]", 1, true) ~= nil, lines)
-        -- The input line is still the flag, not the rows.
-        assert.is_true(#rows_with(buf, "including finished tasks") == 1, lines)
+        -- The include_finished flag no longer spends an input row; finished
+        -- tasks are visible from their own state rows.
+        assert.is_true(#rows_with(buf, "including finished tasks") == 0, lines)
         delete(h)
     end)
 

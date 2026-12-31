@@ -66,8 +66,10 @@ describe("ask renderer", function()
         })
         local header = vim.split(text, "\n", { plain = true })[1]
         assert.matches(icon .. " ask", header)
-        -- The count still renders, on the block's first body row.
-        assert.matches("ask · 1 question", text)
+        -- Answered asks never render the `ask · N questions` count row; the
+        -- question branch rows are the body.
+        assert.not_matches("ask · ", text)
+        assert.matches("Postgres", text)
     end)
 
     it("renders a cancelled ask as one cancelled row", function()
@@ -95,9 +97,9 @@ describe("ask renderer", function()
                 },
             },
         })
-        -- The header counts the questions...
-        assert.matches("ask · 2 questions", text)
-        -- ...and each answered question carries the answer the user gave.
+        -- No count row when answers exist; each answered question carries
+        -- the answer the user gave.
+        assert.not_matches("ask · ", text)
         assert.matches("Database", text)
         assert.matches("Postgres", text)
         assert.matches("Data dir", text)
@@ -121,7 +123,7 @@ describe("ask renderer", function()
                 },
             },
         })
-        assert.matches("ask · 2 questions", text)
+        assert.not_matches("ask · ", text)
         assert.matches("SQLite", text)
         assert.matches("Data dir · Unanswered", text)
         -- Only the unanswered one is marked.
@@ -154,7 +156,7 @@ describe("ask renderer", function()
         assert.not_matches("ask · ", text)
     end)
 
-    it("renders only the header when details carries no answers", function()
+    it("renders only the header when details carries no answers (count-row fallback)", function()
         local text = render(1206, {}, {
             content = { { type = "text", text = "answered 0/1" } },
             details = { v = 1, questions = { { id = "q1", header = "Database" } }, answers = {} },
@@ -162,5 +164,23 @@ describe("ask renderer", function()
         assert.matches("ask · 1 question", text)
         assert.not_matches("Unanswered", text)
         assert.not_matches("Database", text)
+    end)
+
+    it("localizes the free-text marker in zh and keeps en wording", function()
+        local function free_text_answer(lang)
+            return render(1209, {}, {
+                content = { { type = "text", text = "answered 1/1" } },
+                details = {
+                    v = 1,
+                    questions = { { id = "q1", header = "Data dir", question = "Where?" } },
+                    answers = { { id = "q1", answered = true, custom = "pgdata" } },
+                },
+            }, nil, lang)
+        end
+        local zh = free_text_answer("zh")
+        assert.matches("%(手写%) pgdata", zh)
+        assert.not_matches("%(wrote%)", zh)
+        local en = free_text_answer("en")
+        assert.matches("%(wrote%) pgdata", en)
     end)
 end)

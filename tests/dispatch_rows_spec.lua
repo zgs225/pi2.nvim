@@ -304,11 +304,25 @@ describe("dispatch_inline_status", function()
         Config.setup({ title = { lang = "zh" } })
     end)
 
-    it("counters only when the single item came back cleanly", function()
+    it("drops the 1/1 counter for a single clean item (zh)", function()
         assert.are.equal(
-            "1/1 已完成",
+            "已完成",
             SubToolUi.dispatch_inline_status({ status = "completed", summary = { done = 1, total = 1 } })
         )
+    end)
+
+    it("drops the 1/1 counter for a single item (en)", function()
+        Config.setup({ title = { lang = "en" } })
+        local completed = SubToolUi.dispatch_inline_status({ status = "completed", summary = { done = 1, total = 1 } })
+        assert.are.equal("completed", completed)
+        assert.is_false(completed:find("1/1", 1, true) ~= nil, completed)
+        local failed = SubToolUi.dispatch_inline_status({
+            status = "failed",
+            summary = { done = 1, total = 1 },
+            items = { { status = "failed", error = "tests: 3 failures" } },
+        })
+        assert.are.equal("failed — tests: 3 failures", failed)
+        assert.is_false(failed:find("1/1", 1, true) ~= nil, failed)
     end)
 
     it("appends the item's error, flattened and capped, when it failed", function()
@@ -317,14 +331,14 @@ describe("dispatch_inline_status", function()
             summary = { done = 1, total = 1 },
             items = { { status = "failed", error = "tests: 3 failures\nin history_spec" } },
         }
-        assert.are.equal("1/1 失败 — tests: 3 failures in history_spec", SubToolUi.dispatch_inline_status(details))
+        assert.are.equal("失败 — tests: 3 failures in history_spec", SubToolUi.dispatch_inline_status(details))
 
         local long = {
             status = "failed",
             summary = { done = 1, total = 1 },
             items = { { status = "failed", error = string.rep("e", 120) } },
         }
-        assert.are.equal("1/1 失败 — " .. string.rep("e", 80) .. "…", SubToolUi.dispatch_inline_status(long))
+        assert.are.equal("失败 — " .. string.rep("e", 80) .. "…", SubToolUi.dispatch_inline_status(long))
     end)
 
     it("cuts an excerpt on characters, never inside a UTF-8 sequence", function()
@@ -334,7 +348,7 @@ describe("dispatch_inline_status", function()
             items = { { status = "failed", error = string.rep("错误", 50) } },
         }
         local text = SubToolUi.dispatch_inline_status(details)
-        assert.are.equal("1/1 失败 — " .. string.rep("错误", 40) .. "…", text)
+        assert.are.equal("失败 — " .. string.rep("错误", 40) .. "…", text)
     end)
 
     it("surfaces a tool-level rejection, which never arrives as isError", function()

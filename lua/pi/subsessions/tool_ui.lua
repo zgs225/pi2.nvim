@@ -590,6 +590,29 @@ function M.result_details(result)
     return nil
 end
 
+---@param status string?
+---@param lang "zh"|"en"
+---@return string
+local function status_word(status, lang)
+    if status == "completed" or status == "partial" or status == "failed" or status == "cancelled" then
+        if lang == "zh" then
+            ---@type table<string, string>
+            local zh_words = {
+                completed = "已完成",
+                partial = "部分失败",
+                failed = "失败",
+                cancelled = "已取消",
+            }
+            return zh_words[status] or status
+        end
+        return status
+    end
+    if lang == "zh" then
+        return "进行中"
+    end
+    return "running"
+end
+
 ---@param details? table
 ---@return string?
 function M.batch_status_text(details)
@@ -602,23 +625,7 @@ function M.batch_status_text(details)
     if type(summary) == "table" and type(summary.total) == "number" and summary.total > 0 then
         local done = summary.done or 0
         local total = summary.total
-        if status == "completed" or status == "partial" or status == "failed" or status == "cancelled" then
-            if lang == "zh" then
-                ---@type table<string, string>
-                local zh_words = {
-                    completed = "已完成",
-                    partial = "部分失败",
-                    failed = "失败",
-                    cancelled = "已取消",
-                }
-                return ("%d/%d %s"):format(done, total, zh_words[status] or status)
-            end
-            return ("%d/%d %s"):format(done, total, status)
-        end
-        if lang == "zh" then
-            return ("%d/%d 进行中"):format(done, total)
-        end
-        return ("%d/%d running"):format(done, total)
+        return ("%d/%d %s"):format(done, total, status_word(status, lang))
     end
     if type(status) == "string" and status ~= "" then
         return status
@@ -714,15 +721,19 @@ function M.batch_outcome_text(details)
     return base .. " · " .. join_labels(marks)
 end
 
---- Status extra of the **inline** dispatch row: the batch counters plus, since
+--- Status extra of the **inline** dispatch row: the status word plus, since
 --- there is exactly one item, the reason it did not come back cleanly.
 ---
---- An inline row has no body, so the counter alone (`1/1 失败`) would hide the
+--- An inline row has no body, so the status word alone (`失败`) would hide the
 --- only thing worth reading — the error the block used to append after the row as
 --- `— <excerpt>`. A tool-level rejection (a malformed item, an unknown target)
 --- arrives as a *normal* result carrying `details.error`, never as `isError`, so
 --- it is surfaced here as well: the row is otherwise completely silent about why
 --- nothing ran.
+---
+--- A single item is always `1/1`, so the counter carries no information and is
+--- dropped (`completed` / `已完成`, `失败 — <excerpt>`); without a `total = 1`
+--- summary the row falls back to `batch_status_text` (with its counter).
 ---@param details? table
 ---@return string?
 function M.dispatch_inline_status(details)
@@ -732,7 +743,13 @@ function M.dispatch_inline_status(details)
     if type(details.error) == "string" and details.error ~= "" then
         return "! " .. M.excerpt(details.error)
     end
-    local base = M.batch_status_text(details)
+    local summary = details.summary
+    local base
+    if type(summary) == "table" and summary.total == 1 then
+        base = status_word(details.status, M.resolve_lang())
+    else
+        base = M.batch_status_text(details)
+    end
     local items = details.items
     if type(items) ~= "table" then
         return base

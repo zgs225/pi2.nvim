@@ -1509,7 +1509,7 @@ Built-in thresholds:
 | `bash` | 1 | 1 | Shows first line of command + first line of output when collapsed |
 | `wait_task` | 1 | 6 | Background-task wait — the task's command, its id and the attach window are the input; the waited task's output is the body, which is the only place a backgrounded command's output reaches the chat |
 | `stop_task` | 1 | 6 | Background-task stop — the task's command, its id and the SIGTERM grace window; the result body leads with what the process was signalled with, then its output |
-| `list_tasks` | 1 | 12 | Background-task list — the `include_finished` flag as input; one body row per task, named the way `wait_task` names one (`command · id · state · elapsed`), not the extension's id-first text |
+| `list_tasks` | 1 | 12 | Background-task list — one body row per task (`command · id · state · elapsed`), named the way `wait_task` names one; each row's own state already says whether a finished task is included, and the rows are not the extension's id-first text |
 | `task_input` | 2 | 6 | Background-task stdin — the task it targets (command · id) and the line written to it are the input; the task's answer is the body |
 | `read` | — | — | Always inline |
 | `edit` | — | — | Always expanded (`always_expanded`) — the rendered diff is the content, so it is never collapsed or width-elided |
@@ -1521,7 +1521,7 @@ Built-in thresholds:
 | `web_search` | 1 | 1 | [pi-web-access](https://github.com/nicobailon/pi-web-access) — the `query`, or up to three `queries` joined with ` · ` (longer lists truncate as `…(+N)`) |
 | `fetch_content` | 1 | 1 | pi-web-access — the `url`, or each entry of `urls` on its own line |
 | `source_check` | 1 | 1 | pi-web-access — the `claim` being checked |
-| `get_search_content` | 1 | 1 | pi-web-access — `responseId` plus whichever selector is present (`query` / `queryIndex` / `url` / `urlIndex`) |
+| `get_search_content` | 1 | 1 | pi-web-access — a readable selector wins: `query` replaces `queryIndex`, `url` replaces `urlIndex`, and either hides `responseId`; only with neither `query` nor `url` does the input show `responseId` plus the index selectors (`responseId · urlIndex 1`) |
 | `dispatch_subagents` | unlimited | unlimited | Sub-agent fan-out — the body is one status line per item (`  ├─ ✓ name`, `  └─ ✗ name — error`; see [Extensions → Bundled sub-agent extension](extensions.md#bundled-sub-agent-extension-extensionssubagentts)), so the block never auto-collapses (only window-width overflow truncates) |
 | `list_subagents` | — | — | Always inline |
 | `read_subagent` | — | — | Always inline |
@@ -1529,7 +1529,7 @@ Built-in thresholds:
 | `poll_subagents` | — | — | Always inline — the batch is named by its item labels (`auth-review, schema-fix, docs-sweep, +2`, from the persisted batch record) rather than its id, and the header status adds the failed/cancelled items (`5/5 partial · ✗ schema-fix, ✗ docs-sweep`) |
 | `wait_subagents` | — | — | Always inline — same row as `poll_subagents`, plus the wait window when one was passed (`… (timeout 300s)`) |
 | `stop_subagents` | — | — | Always inline |
-| `todo_write` | — | unlimited | Session todo checklist — no input line; the full ✓/◐/○ checklist (progress header plus one row per item) is always rendered (`always_expanded`, no fold to toggle, no window-width elision either). See [Todo list](#todo-list) |
+| `todo_write` | — | unlimited | Session todo checklist — no input line; the full ✓/◐/○ checklist (one row per item; the progress count rides the block header) is always rendered (`always_expanded`, no fold to toggle, no window-width elision either). See [Todo list](#todo-list) |
 | (unknown) | 1 | 1 | Default renderer picks the first string argument as summary |
 
 ### Status resolution
@@ -1587,17 +1587,16 @@ The agent is kept aware of an unfinished list across turns: a byte-constant disc
 
 ### Chat rendering
 
-Each `todo_write` call renders as a [tool block](#tool-blocks) with a checklist icon and a localized label (`todo·write`, zh locale `待办·写` — resolved from `title.lang` / your UI locale like the sub-agent labels). The body is the checklist itself:
+Each `todo_write` call renders as a [tool block](#tool-blocks) with a checklist icon and a localized label (`todo·write`, zh locale `待办·写` — resolved from `title.lang` / your UI locale like the sub-agent labels). The progress count (`2/5 completed` / `2/5 已完成`) rides the block header as inline status virtual text; the body is the checklist itself:
 
 ```
-▾ todo·write
-  2/5 completed
+▾ todo·write  2/5 completed
   ✓ Fix the failing spec
   ◐ Run the test suite
   ○ Update the changelog
 ```
 
-`✓` marks completed items, `◐` the single in-progress item (shown as its `activeForm` when provided, else its content), and `○` pending items; the first line is the progress count (`2/5 completed` / `2/5 已完成`). The block never folds — no collapsed state, no `…N lines` elision summary, nothing for `<Tab>` to toggle (see [Auto-collapse and `<Tab>`](#auto-collapse-and-tab)) — so the progress header plus every item is rendered however long the list gets, and an over-long row soft-wraps because the history window has `wrap = true`. `todo.max_items` caps only what the extension accepts when the model submits a list, never what the block shows. Validation errors and empty-list writes fall back to the extension's fixed reply text (e.g. `Todo list cleared`) instead of the checklist.
+`✓` marks completed items, `◐` the single in-progress item (shown as its `activeForm` when provided, else its content), and `○` pending items. The block never folds — no collapsed state, no `…N lines` elision summary, nothing for `<Tab>` to toggle (see [Auto-collapse and `<Tab>`](#auto-collapse-and-tab)) — so every item is rendered however long the list gets, and an over-long row soft-wraps because the history window has `wrap = true`. `todo.max_items` caps only what the extension accepts when the model submits a list, never what the block shows. Validation errors and empty-list writes fall back to the extension's fixed reply text (e.g. `Todo list cleared`) instead of the checklist. The `:PiTodo` panel and the sub-session viewer still show the progress row in their own rendering (see below).
 
 ### The `:PiTodo` panel
 

@@ -1477,27 +1477,31 @@ local function fetch_content_row_detail(args)
 end
 
 --- `get_search_content` core line: the parts `on_start` joins with " · ".
+--- A present query/url replaces its index (and the responseId handle); the
+--- responseId only surfaces when neither a query nor a url is given.
 ---@param args table?
 ---@return string?
 local function search_content_row_detail(args)
     if type(args) ~= "table" then
         return nil
     end
+    local query = M.optional_arg(args.query)
+    local url = M.optional_arg(args.url)
     local parts = {} ---@type string[]
-    for _, key in ipairs({ "responseId", "query" }) do
-        local value = M.optional_arg(args[key])
-        if value then
-            parts[#parts + 1] = value
+    if not query and not url then
+        local response_id = M.optional_arg(args.responseId)
+        if response_id then
+            parts[#parts + 1] = response_id
         end
     end
-    if type(args.queryIndex) == "number" then
+    if query then
+        parts[#parts + 1] = query
+    elseif type(args.queryIndex) == "number" then
         parts[#parts + 1] = "queryIndex " .. args.queryIndex
     end
-    local url = M.optional_arg(args.url)
     if url then
         parts[#parts + 1] = url
-    end
-    if type(args.urlIndex) == "number" then
+    elseif type(args.urlIndex) == "number" then
         parts[#parts + 1] = "urlIndex " .. args.urlIndex
     end
     if #parts == 0 then
@@ -1702,10 +1706,10 @@ local function render_ask_block(history, args, result, is_error, insert_at)
     end
     local questions = type(details.questions) == "table" and details.questions or {}
     local answers = type(details.answers) == "table" and details.answers or {}
-    insert_at = render_body_line(history, AskStrings.questions_header(#questions), "PiAskHeader", insert_at)
-    if #answers == 0 then
-        -- No answer records at all: the header count is all this block knows.
-        return insert_at
+    if #questions == 0 or #answers == 0 then
+        -- No question branch rows will render: the header count is this
+        -- block's only content.
+        return render_body_line(history, AskStrings.questions_header(#questions), "PiAskHeader", insert_at)
     end
     ---@type table<string, table>
     local by_id = {}
@@ -1915,11 +1919,6 @@ local renderers = {
     list_tasks = {
         input_visible = 1,
         output_visible = 12,
-        on_start = function(history, args)
-            if args and args.include_finished == true then
-                render_body_line(history, "including finished tasks")
-            end
-        end,
         on_end = function(history, _, result, is_error, insert_at)
             local rows = not is_error and list_tasks_rows(result)
             if rows then
@@ -2275,28 +2274,9 @@ local renderers = {
         output_visible = 1,
         row_detail = search_content_row_detail,
         on_start = function(history, args)
-            if not args then
-                return
-            end
-            local parts = {}
-            for _, key in ipairs({ "responseId", "query" }) do
-                local value = M.optional_arg(args[key])
-                if value then
-                    parts[#parts + 1] = value
-                end
-            end
-            if type(args.queryIndex) == "number" then
-                parts[#parts + 1] = "queryIndex " .. args.queryIndex
-            end
-            local url = M.optional_arg(args.url)
-            if url then
-                parts[#parts + 1] = url
-            end
-            if type(args.urlIndex) == "number" then
-                parts[#parts + 1] = "urlIndex " .. args.urlIndex
-            end
-            if #parts > 0 then
-                render_body_line(history, table.concat(parts, " · "))
+            local detail = search_content_row_detail(args)
+            if detail then
+                render_body_line(history, detail)
             end
         end,
         on_end = render_result_output,
@@ -2592,6 +2572,17 @@ local renderers = {
         display_name = function()
             return TodoToolUi.display_name("todo_write")
         end,
+        inline_status = function(result, is_error)
+            if is_error then
+                return nil
+            end
+            local details = TodoToolUi.result_details(result)
+            local raw_details = type(result) == "table" and result.details or nil
+            if type(details) ~= "table" or (type(raw_details) == "table" and raw_details.error ~= nil) then
+                return nil
+            end
+            return TodoToolUi.progress_text(details)
+        end,
         on_end = function(history, _, result, is_error, insert_at)
             local details = TodoToolUi.result_details(result)
             -- Validation rejections return a normal result (never isError) with
@@ -2607,7 +2598,7 @@ local renderers = {
             end
             -- No max_items here: the chat block shows the entire list (the
             -- sub-session viewer still truncates via format_lines' option).
-            local lines = TodoToolUi.format_lines(details)
+            local lines = TodoToolUi.format_lines(details, { include_progress = false })
             for _, line in ipairs(lines) do
                 insert_at = render_body_line(history, line, nil, insert_at)
             end
