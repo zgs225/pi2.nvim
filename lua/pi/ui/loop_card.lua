@@ -411,6 +411,43 @@ end
 -- Public API
 -- ---------------------------------------------------------------------------
 
+--- Whether the latest-result round (`current_round`, else `latest_round`)
+--- is already covered by the expanded round list: it appears among the
+--- first `max_rounds` table entries of `view.rounds` (the same window
+--- `round_rows` renders). Matched by object identity, with an
+--- iteration+status fallback for a copied round descriptor.
+---@param view table
+---@param max_rounds integer
+---@return boolean
+local function result_round_is_visible(view, max_rounds)
+    local target = view.current_round or view.latest_round
+    if type(target) ~= "table" then
+        return false
+    end
+    local rounds = type(view.rounds) == "table" and view.rounds or {}
+    local target_iteration = int_or(target.iteration, 0)
+    local shown = 0
+    for _, candidate in ipairs(rounds) do
+        if type(candidate) == "table" then
+            if shown >= max_rounds then
+                break
+            end
+            shown = shown + 1
+            if candidate == target then
+                return true
+            end
+            if
+                target_iteration > 0
+                and int_or(candidate.iteration, 0) == target_iteration
+                and candidate.status == target.status
+            then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 --- True when a stopped loop's latest ledger round has no settled outcome: the
 --- round keeps running in the background and settles later.
 ---@param view table
@@ -448,10 +485,24 @@ function M.render(view, opts)
     if background then
         push_simple(rows, "  ⚠ stopped — round continues in background", M.HL.warn)
     else
-        local result = result_rows(view, now, width)
-        if result then
-            for _, row in ipairs(result) do
-                rows[#rows + 1] = row
+        -- Skip the standalone result row when it would only repeat other
+        -- card content:
+        --   * expanded + result round already in the round list below; or
+        --   * active running round: the header already shows "running
+        --     <elapsed>" (running carries no detail), so `↻ running …`
+        --     would duplicate it. A non-active running round keeps its
+        --     row, since the header does not show running then.
+        local result_round = view.current_round or view.latest_round
+        local covered = expanded and result_round_is_visible(view, max_rounds)
+        local running_covered = view.is_active == true
+            and type(result_round) == "table"
+            and result_round.status == "running"
+        if not covered and not running_covered then
+            local result = result_rows(view, now, width)
+            if result then
+                for _, row in ipairs(result) do
+                    rows[#rows + 1] = row
+                end
             end
         end
     end

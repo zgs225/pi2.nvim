@@ -242,16 +242,17 @@ first.  · 12s · 58 tok/s
   rather than separate runs:
 
   ```
-  ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+  ▸ 2 bash, edit · 1 thought · 4s · 1 failed
      󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
     󰏫 edit  src/auth.ts  +4 -2
   ```
 
-  Fold glyph in `PiToolBorder`, then the run's parts in `PiToolHeader`: `N steps`
-  (thinking blocks + tool calls), the tool breakdown in
-  first-appearance order with repeats counted (`2 reads, grep`), the thought count
-  (`1 thought` / `2 thoughts`), the run's own wall time (`320ms` / `1.2s`) and
-  `N failed`. A live run measures monotonic wall time from its first member's start
+  Fold glyph in `PiToolBorder`, then the run's parts in `PiToolHeader`: the tool
+  breakdown in first-appearance order with repeats counted (`2 reads, grep`), the
+  thought count (`1 thought` / `2 thoughts`), the run's own wall time (`320ms` /
+  `1.2s`) and `N failed`; `N steps` (thinking blocks + tool calls) appears only as
+  a fallback when both breakdown and thought count are empty. A live run measures
+  monotonic wall time from its first member's start
   to its last tool's end; a replayed run derives the same span from the session's
   recorded timestamps (assistant message start → last finished tool or assistant
   message end) rather than the replay clock. A run with no recorded timing — a
@@ -476,14 +477,13 @@ busy indicator floating over the conversation.
 ### 7.1 Compaction
 
 ```
-────── 󰏗 compacted · 142k → 38k · threshold · 2.4s ──────
+▸ 󰏗 compacted · 142k → 38k · threshold · 2.4s
 ```
 
-Centred and dash-delimited in `PiCompactionText` (Comment.fg, italic) — the only
-centred element in the history, because it is an event between messages rather
-than a message. `<Tab>` expands the summary; metadata rows are
-`PiCompactionMeta` (dim italic), failure rows `PiCompactionWarn`. A collapsed
-block still shows its hint (`PiCompactionHint`).
+Left-aligned in `PiCompactionText` (Comment.fg, italic) with the block fold glyph
+(`▸` collapsed, `▾` expanded) — an event between messages rather than a message.
+`<Tab>` expands the summary; metadata rows are `PiCompactionMeta` (dim italic),
+failure rows `PiCompactionWarn`.
 
 ### 7.2 Errors: the one rail
 

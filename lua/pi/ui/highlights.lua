@@ -88,7 +88,7 @@ local function set_defaults()
     )
     vim.api.nvim_set_hl(0, "PiCompactionText", { default = true, fg = comment.fg, italic = true, nocombine = true })
     vim.api.nvim_set_hl(0, "PiCompactionHint", { default = true, fg = comment.fg, italic = true, nocombine = true })
-    -- Metadata rows of an expanded compaction block (kept-from id, files, usage):
+    -- Metadata rows of an expanded compaction block (files, usage):
     -- de-emphasised like the hint, because they annotate the summary rather than
     -- belong to the conversation.
     vim.api.nvim_set_hl(0, "PiCompactionMeta", { default = true, fg = comment.fg, italic = true, nocombine = true })

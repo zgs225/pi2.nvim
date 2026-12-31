@@ -72,9 +72,14 @@ end
 local function header_rows(h, tool_name)
     local open_prefix = Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
     local close_prefix = Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name)
+    local indent_prefix = Tools.GLYPHS.INDENT .. Tools.get_tool_icon(tool_name)
     local out = {}
     for i, line in ipairs(lines_of(h)) do
-        if vim.startswith(line, open_prefix) or vim.startswith(line, close_prefix) then
+        if
+            vim.startswith(line, open_prefix)
+            or vim.startswith(line, close_prefix)
+            or vim.startswith(line, indent_prefix)
+        then
             out[#out + 1] = i - 1
         end
     end
@@ -862,72 +867,148 @@ describe("grouped pinned-row width fitter", function()
         end
     end)
 
-    it("shows the stripped failure reason in an expanded grouped member's footer across member toggles", function()
-        local FAIL = Config.options.labels.tool_failure
-        local width = 60
-        local long_reason = "error: " .. string.rep("footer reason detail ", 12) .. "tail-marker"
-        local output = table.concat({ "banner one", "banner two", long_reason, "banner four" }, "\n")
-        local h = new_history(TAB + 60)
-        local win = open_window(h, width)
-        start_run(h)
-        add_failed_bash(h, "footer", "cmd", output)
+    it(
+        "degrades the expanded grouped member footer to classic status when the body already shows the reason",
+        function()
+            local FAIL = Config.options.labels.tool_failure
+            local width = 60
+            local long_reason = "error: " .. string.rep("footer reason detail ", 12) .. "tail-marker"
+            local output = table.concat({ "banner one", "banner two", long_reason, "banner four" }, "\n")
+            local h = new_history(TAB + 60)
+            local win = open_window(h, width)
+            start_run(h)
+            add_failed_bash(h, "footer", "cmd", output)
 
-        local run = h._runs[1]
-        local summary_row = h:_run_summary_row(run)
-        vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
-        assert.is_true(h:toggle_run_block(), "run expands")
-        assert.is_true(run.expanded and not run.hidden, "run visible")
+            local run = h._runs[1]
+            local summary_row = h:_run_summary_row(run)
+            vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
+            assert.is_true(h:toggle_run_block(), "run expands")
+            assert.is_true(run.expanded and not run.hidden, "run visible")
 
-        local function footer_row()
-            local rows = rows_with(h, FAIL)
-            assert.are.equal(1, #rows, "exactly one failure footer")
-            return rows[1]
-        end
-        local function assert_footer()
-            local row = footer_row()
-            local line = line_at(h, row)
-            assert_fits(line, width, "expanded failure footer")
-            assert.is_true(vim.startswith(line, INDENT .. FAIL .. " "), "footer is `  <label> <reason>`")
-            assert.are_not.equal(INDENT .. FAIL .. " error", line, "footer is not the generic status-only line")
-            assert.is_nil(line:find("✗", 1, true), "footer reason has no duplicate mark")
-            assert.is_truthy(line:find("error: footer reason", 1, true), "footer carries the reason head")
-            assert.is_nil(line:find("……", 1, true), "footer has no double ellipsis")
-            local marks = marks_on(h, row)
-            local start = #INDENT
-            local label_end = start + #FAIL
-            local reason_start = label_end + 1
-            assert.is_true(covered_by(marks, start, label_end, "PiToolError"), "footer glyph PiToolError")
-            assert.is_true(covered_by(marks, reason_start, #line, "PiToolCall"), "footer reason PiToolCall")
-            local bg = false
-            for _, mark in ipairs(marks) do
-                if mark.line_hl == "PiToolBody" then
-                    bg = true
-                    break
-                end
+            local function footer_row()
+                local rows = rows_with(h, FAIL)
+                assert.are.equal(1, #rows, "exactly one failure footer")
+                return rows[1]
             end
-            assert.is_true(bg, "footer line background PiToolBody")
-            return line
+            local function assert_footer()
+                local row = footer_row()
+                local line = line_at(h, row)
+                assert_fits(line, width, "expanded failure footer")
+                -- R7: the body (bash output) already contains the stripped reason,
+                -- so the footer degrades to the classic whole-row status line.
+                assert.are.equal(INDENT .. FAIL .. " error", line, "footer degraded to classic status line")
+                assert.are.equal(
+                    INDENT .. FAIL .. " error",
+                    line,
+                    "footer is the status-only line when body shows reason"
+                )
+                local marks = marks_on(h, row)
+                assert.is_true(covered_by(marks, 0, #line, "PiToolError"), "degraded footer whole row PiToolError")
+                for _, mark in ipairs(marks) do
+                    assert.are_not.equal("PiToolCall", mark.hl, "degraded footer has no overlapping PiToolCall span")
+                end
+                local bg = false
+                for _, mark in ipairs(marks) do
+                    if mark.line_hl == "PiToolBody" then
+                        bg = true
+                        break
+                    end
+                end
+                assert.is_true(bg, "footer line background PiToolBody")
+                -- footer does not repeat the reason; the reason survives only in
+                -- the member body (visible after member expand, checked by caller)
+                assert.is_nil(line:find("footer reason detail", 1, true), "degraded footer does not repeat the reason")
+                return line
+            end
+
+            local before = assert_footer()
+
+            -- The bash member auto-collapses inside the expanded run; toggling it
+            -- keeps the footer's segmented spans intact.
+            local block = h._tool_blocks["footer"]
+            assert.is_truthy(block, "bash block materialized")
+            assert.is_truthy(block.collapsed_inner_lines, "bash member auto-collapsed in the expanded run")
+            local header = header_rows(h, "bash")[1]
+            assert.is_truthy(header, "bash header present")
+            vim.api.nvim_win_set_cursor(win, { header + 1, 0 })
+            assert.is_true(h:toggle_tool_block(), "member bash block expands")
+            assert.is_true(block.expanded, "bash block expanded")
+            assert.are.equal(before, assert_footer(), "footer text unchanged after member expand")
+
+            local header_again = header_rows(h, "bash")[1]
+            vim.api.nvim_win_set_cursor(win, { header_again + 1, 0 })
+            assert.is_true(h:toggle_tool_block(), "member bash block collapses")
+            assert.is_false(block.expanded, "bash block collapsed")
+            assert.are.equal(before, assert_footer(), "footer text unchanged after member collapse")
         end
+    )
 
-        local before = assert_footer()
+    it(
+        "keeps the reason footer when the expanded body does not contain the reason (edit rejected, diff body)",
+        function()
+            local FAIL = Config.options.labels.tool_failure
+            local h = new_history(TAB + 63)
+            local win = open_window(h, 80)
+            start_run(h)
+            -- edit fails with a reason that is NOT in its rendered body (the body
+            -- is the diff): footer must keep carrying the reason (R7 keep path).
+            add_edit(h, "e-rejected", "src/x.ts", "old line", "new line", "✗ oldText not found in src/x.ts")
+            local run = h._runs[1]
+            local summary_row = h:_run_summary_row(run)
+            vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
+            assert.is_true(h:toggle_run_block(), "run expands")
+            local footer_rows = rows_with(h, FAIL)
+            assert.are.equal(1, #footer_rows, "exactly one failure footer")
+            local line = line_at(h, footer_rows[1])
+            assert.is_truthy(
+                line:find("oldText not found", 1, true),
+                "footer carries the reason when body lacks it: " .. line
+            )
+            assert.are_not.equal(INDENT .. FAIL .. " error", line, "footer is not degraded when body lacks the reason")
+            local marks = marks_on(h, footer_rows[1])
+            local label_end = #INDENT + #FAIL
+            assert.is_true(covered_by(marks, #INDENT, label_end, "PiToolError"), "footer glyph PiToolError")
+            assert.is_true(covered_by(marks, label_end + 1, #line, "PiToolCall"), "footer reason PiToolCall")
+        end
+    )
 
-        -- The bash member auto-collapses inside the expanded run; toggling it
-        -- keeps the footer's segmented spans intact.
-        local block = h._tool_blocks["footer"]
-        assert.is_truthy(block, "bash block materialized")
-        assert.is_truthy(block.collapsed_inner_lines, "bash member auto-collapsed in the expanded run")
-        local header = header_rows(h, "bash")[1]
-        assert.is_truthy(header, "bash header present")
-        vim.api.nvim_win_set_cursor(win, { header + 1, 0 })
-        assert.is_true(h:toggle_tool_block(), "member bash block expands")
-        assert.is_true(block.expanded, "bash block expanded")
-        assert.are.equal(before, assert_footer(), "footer text unchanged after member expand")
-
-        local header_again = header_rows(h, "bash")[1]
-        vim.api.nvim_win_set_cursor(win, { header_again + 1, 0 })
-        assert.is_true(h:toggle_tool_block(), "member bash block collapses")
-        assert.is_false(block.expanded, "bash block collapsed")
-        assert.are.equal(before, assert_footer(), "footer text unchanged after member collapse")
+    it("keeps the reason footer for an empty-body grouped failure", function()
+        local FAIL = Config.options.labels.tool_failure
+        local h = new_history(TAB + 64)
+        local win = open_window(h, 80)
+        start_run(h)
+        add_failed_bash(h, "empty-body", "cmd", "error: empty body reason")
+        -- Expand; bash body shows the output line, so this is the degrade path
+        -- unless output is empty. Use an empty-output failure instead:
+        h:clear()
+        local h2 = new_history(TAB + 65)
+        local win2 = open_window(h2, 80)
+        start_run(h2)
+        h2:on_tool_start("bash", "empty2", { command = "cmd" })
+        wait_for(function()
+            local b = h2._tool_blocks["empty2"]
+            return b ~= nil and b.run ~= nil
+        end, "empty2 started")
+        h2:on_tool_end("bash", "empty2", txt(""), true)
+        wait_for(function()
+            local b = h2._tool_blocks["empty2"]
+            return b ~= nil and b.finished == true
+        end, "empty2 finished")
+        pump(30)
+        local run2 = h2._runs[1]
+        local sr = h2:_run_summary_row(run2)
+        vim.api.nvim_win_set_cursor(win2, { sr + 1, 0 })
+        assert.is_true(h2:toggle_run_block(), "run expands (empty body)")
+        local rows = rows_with(h2, FAIL)
+        assert.are.equal(1, #rows, "one failure footer for empty-body failure")
+        local line = line_at(h2, rows[1])
+        -- Empty result -> reason falls back to status; footer must not degrade
+        -- to a duplicate reason row, it stays a single status footer.
+        assert.are.equal(
+            INDENT .. FAIL .. " error",
+            line,
+            "empty-body failure footer is the status line (fallback reason)"
+        )
     end)
 
     it("keeps the classic status footer for classic mode and breaker tools", function()

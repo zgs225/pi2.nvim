@@ -445,7 +445,11 @@ A collapsed card has a header row (`● <title> · <phase> · R<n>[/<m>]` or `�
 waiting/paused/failed/closed/unknown) and one result row for the latest round (glyph `↻` running,
 `✓` finished, `✗` failed, `⚠` aborted/interrupted, `·` unknown, plus duration and a truncated
 summary; a stopped fresh loop whose round is still running reads
-`⚠ stopped — round continues in background`). A footer line hints `▸ N rounds · <CR> expand`
+`⚠ stopped — round continues in background`). While the active round is running the header already
+shows `running <elapsed>`, so the duplicate `↻ running …` result row is omitted (header + footer
+only); a non-active running round keeps its row. Expanded, a result round already listed in the
+round rows is not repeated as a standalone result row (the result row returns when `max_rounds`
+truncation hides that round). A footer line hints `▸ N rounds · <CR> expand`
 when the ledger has rounds or `▾ <CR> collapse` when expanded, and adds `ledger truncated` when
 the ledger caps dropped data. Pressing `<CR>` on any row of a card toggles it in place: expanded
 lists one row per ledger round (newest first, capped at 20, then `… +N more rounds`). Long result
@@ -468,13 +472,12 @@ opening the [Loop Console](#loop-console-piloop-console) at that loop. See
   live one:
 
   ```
-  ▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+  ▸ 2 bash, edit · 1 thought · 4s · 1 failed
      󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
     󰏫 edit  src/auth.ts  +4 -2
   ```
 
-  The row reads the fold glyph then the parts that have something to say: `N steps`
-  (thinking blocks + tool calls), the tool breakdown in first-appearance order with repeats counted
+  The row reads the fold glyph then the parts that have something to say: the tool breakdown in first-appearance order with repeats counted
   (`2 reads, grep`), the thought count (`1 thought` / `2 thoughts`), the run's own wall time
   (`320ms` / `1.2s`) and `N failed`. Wall time is monotonic time from the first member's start to
   the last tool's end while live; on replay it is derived from the session's recorded timestamps
@@ -504,8 +507,11 @@ opening the [Loop Console](#loop-console-piloop-console) at that loop. See
   member blocks in emission order — thinking one-liners and tool blocks with their own thresholds
   — and collapses it again; `<Tab>` on a member row still toggles that member. A failed member's
   expanded block footer shows the same stripped reason as one width-fitted line
-  (`  <reason>`, or `  <status>` in classic mode and breaker tools), with the glyph in
-  `PiToolError`, reason in `PiToolCall` and line background in `PiToolBody`. Expanded member state
+  (`  <reason>`) only when the block body does not already show that reason; when the body
+  contains it (e.g. a failing `bash` whose output line is the reason) the footer degrades to the
+  classic whole-row status line (`  <status>`, also used in classic mode and breaker tools), with
+  the glyph (and degraded whole row) in `PiToolError`, reason in `PiToolCall` and line background
+  in `PiToolBody`. Expanded member state
   (live updates and member toggles) survives collapse → re-expand losslessly, and a late member
   end event never consumes or deletes prose/user content rendered after the sealed run. While a
   run is collapsed its member blocks are not rendered into the buffer (events update the run's
@@ -527,7 +533,7 @@ carries an animated spinner right after its fold glyph, and a **live activity ro
 below it, as virtual lines on it:
 
 ```
-▸ ⠋ 4 steps · 2 bash, find, dispatch_subagents
+▸ ⠋ 2 bash, find, dispatch_subagents
   󰆍 bash  git status --short --branch · 1.4s
   󰟶 thinking…
 ```
@@ -561,7 +567,7 @@ below it, as virtual lines on it:
 
 Sealing the run — the turn end, a following user message, prose/system/error/compaction content,
 abort, or a breaker tool — removes the activity row and the summary spinner and restores the static
-summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
+summary (`▸ 2 bash · 1 thought · 8.4s`) with the duration back in its usual place.
 Replayed/historical sessions never show it and their summary rows carry no thinking icon either;
 `assistant_render = "classic"` is unaffected. Reattaching a live view — switching to a sub-session
 view and back while a run is in flight — keeps the in-flight run live: the unfinished tail run is
@@ -587,7 +593,10 @@ toggle).
 
 A thinking block is a **single header line** with an inline preview of the content (truncated to the
 window), `labels.thinking` at its left. While the model streams the preview rolls; when it finishes
-it freezes to a head summary. `<Tab>` on the header expands the full text and collapses it again.
+it freezes to a head summary. A measured block under one second shows a bare `Thought` (no
+fabricated `0s`); `1..59s` shows `Thought for Ns` and a minute or more shows `Thought for Nm NNs`.
+Unmeasured (replayed) blocks also show a bare `Thought`. An empty (signature-only) thinking block
+in classic mode leaves no header row, blank spacing or block record at all. `<Tab>` on the header expands the full text and collapses it again.
 Visibility is `show_thinking` (`true`) and `:PiToggleThinking` toggles it for the current session —
 a view setting only, nothing changes on the engine side.
 
@@ -603,7 +612,9 @@ count without rendering a member block.
 ### Tool blocks
 
 Each tool call renders as a block: a header row with the tool's icon, name and input summary, a fold
-indicator (`▾` expanded, `▸` collapsed), then the indented input and output. A spinner animates on
+indicator (`▾` expanded, `▸` collapsed) for collapsible tools — `always_expanded` tools
+(`ask`/`edit`/`write`/`todo_write`) carry a plain two-space indent instead of a fold glyph, since
+`<Tab>` has nothing to toggle on them — then the indented input and output. A spinner animates on
 the header while the tool runs, and a finished call shows its duration (`Took 1.2s`) where the
 engine reports one.
 - **Concurrent calls**: pi's backend runs the tool calls of one assistant message in parallel by
@@ -660,9 +671,12 @@ time, from its first member to its last finished tool.
 ### Startup block
 
 At the top of every conversation π² renders a startup block: what the session has loaded, grouped
-as `[Skills]`, `[Prompts]` and `[Extensions]` with source paths. It is always in the buffer and
-starts **collapsed** (`expand_startup_details = false`), so the first screen is the conversation.
-`<Tab>` on it expands it, as does `:PiToggleStartupDetails`.
+as `[Skills]`, `[Prompts]` and `[Extensions]` with source paths. Collapsed it is a single row
+(`▸ Loaded resources: …`, `PiStartupDetail`); expanded it starts with `▾ Loaded resources:` followed
+by the sections. Before the data arrives only a `Loading resources…` row (`PiStartupHint`) shows, and
+a loaded session with no sections renders no startup block at all (there is nothing to toggle).
+It starts **collapsed** by default (`expand_startup_details = false`), so the first screen is the
+conversation. `<Tab>` on it expands it, as does `:PiToggleStartupDetails`.
 
 ## Markdown rendering
 

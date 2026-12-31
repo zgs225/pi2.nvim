@@ -204,7 +204,7 @@ describe("goal note spacing rhythm", function()
         pump(100)
         h:on_thinking_end()
         wait_for(function()
-            return find_row(h, "Thought for") ~= nil
+            return find_row(h, "Thought") ~= nil
         end, "thinking header frozen")
         local block = h._thinking_blocks[1]
         assert.is_not_nil(block)
@@ -214,7 +214,7 @@ describe("goal note spacing rhythm", function()
         assert.is_not_nil(find_row(h, "pondering"), "expanded body shows the thinking text")
         h:set_blocks_expanded(false)
         pump()
-        assert.is_not_nil(find_row(h, "Thought for"), "thinking header restored after collapse")
+        assert.is_not_nil(find_row(h, "Thought"), "thinking header restored after collapse")
         h:set_blocks_expanded(true)
         pump()
         assert.is_not_nil(find_row(h, "pondering"), "thinking body intact after re-expand")
@@ -237,7 +237,7 @@ describe("goal note spacing rhythm", function()
         pump()
         h:on_tool_start("bash", "g1", { command = "ls" })
         wait_for(function()
-            return find_row(h, "1 step") ~= nil
+            return find_row(h, "bash") ~= nil
         end, "grouped run summary")
 
         local lines = lines_of(h)
@@ -248,7 +248,7 @@ describe("goal note spacing rhythm", function()
         local first_content_row = note_row + 1
         assert.is_not_nil(lines[first_content_row])
         assert.is_truthy(
-            lines[first_content_row]:find("1 step", 1, true),
+            lines[first_content_row]:find("bash", 1, true),
             "grouped content row sits immediately below the note"
         )
         assert.are.equal("", lines[first_content_row + 1], "one trailing blank after the content block")

@@ -5,7 +5,7 @@
 -- sub-session view and back. A transcript captured mid-tool carries the
 -- assistant toolCall without a toolResult, so replay rendered it with
 -- `replay = true` and sealed the run at the turn boundary, leaving a static
--- `▸ 1 step · dispatch_subagents` (no spinner, no activity row, no duration)
+-- `▸ dispatch_subagents` (no spinner, no activity row, no duration)
 -- while the backend was still executing the call. Both live replay paths revive
 -- the unfinished tail run; historical/dormant replay must stay static.
 
@@ -376,7 +376,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         end, "the live dispatch activity row")
         local live_run = h._run
         assert.is_true(h:_run_is_live(live_run), "the live dispatch run animates")
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, line_at(h, h:_run_summary_row(live_run)))
+        assert.are.equal(FOLD .. DISPATCH, line_at(h, h:_run_summary_row(live_run)))
 
         -- Simulate the mid-tool replay + seal done by a live view rebuild.
         h:clear()
@@ -388,7 +388,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_true(run.sealed, "the replay flush seals the run before revive")
         assert.is_true(run.replay, "the replayed run is marked replay")
         local before_row = h:_run_summary_row(run)
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, line_at(h, before_row))
+        assert.are.equal(FOLD .. DISPATCH, line_at(h, before_row))
         assert.is_nil(run.live_lines)
         assert.is_nil(run.summary_spin)
         assert.is_false(any_virt_lines(h))
@@ -413,7 +413,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_true(run.elapsed_ms >= 1000, "elapsed continues from the recorded start, got " .. run.elapsed_ms)
 
         local row = h:_run_summary_row(run)
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, line_at(h, row), "summary keeps its live text")
+        assert.are.equal(FOLD .. DISPATCH, line_at(h, row), "summary keeps its live text")
         assert.is_false(has_duration(line_at(h, row)), "a live run omits the duration in its summary row")
         assert.are.equal(row, summary_spin_mark(h, run).row, "the spinner sits on the summary row")
         assert.are.equal(row, live_mark(h, run).row, "the activity row sits on the summary row")
@@ -461,7 +461,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_true(has_duration(sealed_text), "the sealed summary has a duration, got " .. sealed_text)
         assert.is_nil(sealed_text:find("0ms", 1, true), "the duration is not 0ms")
         assert.is_true(sealed_text:find(DISPATCH, 1, true) ~= nil)
-        assert.are.equal(1, #rows_with(h, "1 step · " .. DISPATCH), "exactly one summary row")
+        assert.are.equal(1, #rows_with(h, DISPATCH), "exactly one summary row")
     end)
 
     -- (b) Finished tool / idle turn must not revive.
@@ -491,7 +491,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_nil(run.summary_spin)
         assert.is_false(any_virt_lines(h))
         local text = line_at(h, h:_run_summary_row(run))
-        assert.is_truthy(text:find("1 step · bash", 1, true))
+        assert.is_truthy(text:find("▸ bash", 1, true))
         assert.is_true(has_duration(text), "historical replay keeps its recorded duration")
 
         -- An idle completed live turn does not revive either.
@@ -596,7 +596,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_false(any_virt_lines(h))
         assert.is_true(run.sealed, "the run stays sealed")
         assert.are.equal(nil, next(run.active_tools), "no live activity is rebuilt")
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, line_at(h, h:_run_summary_row(run)))
+        assert.are.equal(FOLD .. DISPATCH, line_at(h, h:_run_summary_row(run)))
     end)
 
     -- D2: the elapsed clock keeps the earlier span of finished members in the same run.
@@ -687,7 +687,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.are.equal(nil, next(run.active_tools or {}), "no live activity is rebuilt")
         local summary = line_at(h, h:_run_summary_row(run))
         assert.are.equal(h:_run_summary_text(run), summary, "the summary stays static")
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH .. " · aborted · 1 failed", summary)
+        assert.are.equal(FOLD .. DISPATCH .. " · aborted · 1 failed", summary)
         assert.is_false(has_duration(summary), "an aborted summary renders no duration")
 
         -- Later attempts never reopen it either.
@@ -726,7 +726,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_not_nil(summary_spin_mark(h, run))
         local summary = line_at(h, h:_run_summary_row(run))
         assert.are.equal(Tools.GLYPHS.FOLD_OPEN, summary:sub(1, #Tools.GLYPHS.FOLD_OPEN))
-        assert.is_truthy(summary:find("1 step · " .. DISPATCH, 1, true))
+        assert.is_truthy(summary:find(DISPATCH, 1, true))
         assert.is_false(has_duration(summary))
         local body = activity_body(h, run)
         local display_name, detail = expected_activity(DISPATCH, DISPATCH_INPUT)
@@ -814,7 +814,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_truthy(body:find(display_name, 1, true), "activity names dispatch: " .. body)
         assert.is_truthy(body:find(detail, 1, true), "activity shows the dispatch detail: " .. body)
         local text = line_at(h, h:_run_summary_row(run))
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, text)
+        assert.are.equal(FOLD .. DISPATCH, text)
         assert.is_false(has_duration(text))
     end)
 
@@ -986,7 +986,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_truthy(body:find(display_name, 1, true), "viewer activity names dispatch: " .. body)
         assert.is_truthy(body:find(detail, 1, true), "viewer activity shows dispatch detail: " .. body)
         local text = line_at(h, h:_run_summary_row(run))
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, text)
+        assert.are.equal(FOLD .. DISPATCH, text)
         assert.is_false(has_duration(text))
 
         -- A later live event resolves the revived run, in the real RPC shape:
@@ -1154,7 +1154,7 @@ describe("live view rebuild: revive the in-flight grouped run", function()
         assert.is_nil(run.summary_spin, "dormant replay paints no spinner")
         assert.is_false(any_virt_lines(h), "dormant replay has no virt_lines")
         local text = line_at(h, h:_run_summary_row(run))
-        assert.are.equal(FOLD .. "1 step · " .. DISPATCH, text, "dormant summary is the static replay row")
+        assert.are.equal(FOLD .. DISPATCH, text, "dormant summary is the static replay row")
         assert.is_nil(run.active_tools and next(run.active_tools), "dormant replay records no live activity")
         Viewer.close()
     end)

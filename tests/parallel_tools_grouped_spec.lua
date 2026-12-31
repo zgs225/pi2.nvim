@@ -49,6 +49,18 @@ local function rows_with(h, sub)
     return out
 end
 
+--- First summary row (either fold glyph) containing `needle`.
+local function summary_row_with(h, needle)
+    for _, fold in ipairs({ Tools.GLYPHS.FOLD_CLOSE, Tools.GLYPHS.FOLD_OPEN }) do
+        local rows = rows_with(h, fold .. needle)
+        if rows[1] ~= nil then
+            return rows[1]
+        end
+    end
+    -- Expanded summary may be found via the header row of the run: fall back to _run_summary_row for runs[1]
+    return nil
+end
+
 --- Rows starting with `prefix`.
 local function count_prefix(h, prefix)
     local n = 0
@@ -61,12 +73,22 @@ local function count_prefix(h, prefix)
 end
 
 local function header_rows(h, tool_name)
-    local open_prefix = Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
-    local close_prefix = Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name)
+    local prefixes = {
+        Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name),
+        Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name),
+    }
+    -- always_expanded renderers (todo_write etc.) use a plain indent prefix.
+    local renderer = Tools.get_renderer(tool_name)
+    if renderer and renderer.always_expanded then
+        prefixes[#prefixes + 1] = Tools.GLYPHS.INDENT .. Tools.get_tool_icon(tool_name)
+    end
     local out = {}
     for i, l in ipairs(lines_of(h)) do
-        if vim.startswith(l, open_prefix) or vim.startswith(l, close_prefix) then
-            out[#out + 1] = i - 1
+        for _, open_prefix in ipairs(prefixes) do
+            if vim.startswith(l, open_prefix) then
+                out[#out + 1] = i - 1
+                break
+            end
         end
     end
     return out
@@ -213,7 +235,7 @@ describe("grouped render: parallel tool calls", function()
 
             assert.are.equal(1, #h._runs, "late end does not open a second run")
             assert.are.equal(1, #rows_with(h, "prose after collapsed run"), "prose rendered exactly once")
-            local summary_row = rows_with(h, "1 step · bash")[1]
+            local summary_row = rows_with(h, "▸ bash")[1]
             assert.is_truthy(summary_row, "run summary still present:\n" .. text_of(h))
             assert.is_truthy(lines_of(h)[summary_row + 1]:find("1 failed", 1, true), "summary records the late failure")
             assert.is_true(
@@ -227,11 +249,17 @@ describe("grouped render: parallel tool calls", function()
             assert.is_true(h:toggle_run_block(), "run expands after the late end")
             assert.are.equal(1, #rows_with(h, "prose after collapsed run"), "prose survives expansion")
             assert.are.equal(1, #header_rows(h, "bash"), "member block restored once")
-            -- The expanded failed block carries the output in its body and in
-            -- its grouped failure-reason footer.
-            assert.are.equal(2, #rows_with(h, "late failure output"), "member output present in body and footer")
+            -- The expanded failed block carries the output in its body; the
+            -- grouped footer degrades to the classic status line (R7) because
+            -- the body already shows the reason, so it appears once.
+            assert.are.equal(
+                1,
+                #rows_with(h, "late failure output"),
+                "member output present in body only; footer degraded"
+            )
+            assert.is_true(#rows_with(h, "error") >= 1, "degraded footer shows the status word")
 
-            local new_summary_row = rows_with(h, "1 step · bash")[1]
+            local new_summary_row = summary_row_with(h, "bash")
             vim.api.nvim_win_set_cursor(win, { new_summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run collapses again")
             assert.are.same(collapsed, lines_of(h), "collapse restores the pinned view byte for byte")
@@ -244,7 +272,7 @@ describe("grouped render: parallel tool calls", function()
             start_turn(h)
             start_bash(h, "a", "cmd-a")
 
-            local summary_row = rows_with(h, "1 step · bash")[1]
+            local summary_row = rows_with(h, "▸ bash")[1]
             assert.is_truthy(summary_row, "summary row present")
             vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run starts expanded")
@@ -265,25 +293,24 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(1, #h._runs, "late end does not open a second run")
             assert.are.equal(1, #rows_with(h, "prose after expanded run"), "prose rendered exactly once")
             assert.are.equal(1, #header_rows(h, "bash"), "member block stays rendered once")
-            -- The expanded failed block carries the output in its body and in
-            -- its grouped failure-reason footer.
-            assert.are.equal(2, #rows_with(h, "late expanded failure"), "late output lands in body and footer")
+            -- Body already shows the reason: footer degrades to classic status (R7).
+            assert.are.equal(1, #rows_with(h, "late expanded failure"), "late output lands in body only")
             assert.is_true(#rows_with(h, "1 failed") >= 1, "expanded summary shows the late failure")
             local prose_row = rows_with(h, "prose after expanded run")[1]
             assert.is_true(prose_row > h:_run_summary_row(run), "prose stays below the run")
 
-            vim.api.nvim_win_set_cursor(win, { rows_with(h, "1 step · bash")[1] + 1, 0 })
+            vim.api.nvim_win_set_cursor(win, { summary_row_with(h, "bash") + 1, 0 })
             assert.is_true(h:toggle_run_block(), "expanded run collapses")
             assert.are.equal(1, #rows_with(h, "prose after expanded run"), "prose survives collapse")
             assert.is_true(#rows_with(h, Config.options.labels.tool_failure) >= 1, "late failure pinned after collapse")
 
-            vim.api.nvim_win_set_cursor(win, { rows_with(h, "1 step · bash")[1] + 1, 0 })
+            vim.api.nvim_win_set_cursor(win, { summary_row_with(h, "bash") + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run re-expands")
             assert.are.equal(1, #rows_with(h, "prose after expanded run"), "prose survives re-expand")
             assert.are.equal(
-                2,
+                1,
                 #rows_with(h, "late expanded failure"),
-                "expanded output survives roundtrip in body and footer"
+                "expanded output survives roundtrip in body only"
             )
         end)
 
@@ -307,7 +334,7 @@ describe("grouped render: parallel tool calls", function()
 
             assert.are.equal(1, #h._runs, "late end does not open a second run")
             assert.are.equal(1, #rows_with(h, "USER-BODY-42"), "user content rendered exactly once")
-            local summary_row = rows_with(h, "1 step · bash")[1]
+            local summary_row = rows_with(h, "▸ bash")[1]
             assert.is_truthy(summary_row, "run summary present")
             assert.is_truthy(lines_of(h)[summary_row + 1]:find("1 failed", 1, true), "summary records the late failure")
             assert.are.equal(1, #rows_with(h, "late after user"), "late failure pinned")
@@ -319,7 +346,7 @@ describe("grouped render: parallel tool calls", function()
             start_turn(h)
             start_bash(h, "a", "cmd-a")
 
-            local summary_row = rows_with(h, "1 step · bash")[1]
+            local summary_row = rows_with(h, "▸ bash")[1]
             vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run expands")
             local run = h._runs[1]
@@ -331,7 +358,7 @@ describe("grouped render: parallel tool calls", function()
             end, "live update rendered in the expanded run")
             local expanded_with_live = lines_of(h)
 
-            local new_summary_row = rows_with(h, "1 step · bash")[1]
+            local new_summary_row = summary_row_with(h, "bash")
             vim.api.nvim_win_set_cursor(win, { new_summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run collapses")
             assert.are.equal(0, #rows_with(h, "live output line"), "collapsed pinned view hides live output")
@@ -353,7 +380,7 @@ describe("grouped render: parallel tool calls", function()
             end_tool(h, "bash", "b", txt("b-out-1\nb-out-2\nb-out-3\nb-out-4"), false)
 
             local run = h._runs[1]
-            local summary_row = rows_with(h, "2 steps · 2 bash")[1]
+            local summary_row = rows_with(h, "▸ 2 bash")[1]
             assert.is_truthy(summary_row, "summary row present")
             vim.api.nvim_win_set_cursor(win, { summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run expands")
@@ -375,7 +402,7 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(1, #rows_with(h, "b-out-4"), "member b's full output is visible")
 
             -- Run collapse -> re-expand keeps b expanded.
-            local new_summary_row = rows_with(h, "2 steps · 2 bash")[1]
+            local new_summary_row = summary_row_with(h, "2 bash")
             vim.api.nvim_win_set_cursor(win, { new_summary_row + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run collapses")
             vim.api.nvim_win_set_cursor(win, { new_summary_row + 1, 0 })
@@ -388,7 +415,7 @@ describe("grouped render: parallel tool calls", function()
             vim.api.nvim_win_set_cursor(win, { b_header_again + 1, 0 })
             assert.is_true(h:toggle_tool_block(), "member b collapses again")
             assert.is_false(block_b.expanded, "member b collapsed")
-            local summary_row_again = rows_with(h, "2 steps · 2 bash")[1]
+            local summary_row_again = summary_row_with(h, "2 bash")
             vim.api.nvim_win_set_cursor(win, { summary_row_again + 1, 0 })
             assert.is_true(h:toggle_run_block(), "run collapses after b")
             vim.api.nvim_win_set_cursor(win, { summary_row_again + 1, 0 })
@@ -415,7 +442,7 @@ describe("grouped render: parallel tool calls", function()
             local run = h._runs[1]
             assert.are.equal(1, run.steps, "synthesized tool counted as one step")
             assert.are.same({ "bash" }, run.tool_names, "synthesized tool counted in the breakdown")
-            assert.is_truthy(text_of(h):find("1 step · bash", 1, true), "summary shows the synthesized tool")
+            assert.is_truthy(text_of(h):find("▸ bash", 1, true), "summary shows the synthesized tool")
 
             assert.are.equal(0, #header_rows(h, "bash"), "no standalone block while collapsed")
             assert.are.equal(0, #rows_with(h, "synthesized output"), "no standalone output while collapsed")
@@ -445,16 +472,15 @@ describe("grouped render: parallel tool calls", function()
             assert.are.same({ "bash", "bash" }, run.tool_names, "both tool names recorded")
             assert.are.equal(1, run.failed, "ghost failure counted")
             local summary = lines_of(h)[h:_run_summary_row(run) + 1]
-            assert.is_truthy(summary:find("2 steps · 2 bash", 1, true), "summary counts both calls")
+            assert.is_truthy(summary:find("▸ 2 bash", 1, true), "summary counts both calls")
             assert.is_truthy(summary:find("1 failed", 1, true), "summary records the ghost failure")
             assert.are.equal(1, #rows_with(h, Config.options.labels.tool_failure), "ghost failure pinned")
             assert.is_true(#rows_with(h, "ghost boom") >= 1, "pinned failure carries the ghost result")
 
             assert.is_true(h:_run_set_expanded(run, true), "run expands")
             assert.are.equal(2, #header_rows(h, "bash"), "both member blocks restored")
-            -- The failed ghost block shows its result in the body and in the
-            -- grouped failure-reason footer.
-            assert.are.equal(2, #rows_with(h, "ghost boom"), "ghost output visible in body and footer")
+            -- Body already shows the reason: footer degrades to classic status (R7).
+            assert.are.equal(1, #rows_with(h, "ghost boom"), "ghost output visible in body only")
 
             -- The still-running first tool ends after the ghost: same run, no
             -- duplicate block or footer.
@@ -544,7 +570,7 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(2, run.steps, "inline tool counted as a step")
             assert.are.same({ "bash", "read" }, run.tool_names, "inline tool counted in breakdown")
             local summary = lines_of(h)[h:_run_summary_row(run) + 1]
-            assert.is_truthy(summary:find("2 steps · bash, read", 1, true), "summary lists the inline tool")
+            assert.is_truthy(summary:find("▸ bash, read", 1, true), "summary lists the inline tool")
 
             local inline_prefix = Tools.GLYPHS.INDENT .. Tools.get_tool_icon("read")
             assert.are.equal(0, count_prefix(h, inline_prefix), "inline row hidden while run collapsed")
@@ -587,7 +613,7 @@ describe("grouped render: parallel tool calls", function()
             assert.is_true(run.aborted, "affected run marked aborted")
             assert.are.equal(0, run.elapsed_ms, "aborted run keeps zero elapsed time")
             local summary = lines_of(h1)[h1:_run_summary_row(run) + 1]
-            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · aborted · 2 failed"
+            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 bash · aborted · 2 failed"
             assert.are.equal(expected, summary, "aborted summary omits duration")
             assert.is_nil(summary:find("%d+ms"), "no ms duration token in the aborted summary")
             assert.is_nil(summary:find("%d+s"), "no seconds duration token in the aborted summary")
@@ -615,13 +641,13 @@ describe("grouped render: parallel tool calls", function()
 
             local expanded_footers = rows_with(h1, Config.options.labels.tool_failure)
             assert.are.equal(2, #expanded_footers, "exactly one failure footer per aborted block")
-            -- Each expanded block carries the abort message twice: once in
-            -- its body and once as the grouped failure footer's reason; the
-            -- run summary row adds one more `aborted` marker.
+            -- Each expanded block carries the abort message once in its body
+            -- (footer degraded to classic status, R7); the run summary row
+            -- adds one more `aborted` marker.
             assert.are.equal(
-                5,
+                3,
                 #rows_with(h1, "aborted"),
-                "each block carries the abort message in body and footer, plus the summary marker"
+                "each block carries the abort message in body only, plus the summary marker"
             )
             assert.is_true(expanded_footers[1] < headers[2], "first footer belongs to the first block")
             assert.is_true(expanded_footers[2] > headers[2], "second footer belongs to the second block")
@@ -682,7 +708,7 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal("cmd-a", run.members[1].input.command, "first member is a")
             assert.are.equal("cmd-b", run.members[2].input.command, "second member is b")
             local summary = lines_of(h)[h:_run_summary_row(run) + 1]
-            assert.is_truthy(summary:find("2 steps · 2 bash", 1, true), "summary shows both bash calls")
+            assert.is_truthy(summary:find("▸ 2 bash", 1, true), "summary shows both bash calls")
             assert.are.equal(0, #header_rows(h, "bash"), "no member headers while collapsed")
 
             -- Hidden run drops live updates entirely.
@@ -770,7 +796,7 @@ describe("grouped render: parallel tool calls", function()
             assert.are.equal(BASE + 35400, run.end_ms, "max toolResult timestamp wins")
             assert.are.equal(35400, run.elapsed_ms, "duration is max end minus first start")
             local summary = lines_of(h)[h:_run_summary_row(run) + 1]
-            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 steps · 2 bash · 35.4s · 1 failed"
+            local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 bash · 35.4s · 1 failed"
             assert.are.equal(expected, summary, "replayed run summary carries derived duration and failure")
 
             local failures = rows_with(h, Config.options.labels.tool_failure)

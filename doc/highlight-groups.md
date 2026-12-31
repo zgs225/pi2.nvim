@@ -13,7 +13,7 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | `PiAgentResponseLabel` | Inline label in front of an agent response |
 | `PiDebugLabel` | Inline label for debug entries |
 | `PiStartupLabel` | Inline label for the startup block |
-| `PiStartupHint` | Hint text inside the startup block |
+| `PiStartupHint` | The `Loading resources…` row shown before startup data arrives |
 | `PiStartupDetail` | Detail lines inside the startup block |
 | `PiStartupError` | Error lines inside the startup block |
 | `PiSystemErrorIcon` | Icon for system-error entries in the history |
@@ -21,8 +21,8 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | `PiErrorRail` | Vertical rail drawn alongside hard-wrapped error lines |
 | `PiCompactionLabel` | Icon label for compaction summaries |
 | `PiCompactionText` | Body text inside compaction summaries |
-| `PiCompactionHint` | Expand/collapse hint inside collapsed compaction summaries, and neutral compaction notices in the chat (a cancellation, a finished compaction) |
-| `PiCompactionMeta` | Metadata rows inside an expanded compaction summary (kept boundary, file counts, summary usage) |
+| `PiCompactionHint` | Neutral compaction notices in the chat (a cancellation, a finished compaction); no longer used for a collapsed-summary hint row |
+| `PiCompactionMeta` | Metadata rows inside an expanded compaction summary (file counts, summary usage) |
 | `PiCompactionWarn` | Failure rows inside an expanded compaction summary (aborted, retry pending, error) |
 | `PiMessageDateTime` | Timestamp next to messages |
 | `PiSteerDelivered` | Delivered steer tag (`labels.steer_message`) next to a message that entered the conversation as a steer |
@@ -34,8 +34,8 @@ All highlight groups are defined with `default = true`, so they can be overridde
 | `PiThinkingPreview` | Thinking content preview on the collapsed single-line header (subdued, italic) |
 | `PiMention` | Highlighted `@mention` in the prompt and history |
 | `PiCommand` | Highlighted `/command` on the first line of the prompt |
-| `PiWelcome` | Welcome text on an empty chat |
-| `PiWelcomeHint` | Hint text under the welcome |
+| `PiWelcome` | Legacy: formerly the welcome text on an empty chat; retained for compatibility, no longer painted by the startup block |
+| `PiWelcomeHint` | Legacy: formerly the hint text under the welcome; retained for compatibility, no longer painted by the startup block |
 | `PiBusy` | "Agent is working" status text |
 | `PiBusyTime` | Elapsed time counter next to the busy status |
 | `PiAbortHint` | "Press <Esc> again to abort" hint in the statusline center |

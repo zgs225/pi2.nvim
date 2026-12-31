@@ -131,6 +131,7 @@ History._stream_flush_ms = 30
 ---@field expanded_inner_extmarks? table[]
 ---@field collapsed_inner_lines? string[]
 ---@field collapsed_specs? string[]
+---@field header_prefix? string actual header prefix rendered by `_render_tool_start` (fold or indent)
 ---@field run? pi.HistoryRun grouped mode: the run this block is a member of
 ---@field run_member? pi.HistoryRunMember grouped mode: this block's member record
 
@@ -1662,13 +1663,16 @@ end
 --- @return string
 function History:_run_summary_text(run)
     local fold = run.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
-    local parts = { run.steps .. (run.steps == 1 and " step" or " steps") }
+    local parts = {} ---@type string[]
     local breakdown = Tools.run_breakdown(run.tool_names)
     if breakdown ~= "" then
         parts[#parts + 1] = breakdown
     end
     if run.thoughts > 0 then
         parts[#parts + 1] = run.thoughts .. (run.thoughts == 1 and " thought" or " thoughts")
+    end
+    if #parts == 0 then
+        parts[#parts + 1] = run.steps .. (run.steps == 1 and " step" or " steps")
     end
     -- A live run leaves the duration to the animated tail (`_run_sync_live`),
     -- which ticks it. The sealed row keeps it here, where it has always been.
@@ -3876,6 +3880,25 @@ function History:_set_thinking_preview(row, text, virt_id)
     return vim.api.nvim_buf_set_extmark(self._buf, ns, row, #line, opts)
 end
 
+--- Header text for a finished thinking block. Measured blocks under a
+--- second carry no fabricated `0s` duration and read as a bare `Thought`,
+--- like unmeasured (replayed) blocks.
+---@param measured boolean whether the elapsed time is a live measurement
+---@param start_time number accumulator start time (hrtime seconds)
+---@return string
+local function thinking_header(measured, start_time)
+    if not measured then
+        return "Thought"
+    end
+    local elapsed = math.floor(vim.uv.hrtime() / 1e9 - start_time)
+    if elapsed >= 60 then
+        return "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
+    elseif elapsed >= 1 then
+        return "Thought for " .. elapsed .. "s"
+    end
+    return "Thought"
+end
+
 ---@param header string
 ---@param content string[]
 ---@param leading_blank? boolean nil/true adds the leading blank row above the header
@@ -5509,51 +5532,11 @@ function History:_begin_conversation_content()
     self:clear_placeholder()
 end
 
---- Build the welcome header used by both compact and expanded startup views.
----@return string[], pi.HighlightMark[]
-function History:_build_startup_header()
-    local lines = {} ---@type string[]
-    local marks = {} ---@type pi.HighlightMark[]
-
-    -- Welcome lines (always shown)
-    local label = sanitize_line(" " .. Config.options.labels.agent_response .. " ")
-    local body = "  Hi! Ask me anything or describe what you'd like to build."
-    local hint_prefix = "     Use "
-    local mention = "@file"
-    local hint_middle = " to mention files or "
-    local command = "/command"
-    local hint_suffix = " for shortcuts."
-
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = label .. body
-    local welcome_row = #lines - 1
-    marks[#marks + 1] = { row = welcome_row, col_start = 0, col_end = #label, hl = "PiAgentResponseLabel" }
-    marks[#marks + 1] = { row = welcome_row, col_start = #label, col_end = #lines[#lines], hl = "PiWelcome" }
-
-    lines[#lines + 1] = ""
-    local hint_line = hint_prefix .. mention .. hint_middle .. command .. hint_suffix
-    lines[#lines + 1] = hint_line
-    local hint_row = #lines - 1
-    local col = 0
-    marks[#marks + 1] = { row = hint_row, col_start = col, col_end = col + #hint_prefix, hl = "PiWelcomeHint" }
-    col = col + #hint_prefix
-    marks[#marks + 1] = { row = hint_row, col_start = col, col_end = col + #mention, hl = "PiMention" }
-    col = col + #mention
-    marks[#marks + 1] = { row = hint_row, col_start = col, col_end = col + #hint_middle, hl = "PiWelcomeHint" }
-    col = col + #hint_middle
-    marks[#marks + 1] = { row = hint_row, col_start = col, col_end = col + #command, hl = "PiCommand" }
-    col = col + #command
-    marks[#marks + 1] = { row = hint_row, col_start = col, col_end = col + #hint_suffix, hl = "PiWelcomeHint" }
-
-    lines[#lines + 1] = ""
-
-    return lines, marks
-end
-
---- Build the compact (collapsed) startup block: header + summary line.
+--- Build the compact (collapsed) startup block: one summary row.
 ---@return string[], pi.HighlightMark[]
 function History:_build_compact_startup()
-    local lines, marks = self:_build_startup_header()
+    local lines = {} ---@type string[]
+    local marks = {} ---@type pi.HighlightMark[]
 
     -- Build summary from known categories; count startup announcement sections separately.
     local known_headers = { ["[Skills]"] = "skills", ["[Prompts]"] = "prompts", ["[Extensions]"] = "extensions" }
@@ -5573,23 +5556,20 @@ function History:_build_compact_startup()
             .. (announcement_count > 1 and "s" or "")
             .. " reported startup info"
     end
-    local summary = "     Loaded resources: " .. table.concat(parts, ", ")
+    local summary = Tools.GLYPHS.FOLD_CLOSE .. "Loaded resources: " .. table.concat(parts, ", ")
     lines[#lines + 1] = summary
     marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #summary, hl = "PiStartupDetail" }
-
-    local hint = "     Run :PiToggleStartupDetails to expand the details or focus this block and hit Tab"
-    lines[#lines + 1] = hint
-    marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #hint, hl = "PiStartupHint" }
 
     return lines, marks
 end
 
---- Build the expanded startup block: header + full section listing.
+--- Build the expanded startup block: fold row + full section listing.
 ---@return string[], pi.HighlightMark[]
 function History:_build_expanded_startup()
-    local lines, marks = self:_build_startup_header()
+    local lines = {} ---@type string[]
+    local marks = {} ---@type pi.HighlightMark[]
 
-    local intro = "     Loaded resources:"
+    local intro = Tools.GLYPHS.FOLD_OPEN .. "Loaded resources:"
     lines[#lines + 1] = intro
     marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #intro, hl = "PiStartupDetail" }
 
@@ -5723,7 +5703,7 @@ function History:_render_startup_block(scroll_to_bottom)
         self._startup_block_expanded_marks = nil
     end
 
-    -- Pick active view. Always start with the welcome header.
+    -- Pick active view.
     local lines, marks
     if self._startup_block_expanded and self._startup_block_expanded_lines then
         lines = vim.deepcopy(self._startup_block_expanded_lines)
@@ -5731,14 +5711,13 @@ function History:_render_startup_block(scroll_to_bottom)
     elseif self._startup_block_compact_lines then
         lines = vim.deepcopy(self._startup_block_compact_lines)
         marks = vim.deepcopy(self._startup_block_compact_marks)
+    elseif not self._startup_loaded then
+        -- Still waiting for startup data — show only the loading row.
+        local loading = "     Loading resources…"
+        lines = { loading }
+        marks = { { row = 0, col_start = 0, col_end = #loading, hl = "PiStartupHint" } }
     else
-        lines, marks = self:_build_startup_header()
-        if not self._startup_loaded then
-            -- Still waiting for startup data — show loading hint.
-            local loading = "     Loading resources…"
-            lines[#lines + 1] = loading
-            marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #loading, hl = "PiStartupHint" }
-        end
+        lines, marks = {}, {}
     end
 
     -- Append startup errors after the startup block.
@@ -5846,8 +5825,8 @@ end
 ---@param block pi.CompactionBlock
 ---@return string
 local function build_compaction_header(block)
+    local fold = block.expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
     local icon = sanitize_line(Config.options.labels.compaction)
-    local dashes = "──────"
     local segments = { "compacted" } ---@type string[]
     local meta = block.meta
     if not meta then
@@ -5870,7 +5849,7 @@ local function build_compaction_header(block)
             segments[#segments + 1] = duration
         end
     end
-    return dashes .. " " .. icon .. " " .. table.concat(segments, " · ") .. " " .. dashes
+    return fold .. icon .. " " .. table.concat(segments, " · ")
 end
 
 ---@class pi.CompactionMetaRow
@@ -5883,9 +5862,6 @@ end
 ---@return pi.CompactionMetaRow[]
 local function build_compaction_meta_rows(meta)
     local rows = {} ---@type pi.CompactionMetaRow[]
-    if type(meta.first_kept_entry_id) == "string" and meta.first_kept_entry_id ~= "" then
-        rows[#rows + 1] = { text = "kept from: " .. meta.first_kept_entry_id, hl = "PiCompactionMeta" }
-    end
     if type(meta.read_files) == "number" or type(meta.modified_files) == "number" then
         local text = string.format("files: %d read · %d modified", meta.read_files or 0, meta.modified_files or 0)
         local omitted = (meta.read_files_omitted or 0) + (meta.modified_files_omitted or 0)
@@ -5944,10 +5920,6 @@ function History:_build_compaction_lines(block)
                 end
             end
         end
-    else
-        local hint = "  Tab to expand"
-        lines[#lines + 1] = hint
-        marks[#marks + 1] = { row = #lines - 1, col_start = 0, col_end = #hint, hl = "PiCompactionHint" }
     end
 
     return lines, marks
@@ -6482,8 +6454,10 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
         return
     end
 
-    -- Standard multi-line tool block
-    local fold = Tools.GLYPHS.FOLD_OPEN
+    -- Standard multi-line tool block. A never-collapsing renderer has no
+    -- fold to draw, so its header uses a plain indent of the same width
+    -- (and no fold highlight) and keeps that prefix in the block record.
+    local fold = renderer.always_expanded == true and Tools.GLYPHS.INDENT or Tools.GLYPHS.FOLD_OPEN
     -- Tool summary after the name (inline_text): only dispatch defines one
     -- among block renderers today, so other headers stay byte-identical.
     local detail = renderer.inline_text and renderer.inline_text(self, tool_input) or nil
@@ -6506,11 +6480,13 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
     end
 
     local icon_start = #fold
-    -- Fold indicator highlight
-    vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, 0, {
-        end_col = icon_start,
-        hl_group = "PiToolBorder",
-    })
+    -- Fold indicator highlight (a plain indent needs none)
+    if fold == Tools.GLYPHS.FOLD_OPEN then
+        vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, 0, {
+            end_col = icon_start,
+            hl_group = "PiToolBorder",
+        })
+    end
     local icon_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, header_row, icon_start, {
         end_col = icon_start + #icon,
         hl_group = "PiToolHeader",
@@ -6548,6 +6524,7 @@ function History:_render_tool_start(tool_name, tool_call_id, tool_input, seq, de
             tail_extmark = vim.api.nvim_buf_set_extmark(self._buf, ns, tail_row, 0, {}),
             tool_input = tool_input,
             expanded = true,
+            header_prefix = fold,
         }
     end
     self:_sync_spinner_timer()
@@ -6903,7 +6880,9 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
             -- Silent success: blank line as structural end marker + breathing room.
             -- Error: indented error text, no border. A grouped member block puts
             -- the actionable reason on its footer (glyph PiToolError, reason
-            -- PiToolCall); classic and breaker blocks keep the status footer.
+            -- PiToolCall) unless the body already shows that reason, in which
+            -- case the footer degrades to the classic whole-row status line;
+            -- classic and breaker blocks keep the status footer.
             local footer = ""
             local footer_hl = is_success and "PiToolStatus" or "PiToolError" ---@type string?
             local footer_glyph = nil ---@type string?
@@ -6921,19 +6900,38 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
                         reason = status
                     end
                     reason = sanitize_line(reason)
-                    local budget = math.max(PINNED_MIN_BUDGET, self:_history_width() - 1)
-                    local available = budget - vim.fn.strdisplaywidth(prefix)
-                    if available >= 1 then
-                        footer = prefix .. Tools.truncate_line(reason, available)
-                        if vim.fn.strdisplaywidth(footer) > budget then
-                            footer = Tools.truncate_line(footer, budget)
-                        end
-                    else
-                        footer = Tools.truncate_line(prefix .. reason, budget)
+                    -- Only a reason the body actually shows may be dropped from
+                    -- the footer. `output_start`/`output_end` are the 0-based
+                    -- rows `on_end` just wrote (the footer itself is not in
+                    -- them yet); flatten the way the body was flattened and
+                    -- look for the stripped reason. An empty reason (status
+                    -- fallback already applied above only when it was blank,
+                    -- so this stays a positive check) never degrades.
+                    local reason_in_body = false
+                    if reason ~= "" and output_end > output_start then
+                        local body_lines = vim.api.nvim_buf_get_lines(self._buf, output_start, output_end, false)
+                        local body_text = Tools.flatten_line(table.concat(body_lines, "\n"))
+                        local needle = Tools.flatten_line(reason)
+                        reason_in_body = needle ~= "" and body_text:find(needle, 1, true) ~= nil
                     end
-                    footer_glyph = glyph
-                    footer_prefix = prefix
-                    footer_hl = nil
+                    if reason_in_body then
+                        footer = Tools.GLYPHS.INDENT .. glyph .. " " .. status
+                        footer_hl = "PiToolError"
+                    else
+                        local budget = math.max(PINNED_MIN_BUDGET, self:_history_width() - 1)
+                        local available = budget - vim.fn.strdisplaywidth(prefix)
+                        if available >= 1 then
+                            footer = prefix .. Tools.truncate_line(reason, available)
+                            if vim.fn.strdisplaywidth(footer) > budget then
+                                footer = Tools.truncate_line(footer, budget)
+                            end
+                        else
+                            footer = Tools.truncate_line(prefix .. reason, budget)
+                        end
+                        footer_glyph = glyph
+                        footer_prefix = prefix
+                        footer_hl = nil
+                    end
                 else
                     footer = Tools.GLYPHS.INDENT .. glyph .. " " .. status
                 end
@@ -6967,8 +6965,8 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
                     })
                 end
             end
-            if grouped_member_footer then
-                local reason_start = math.min(#(footer_prefix or ""), #footer)
+            if grouped_member_footer and footer_prefix ~= nil then
+                local reason_start = math.min(#footer_prefix, #footer)
                 if #footer > reason_start then
                     vim.api.nvim_buf_set_extmark(self._buf, ns, start, reason_start, {
                         end_col = #footer,
@@ -6980,7 +6978,7 @@ function History:on_tool_end(tool_name, tool_call_id, result, is_error, opts)
             if block then
                 local icon_hl = is_success and "PiToolHeader" or "PiToolError"
                 local icon = Tools.get_tool_icon(tool_name)
-                local fold = Tools.GLYPHS.FOLD_OPEN
+                local fold = block.header_prefix or Tools.GLYPHS.FOLD_OPEN
                 local pos = vim.api.nvim_buf_get_extmark_by_id(self._buf, ns, block.icon_extmark, {})
                 if pos[1] then
                     vim.api.nvim_buf_set_extmark(self._buf, ns, pos[1], #fold, {
@@ -7130,18 +7128,13 @@ function History:_maybe_collapse_tool(tool_call_id)
     reanchor_end_extmark(self, block, inner_start + #collapsed)
 
     block.expanded = false
-    -- Update fold indicator on header
+    -- Update fold indicator on header (always_expanded blocks never reach
+    -- here: `_maybe_collapse_tool` returned early, so the prefix is a fold).
     self:_with_modifiable(function()
         local line = vim.api.nvim_buf_get_lines(self._buf, header_row, header_row + 1, false)[1] or ""
-        if line:sub(1, #Tools.GLYPHS.FOLD_OPEN) == Tools.GLYPHS.FOLD_OPEN then
-            vim.api.nvim_buf_set_text(
-                self._buf,
-                header_row,
-                0,
-                header_row,
-                #Tools.GLYPHS.FOLD_OPEN,
-                { Tools.GLYPHS.FOLD_CLOSE }
-            )
+        local prefix = block.header_prefix or Tools.GLYPHS.FOLD_OPEN
+        if line:sub(1, #prefix) == prefix then
+            vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #prefix, { Tools.GLYPHS.FOLD_CLOSE })
         end
     end)
     self:_refresh_tool_run_snapshot(block)
@@ -7196,13 +7189,17 @@ function History:_set_tool_block_expanded(target_block, expanded, skip_run_refre
     end
     reanchor_end_extmark(self, target_block, inner_start + #written)
     target_block.expanded = expanded
-    -- Toggle fold indicator on header line
+    -- Toggle fold indicator on header line (an always_expanded header carries
+    -- a plain indent, never a fold glyph, so it is left untouched).
     self:_with_modifiable(function()
         local line = vim.api.nvim_buf_get_lines(self._buf, header_row, header_row + 1, false)[1] or ""
-        local new_fold = expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
-        local old_fold = expanded and Tools.GLYPHS.FOLD_CLOSE or Tools.GLYPHS.FOLD_OPEN
-        if line:sub(1, #old_fold) == old_fold then
-            vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #old_fold, { new_fold })
+        local prefix = target_block.header_prefix or Tools.GLYPHS.FOLD_OPEN
+        if prefix ~= Tools.GLYPHS.INDENT then
+            local new_fold = expanded and Tools.GLYPHS.FOLD_OPEN or Tools.GLYPHS.FOLD_CLOSE
+            local old_fold = expanded and Tools.GLYPHS.FOLD_CLOSE or Tools.GLYPHS.FOLD_OPEN
+            if line:sub(1, #old_fold) == old_fold then
+                vim.api.nvim_buf_set_text(self._buf, header_row, 0, header_row, #old_fold, { new_fold })
+            end
         end
     end)
     if not skip_run_refresh then
@@ -8310,7 +8307,7 @@ function History:on_thinking_start(opts)
                 end)
                 self:_apply_thinking_hl(row + header_offset, 1)
                 self._needs_breathing_line = true
-                self._thinking_accum.buf_lines = tight and 1 or 2
+                self._thinking_accum.buf_lines = #block
                 self._thinking_accum.header_text = header_text
                 if self:_grouped() then
                     self:_open_agent_segment(row + header_offset)
@@ -8430,17 +8427,7 @@ function History:on_thinking_end()
             if accum then
                 self._is_thinking = false
                 self:_emit_status()
-                local header
-                if accum.measured then
-                    local elapsed = math.floor(vim.uv.hrtime() / 1e9 - accum.start_time)
-                    if elapsed >= 60 then
-                        header = "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
-                    else
-                        header = "Thought for " .. elapsed .. "s"
-                    end
-                else
-                    header = "Thought"
-                end
+                local header = thinking_header(accum.measured, accum.start_time)
                 local member = accum.member
                 if member then
                     member.thinking = {
@@ -8485,6 +8472,37 @@ function History:on_thinking_end()
                 return
             end
         end
+        -- Classic mode only: an empty (signature-only) thinking block must
+        -- leave no header row, blank spacing or block record behind.
+        -- `_show_thinking` false already renders nothing and registers a
+        -- hidden block; the grouped paths above cover run members.
+        if not run then
+            self:_flush_stream_thinking()
+            local accum = self._thinking_accum
+            if accum and self._show_thinking and Text.thinking_flat(accum.lines) == "" then
+                if accum.virt_id then
+                    pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, accum.virt_id)
+                end
+                -- Undo the rows `on_thinking_start` inserted at the anchor: at
+                -- the buffer end the anchor sits on the trailing blank that
+                -- preceded this block, so deleting the block's own `buf_lines`
+                -- rows from the anchor leaves that blank (and any preceding
+                -- content) exactly as it was. `buf_lines` is 0 when no header
+                -- was inserted. Delete the rows BEFORE the anchor extmark:
+                -- `_remove_thinking_block` locates them through it.
+                local buf_lines = accum.buf_lines or 0
+                if buf_lines > 0 and accum.anchor then
+                    self:_remove_thinking_block(buf_lines, accum.anchor)
+                end
+                if accum.anchor then
+                    pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, accum.anchor)
+                end
+                self._needs_breathing_line = false
+                self._thinking_accum = nil
+                self:_update_status_extmark()
+                return
+            end
+        end
         local function render()
             -- Land queued thinking deltas before freezing the block.
             self:_flush_stream_thinking()
@@ -8495,18 +8513,8 @@ function History:on_thinking_end()
             self:_emit_status()
             -- Replayed blocks carry no timing data (the session file stores
             -- none), so a live-measured duration would always read 0s; show a
-            -- bare label instead of a fabricated one.
-            local header
-            if self._thinking_accum.measured then
-                local elapsed = math.floor(vim.uv.hrtime() / 1e9 - self._thinking_accum.start_time)
-                if elapsed >= 60 then
-                    header = "Thought for " .. math.floor(elapsed / 60) .. "m " .. (elapsed % 60) .. "s"
-                else
-                    header = "Thought for " .. elapsed .. "s"
-                end
-            else
-                header = "Thought"
-            end
+            -- bare label instead of a fabricated one (see `thinking_header`).
+            local header = thinking_header(self._thinking_accum.measured, self._thinking_accum.start_time)
 
             local visible = self._show_thinking
             local line_count
