@@ -58,6 +58,7 @@
 ---@field _run pi.HistoryRun? grouped mode: the open (unsealed) run of thinking/tool events
 ---@field _runs pi.HistoryRun[] grouped mode: every run rendered in this buffer (toggles, copy)
 ---@field _active_thinking_run pi.HistoryRun? grouped mode: run owning the thinking block that is streaming
+---@field _last_sealed_run pi.HistoryRun? grouped mode: most recently sealed run, for trailing-thinking backfill (scheme C)
 ---@field _current_turn_first_agent_response_extmark_id integer?
 ---@field _current_turn_last_agent_response_extmark_id integer?
 ---@field _turn_anchors integer[] extmark ids of the user label rows, one per turn, in render order
@@ -144,6 +145,7 @@ History._stream_flush_ms = 30
 ---@field header_text? string rendered header text of the thinking block
 ---@field leading_blank boolean whether the block starts with a blank row above its header
 ---@field member? pi.HistoryRunMember deferred member owning this accumulator
+---@field backfill_run? pi.HistoryRun scheme C: sealed run a trailing thinking block counts into at end
 
 ---@class pi.ThinkingBlock
 ---@field header string
@@ -207,6 +209,7 @@ History._stream_flush_ms = 30
 ---@field active_tools? table<string, pi.HistoryRunActiveTool> live grouped run: calls executing right now, keyed by tool_call_id
 ---@field live_lines? integer extmark id of the live activity `virt_lines` below the summary row
 ---@field live_key? string last activity text drawn, so an identical redraw is skipped
+---@field empty_thinking_only? boolean sole member is an empty thinking block: discard the run at seal instead of freezing it
 
 --- One executing tool call of a live run, as the live activity row names it.
 ---@class pi.HistoryRunActiveTool
@@ -901,6 +904,7 @@ function History.new(tab)
     self._run = nil
     self._runs = {}
     self._active_thinking_run = nil
+    self._last_sealed_run = nil
     self._current_turn_first_agent_response_extmark_id = nil
     self._current_turn_last_agent_response_extmark_id = nil
     self._turn_anchors = {}
@@ -2169,8 +2173,15 @@ end
 ---@return pi.HistoryRun
 function History:_run_open(opts)
     self:_drop_prose_tail()
+    -- A (new or already open) run supersedes any backfill target: a
+    -- trailing thinking block must never count into a run sealed before
+    -- this run opened.
+    self._last_sealed_run = nil
     local open = self._run
     if open and not open.sealed then
+        -- A further member joins: the run is no longer empty-thinking-only,
+        -- so it must survive the seal.
+        open.empty_thinking_only = nil
         return open
     end
     local replay = opts ~= nil and opts.replay == true
@@ -2333,6 +2344,67 @@ function History:_refresh_tool_run_snapshot(block)
         return
     end
     self:_run_refresh_expanded(block.run)
+end
+
+--- Discard a run outright: delete its summary and inner rows, drop every
+--- extmark it owns, and forget the run itself. Used only for a run whose
+--- sole member turned out to be an empty thinking block, so the turn
+--- renders no run row at all. A no-op when the run is not the tail content
+--- (its rows are gone from the buffer only when nothing sits after them
+--- inside the content region).
+---@param run pi.HistoryRun
+---@param extra_extmark? integer one additional extmark to delete (the thinking preview)
+function History:_run_discard(run, extra_extmark)
+    if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
+        return
+    end
+    local summary_row = self:_run_summary_row(run)
+    if summary_row then
+        local end_row = self:_run_end_row(run) or summary_row
+        local content_end = self:_content_end_row()
+        if end_row >= content_end then
+            vim.api.nvim_buf_clear_namespace(self._buf, ns, summary_row, end_row + 1)
+            self:_with_modifiable(function()
+                vim.api.nvim_buf_set_lines(self._buf, summary_row, end_row + 1, false, {})
+            end)
+            -- Segment anchors that pointed into the deleted rows now dangle
+            -- past the new tail; pull them back to the row above the run.
+            local anchor_row = math.max(summary_row - 1, 0)
+            if self._agent_text_start_row and self._agent_text_start_row > end_row then
+                self._agent_text_start_row = anchor_row
+            end
+            if self._segment_start_row and self._segment_start_row > end_row then
+                self._segment_start_row = anchor_row
+            end
+        end
+    end
+    local marks = { run.summary_extmark, run.end_extmark, run.live_lines, run.summary_spin, extra_extmark }
+    for _, id in ipairs(run.summary_hl or {}) do
+        marks[#marks + 1] = id
+    end
+    for _, id in ipairs(marks) do
+        if id then
+            pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, id)
+        end
+    end
+    run.summary_extmark = nil
+    run.end_extmark = nil
+    run.live_lines = nil
+    run.summary_spin = nil
+    run.live_key = nil
+    run.summary_hl = {}
+    for i = #self._runs, 1, -1 do
+        if self._runs[i] == run then
+            table.remove(self._runs, i)
+        end
+    end
+    if self._run == run then
+        self._run = nil
+    end
+    if self._last_sealed_run == run then
+        self._last_sealed_run = nil
+    end
+    self:_sync_spinner_timer()
 end
 
 --- Replace the run's inner rows with the pinned view.
@@ -2731,6 +2803,14 @@ function History:_run_seal()
     if not run or run.sealed then
         return
     end
+    -- A run whose only member is an empty thinking block (signature-only)
+    -- stayed live while the turn was in flight (spinner/activity), but a
+    -- finished turn must not keep its summary row: discard it outright
+    -- instead of freezing it.
+    if run.empty_thinking_only and #run.members == 1 then
+        self:_run_discard(run)
+        return
+    end
     if not run.hidden then
         -- Visible run: only a run that is not expanded needs its snapshot
         -- refreshed before collapsing; an expanded run stays visible and its
@@ -2742,6 +2822,7 @@ function History:_run_seal()
     end
     run.sealed = true
     self._run = nil
+    self._last_sealed_run = run
     -- Freeze the row: the live activity row and its spinner go away and the
     -- duration returns to its usual place inside the summary.
     self:_run_render_summary(run)
@@ -2810,6 +2891,7 @@ function History:revive_inflight_run()
         end
     end
     self._run = run
+    self._last_sealed_run = nil
     run.sealed = false
     run.replay = nil
     run.active_thinking = nil
@@ -4689,6 +4771,11 @@ function History:on_agent_start(timestamp)
     vim.schedule(function()
         self:_pop_text_batch() -- land stragglers from the previous turn in order
         self:_drop_prose_tail()
+        -- New assistant message: a thinking block from here on belongs to
+        -- THIS message, never backfills the previous message's just-sealed
+        -- run. Clear AFTER _pop_text_batch: the pop may seal the previous
+        -- run (setting the pointer), and the clear must win.
+        self._last_sealed_run = nil
         if not self._buf or not vim.api.nvim_buf_is_valid(self._buf) then
             return
         end
@@ -8051,25 +8138,67 @@ function History:on_thinking_start(opts)
         -- Grouped render: the thinking block is a run member.
         local run ---@type pi.HistoryRun?
         local member ---@type pi.HistoryRunMember?
+        -- Scheme C backfill: this thinking trails the text of the SAME
+        -- assistant message, which already sealed its run when the text
+        -- landed (_pop_text_batch above). Opening a fresh run here would
+        -- strand an orphan summary row after the prose, so defer to the
+        -- just-sealed run instead: no new row, no count yet -- the count
+        -- lands only at thinking_end, and only for non-empty text (an
+        -- empty trailing block, e.g. signature only, vanishes entirely).
+        -- Replay never backfills, and on_agent_start clears the pointer
+        -- so the NEXT message's thinking opens its own run.
+        local backfill_run ---@type pi.HistoryRun?
         if self:_grouped() then
-            if replay then
-                run = self:_run_open({ replay = true })
+            if self._run == nil and self._last_sealed_run ~= nil and not replay then
+                backfill_run = self._last_sealed_run
             else
-                run = self:_run_open()
-            end
-            run.steps = run.steps + 1
-            run.thoughts = run.thoughts + 1
-            member = { type = "thinking", run = run }
-            run.members[#run.members + 1] = member
-            if replay then
-                if run.replay then
-                    self:_run_note_replay_timing(run, started_at, ended_at)
+                if replay then
+                    run = self:_run_open({ replay = true })
+                else
+                    run = self:_run_open()
                 end
-            elseif not run.replay then
-                run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+                run.steps = run.steps + 1
+                run.thoughts = run.thoughts + 1
+                member = { type = "thinking", run = run }
+                run.members[#run.members + 1] = member
+                if replay then
+                    if run.replay then
+                        self:_run_note_replay_timing(run, started_at, ended_at)
+                    end
+                elseif not run.replay then
+                    run.t0 = run.t0 or (vim.uv.hrtime() / 1e9)
+                end
+                run.active_thinking = true
+                self._active_thinking_run = run
             end
-            run.active_thinking = true
-            self._active_thinking_run = run
+        end
+        if backfill_run then
+            -- Trail-of-text thinking: keep the accumulator out of the buffer
+            -- entirely (anchor nil, no header row) whatever _show_thinking
+            -- says, so no ["", header] rows land after the prose. Deltas
+            -- still accumulate via _flush_stream_thinking, and
+            -- on_thinking_end settles the count. Known gap (accepted):
+            -- non-empty trailing thinking is not rendered as a member
+            -- block; only its count backfills the sealed run. An empty
+            -- trailing block likewise leaves no header row in either
+            -- _show_thinking mode.
+            self._is_thinking = true
+            self:_emit_status()
+            local measured = not self._unmeasured_thinking[gen]
+            self._unmeasured_thinking[gen] = nil
+            self._thinking_accum = {
+                lines = { "" },
+                gen = gen,
+                measured = measured,
+                anchor = nil,
+                start_time = vim.uv.hrtime() / 1e9,
+                buf_lines = 0,
+                leading_blank = true,
+                backfill_run = backfill_run,
+            }
+            self:_flush_stream_thinking()
+            self:_update_status_extmark()
+            return
         end
         if run and self:_run_defers_render(run) then
             -- Collapsed run: keep the streaming accumulator out of the buffer;
@@ -8239,11 +8368,51 @@ function History:on_thinking_end()
         if run then
             run.active_thinking = false
         end
+        -- Scheme C: trailing thinking that backfilled the just-sealed run
+        -- never opened a row of its own. Land its deltas, then settle here:
+        -- non-empty text counts into the sealed run (its summary row is
+        -- rewritten in place via its extmark); empty text (signature-only
+        -- tail) leaves no block, no count and no row at all.
+        if self._thinking_accum and self._thinking_accum.backfill_run then
+            self:_flush_stream_thinking()
+            local sealed_run = self._thinking_accum.backfill_run
+            local nonempty = Text.thinking_flat(self._thinking_accum.lines) ~= ""
+            self._thinking_accum = nil
+            self._is_thinking = false
+            self:_emit_status()
+            if nonempty then
+                assert(sealed_run ~= nil)
+                sealed_run.steps = sealed_run.steps + 1
+                sealed_run.thoughts = sealed_run.thoughts + 1
+                self:_run_render_summary(sealed_run)
+            end
+            self:_update_status_extmark()
+            return
+        end
         if run and self:_run_defers_render(run) then
             -- Collapsed run: freeze the thinking member data without rendering;
             -- the block is materialized on expand.
             self:_flush_stream_thinking()
             local accum = self._thinking_accum
+            -- A run whose ONLY member is this empty thinking block (e.g. a
+            -- signature-only block) stays live until the seal, then is
+            -- discarded there (see `_run_seal`), so an empty-only turn
+            -- renders no run row once finished. Flag it and stop here:
+            -- no member is frozen.
+            if
+                accum
+                and #run.members == 1
+                and run.members[1] == accum.member
+                and Text.thinking_flat(accum.lines) == ""
+            then
+                run.empty_thinking_only = true
+                self._thinking_accum = nil
+                self._is_thinking = false
+                self:_emit_status()
+                self:_run_render_summary(run)
+                self:_update_status_extmark()
+                return
+            end
             if accum then
                 self._is_thinking = false
                 self:_emit_status()
@@ -8274,6 +8443,33 @@ function History:on_thinking_end()
             end
             self:_run_render_summary(run)
             return
+        end
+        -- Visible freeze path: same sole-empty-member flag as the
+        -- collapsed branch above (an expanded-startup run renders its
+        -- thinking header live; the rows stay until the seal discards
+        -- the whole run).
+        if
+            run
+            and self._thinking_accum
+            and run.steps == 1
+            and run.thoughts == 1
+            and #run.members == 1
+            and run.members[1].type == "thinking"
+        then
+            self:_flush_stream_thinking()
+            if self._thinking_accum and Text.thinking_flat(self._thinking_accum.lines) == "" then
+                local virt_id = self._thinking_accum.virt_id
+                if virt_id then
+                    pcall(vim.api.nvim_buf_del_extmark, self._buf, ns, virt_id)
+                end
+                run.empty_thinking_only = true
+                self._thinking_accum = nil
+                self._is_thinking = false
+                self:_emit_status()
+                self:_run_render_summary(run)
+                self:_update_status_extmark()
+                return
+            end
         end
         local function render()
             -- Land queued thinking deltas before freezing the block.
@@ -8736,6 +8932,7 @@ function History:clear()
     self._run = nil
     self._runs = {}
     self._active_thinking_run = nil
+    self._last_sealed_run = nil
     self._agent_text_chunks = nil
     self._prose_tail = nil
     self._current_turn_first_agent_response_extmark_id = nil
