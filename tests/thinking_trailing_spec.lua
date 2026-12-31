@@ -3,7 +3,7 @@
 -- A final assistant message may carry a trailing thinking block after its
 -- text (often empty: only a signature). Rendering the text seals the main
 -- run; the trailing thinking_start must not open a NEW run at the buffer
--- end (the orphan `1 step · 1 thought` row after the prose). Non-empty
+-- end (the orphan `1 thought` row after the prose). Non-empty
 -- trailing thinking counts back into the just-sealed run instead. Driven
 -- through the REAL History module, reusing the quiet_render_grouped harness.
 
@@ -135,9 +135,9 @@ describe("grouped render: trailing thinking after text", function()
         agent_end(h)
 
         assert.are.equal(1, summary_count(h), "exactly one summary row")
-        assert.are.equal(1, #rows_with(h, "1 step · 1 thought"), "no orphan 1/1 row")
+        assert.are.equal(1, #rows_with(h, "▸ 1 thought"), "no orphan 1/1 row")
         assert.are.equal(1, #h._runs, "exactly one run")
-        local summary_row = first_row_with(h, "1 step · 1 thought")
+        local summary_row = first_row_with(h, "▸ 1 thought")
         local prose_row = first_row_with(h, "Done.")
         assert.is_true(summary_row < prose_row, "summary precedes the prose")
         assert.are.equal(before, #lines_of(h), "trailing empty thinking adds no buffer rows")
@@ -259,7 +259,7 @@ describe("grouped render: trailing thinking after text", function()
 
         assert.are.equal(2, summary_count(h), "replay opens its own summary row")
         assert.are.equal(2, #h._runs, "replay run recorded separately")
-        local rows = rows_with(h, "1 step · 1 thought")
+        local rows = rows_with(h, "▸ 1 thought")
         assert.are.equal(2, #rows, "main and replay rows both read 1/1")
         local prose_row = first_row_with(h, "Done.")
         assert.is_true(rows[1] < prose_row, "main summary precedes the prose")

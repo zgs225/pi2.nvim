@@ -147,18 +147,164 @@ describe("loop card projection", function()
             { now = now, expanded = true, max_rounds = 10 }
         )
         assert.are.equal("○ Deploy checks · waiting · next in 5m · R3/2", rows[1].text)
-        assert.are.equal("  ✗ failed after 4s boom", rows[2].text)
-        assert.are.equal("  ✗ R3 failed after 4s boom", rows[3].text)
-        assert.are.equal("  ⚠ R2 aborted after 5s", rows[4].text)
-        assert.are.equal("  ✓ R1 finished in 3s — did the thing", rows[5].text)
-        assert.are.equal("  ▾ <CR> collapse", rows[6].text)
+        -- expanded: the R3 result round is already in the round list below, so
+        -- the standalone (unnumbered) result row is not repeated.
+        assert.are.equal("  ✗ R3 failed after 4s boom", rows[2].text)
+        assert.are.equal("  ⚠ R2 aborted after 5s", rows[3].text)
+        assert.are.equal("  ✓ R1 finished in 3s — did the thing", rows[4].text)
+        assert.are.equal("  ▾ <CR> collapse", rows[5].text)
+        assert.are.equal(5, #rows, "expanded card repeats no standalone result row")
+        local texts = {}
+        for _, r in ipairs(rows) do
+            texts[#texts + 1] = r.text
+        end
+        assert.is_nil(
+            table.concat(texts, "\n"):find("  ✗ failed after 4s boom", 1, true),
+            "no unnumbered duplicate result row"
+        )
         -- fixed card highlight groups; errors stay distinct from completed rounds
         assert.are.equal("PiLoopCardError", rows[2].spans[1][3])
-        local failed_row = rows[3]
+        local failed_row = rows[2]
         assert.are.equal("PiLoopCardError", failed_row.spans[1][3])
         local last = failed_row.spans[#failed_row.spans]
         assert.are.equal("PiLoopCardError", last[3])
         assert.is_truthy(failed_row.text:sub(last[1] + 1, last[2]):find("boom", 1, true))
+    end)
+
+    it("omits the duplicate running result row while the active round is running", function()
+        local now = wall_ms()
+        local rows = LoopCard.render(
+            View.build({
+                live = true,
+                loop = running_loop(),
+                rounds = {
+                    { loop_id = "card1", iteration = 1, status = "running", started_at = now - 60000 },
+                },
+            }, { now = now }),
+            { now = now }
+        )
+        assert.are.equal("● Deploy checks · running 1m · R1/2", rows[1].text)
+        local joined = table.concat(
+            vim.tbl_map(function(r)
+                return r.text
+            end, rows),
+            "\n"
+        )
+        assert.is_nil(joined:find("↻ running", 1, true), "header already shows running; no duplicate result row")
+        -- collapsed running card is header + footer only
+        assert.are.equal(2, #rows, rows[1].text .. " / " .. (rows[2] and rows[2].text or "<none>"))
+    end)
+
+    it("keeps a non-active running result row via latest_round when not active (header shows waiting)", function()
+        local now = wall_ms()
+        local view = View.build({
+            live = true,
+            loop = running_loop({ state = "waiting", round_status = nil, next_due_at = now + 300000 }),
+            rounds = {
+                { loop_id = "card1", iteration = 1, status = "completed", duration_ms = 1000 },
+            },
+        }, { now = now })
+        -- A non-active view whose latest round is running (e.g. ledger round
+        -- outlives the snapshot): the header shows waiting, not running, so
+        -- the standalone running result row must be kept.
+        view.is_active = false
+        view.current_round = nil
+        view.latest_round = { loop_id = "card1", iteration = 1, status = "running", started_at = now - 30000 }
+        local rows = LoopCard.render(view, { now = now })
+        assert.are.equal("○ Deploy checks · waiting · next in 5m · R1/2", rows[1].text)
+        local joined = table.concat(
+            vim.tbl_map(function(r)
+                return r.text
+            end, rows),
+            "\n"
+        )
+        assert.is_truthy(joined:find("↻ running", 1, true), "waiting header does not duplicate the running row")
+    end)
+
+    it("keeps the result row when collapsed (completed round)", function()
+        local now = wall_ms()
+        local rows = LoopCard.render(
+            View.build({
+                live = true,
+                loop = running_loop({ state = "waiting", round_status = nil, next_due_at = now + 300000 }),
+                rounds = {
+                    {
+                        loop_id = "card1",
+                        iteration = 1,
+                        status = "completed",
+                        duration_ms = 3000,
+                        headline = "all good",
+                    },
+                },
+            }, { now = now }),
+            { now = now }
+        )
+        assert.are.equal("  ✓ finished in 3s — all good", rows[2].text, "collapsed completed result row retained")
+    end)
+
+    it("keeps the result row when max_rounds truncates the result round out of the expanded list", function()
+        -- The result round is rounds[3] (R1 completed) but max_rounds=1 only
+        -- renders R3; however latest_round is rounds[1], so to make the
+        -- not-visible path reachable we point latest_round at R1 directly.
+        local now = wall_ms()
+        local view = View.build({
+            live = true,
+            loop = running_loop({ state = "waiting", round_status = nil, iterations = 3, next_due_at = now + 300000 }),
+            rounds = {
+                { loop_id = "card1", iteration = 3, status = "completed", duration_ms = 3000, headline = "latest" },
+                { loop_id = "card1", iteration = 2, status = "completed", duration_ms = 2000 },
+                { loop_id = "card1", iteration = 1, status = "completed", duration_ms = 1000, headline = "earliest" },
+            },
+        }, { now = now })
+        view.latest_round = view.rounds[3]
+        view.current_round = nil
+        local rows = LoopCard.render(view, { now = now, expanded = true, max_rounds = 1 })
+        local joined = table.concat(
+            vim.tbl_map(function(r)
+                return r.text
+            end, rows),
+            "\n"
+        )
+        assert.is_truthy(
+            joined:find("finished in 1s — earliest", 1, true),
+            "standalone result row kept when result round is truncated out"
+        )
+        assert.is_nil(joined:find("R1 finished", 1, true), "R1 round row itself is truncated out")
+    end)
+
+    it("does not repeat a visible result round standalone when expanded (max_rounds window)", function()
+        local now = wall_ms()
+        local rows = LoopCard.render(
+            View.build({
+                live = true,
+                loop = running_loop({
+                    state = "waiting",
+                    round_status = nil,
+                    iterations = 3,
+                    next_due_at = now + 300000,
+                }),
+                rounds = {
+                    { loop_id = "card1", iteration = 3, status = "completed", duration_ms = 3000, headline = "latest" },
+                    { loop_id = "card1", iteration = 2, status = "completed", duration_ms = 2000 },
+                    { loop_id = "card1", iteration = 1, status = "completed", duration_ms = 1000 },
+                },
+            }, { now = now }),
+            { now = now, expanded = true, max_rounds = 1 }
+        )
+        -- max_rounds=1 shows R3 as a round row; the standalone result must not duplicate a visible round.
+        -- To exercise the not-visible path use max_rounds window that excludes latest: latest is current_round,
+        -- so with max_rounds=1 it IS visible. Instead assert no unnumbered duplicate here.
+        local joined = table.concat(
+            vim.tbl_map(function(r)
+                return r.text
+            end, rows),
+            "\n"
+        )
+        assert.is_nil(
+            joined:find("  ✓ finished in 3s — latest", 1, true),
+            "visible result round is not repeated standalone"
+        )
+        assert.is_truthy(joined:find("R3 finished", 1, true), "round row for the result round is present")
     end)
 
     it("renders closed loops with their close reason and hidden-round note", function()
@@ -280,7 +426,9 @@ describe("loop card history wiring", function()
         assert.is_not_nil(round_row)
         assert.is_true(row_has_hl(h, round_row, "PiLoopCardResult"))
         assert.is_nil(text_of(h):find("running 1m", 1, true), "stale running state must be replaced")
-        assert.are.equal(before, #lines_of(h), "same-shaped view replaces the same rows")
+        -- the running v1 card is header+footer (no duplicate running row); the
+        -- settled v2 card gains the completed result row in place.
+        assert.are.equal(before + 1, #lines_of(h), "settled card adds its completed result row in place")
 
         -- identical content is a no-op (same signature, marks untouched)
         local card = h._loop_cards.card1

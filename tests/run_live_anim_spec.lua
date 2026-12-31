@@ -2,12 +2,12 @@
 --
 -- A grouped run that is still open is the only summary row that animates. It
 -- keeps its own buffer text (`_run_summary_text`, no duration while live):
--- fold glyph, then the parts (`▸ 4 steps · ...`), with the spinner frame
+-- fold glyph, then the parts (`▸ 2 bash · ...`), with the spinner frame
 -- drawn inline after the fold through a `pi-chat` extmark, re-set on every
 -- spinner tick. Below it, ONE extmark carries the live activity `virt_lines`
 -- (`virt_lines_above = false`), re-set on the same tick:
 --
---   `▸ <frame> 4 steps · ...`                         (the summary row)
+--   `▸ <frame> 2 bash · ...`                         (the summary row)
 --   `  <icon> <name>  <detail> · <elapsed>`           (an executing call)
 --   `  <thinking icon> <preview>`                     (a streaming thought)
 --   `  working… · <elapsed>`                          (nothing executing)
@@ -340,11 +340,11 @@ describe("grouped render: live run activity row", function()
         -- and the activity row carry the live state.
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the row text is the run's summary text")
-        assert.are.equal(FOLD .. "1 step · bash", text, "the canonical summary is fold + parts only")
+        assert.are.equal(FOLD .. "bash", text, "the canonical summary is fold + parts only")
         assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "no thinking icon on the summary row")
         assert.is_false(has_duration(text), "an open run leaves the duration to the activity row, got: " .. text)
         assert.are.equal(FOLD, text:sub(1, #FOLD), "the row starts with the collapsed fold glyph")
-        assert.are.equal(1, #rows_with(h, "1 step · bash"), "exactly one summary row")
+        assert.are.equal(1, #rows_with(h, "▸ bash"), "exactly one summary row")
 
         h:clear()
     end)
@@ -621,16 +621,34 @@ describe("grouped render: live run activity row", function()
 
         local text = line_at(h, row)
         assert.are.equal(h:_run_summary_text(run), text, "the aborted row is the static summary")
-        assert.are.equal(
-            FOLD .. "1 step · bash · aborted · 1 failed",
-            text,
-            "aborted summary is fold + parts + aborted"
-        )
+        assert.are.equal(FOLD .. "bash · aborted · 1 failed", text, "aborted summary is fold + parts + aborted")
         assert.is_nil(text:find(Config.options.labels.thinking, 1, true), "the aborted summary has no thinking icon")
         assert.is_false(has_duration(text), "an aborted summary renders no duration, got: " .. text)
         assert.is_truthy(text:find("boom", 1, true) ~= nil or #rows_with(h, "boom") >= 1, "the abort message renders")
 
         h:clear()
+    end)
+
+    it("falls back to N steps only when breakdown and thoughts are both empty", function()
+        local h = new_history(TAB + 90)
+        local run = {
+            expanded = false,
+            tool_names = {},
+            thoughts = 0,
+            steps = 3,
+            aborted = false,
+            failed = 0,
+            elapsed_ms = 4000,
+            sealed = true,
+        }
+        local text = h:_run_summary_text(run)
+        assert.is_truthy(text:find("3 steps", 1, true), "pure fallback keeps N steps: " .. text)
+        run.tool_names = { "bash" }
+        assert.is_nil(h:_run_summary_text(run):find("steps", 1, true), "breakdown present: no steps fallback")
+        run.tool_names = {}
+        run.thoughts = 2
+        assert.is_nil(h:_run_summary_text(run):find("steps", 1, true), "thoughts present: no steps fallback")
+        assert.is_truthy(h:_run_summary_text(run):find("2 thoughts", 1, true))
     end)
 
     it("keeps the activity row anchored to the summary row across <Tab>", function()

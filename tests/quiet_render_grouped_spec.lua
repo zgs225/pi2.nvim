@@ -53,7 +53,9 @@ end
 
 --- Prefix of a classic tool block header (`<fold><icon> <name>`).
 local function block_prefix(tool_name)
-    return Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
+    local renderer = Tools.get_renderer(tool_name)
+    local prefix = renderer and renderer.always_expanded and Tools.GLYPHS.INDENT or Tools.GLYPHS.FOLD_OPEN
+    return prefix .. Tools.get_tool_icon(tool_name)
 end
 
 --- Rows of a rendered tool block header, whichever fold glyph it carries (a
@@ -61,9 +63,10 @@ end
 local function header_rows(h, tool_name)
     local open_prefix = Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
     local close_prefix = Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name)
+    local indent_prefix = Tools.GLYPHS.INDENT .. Tools.get_tool_icon(tool_name)
     local out = {}
     for i, l in ipairs(lines_of(h)) do
-        if vim.startswith(l, open_prefix) or vim.startswith(l, close_prefix) then
+        if vim.startswith(l, open_prefix) or vim.startswith(l, close_prefix) or vim.startswith(l, indent_prefix) then
             out[#out + 1] = i - 1
         end
     end
@@ -238,7 +241,7 @@ describe("grouped render: runs", function()
         local summaries = count_prefix(h, fold_close)
         assert.are.equal(3, summaries, "one collapsed summary row per run")
         local text = text_of(h)
-        assert.is_truthy(text:find("1 step · 1 thought", 1, true), "thinking-only run summary")
+        assert.is_truthy(text:find("▸ 1 thought", 1, true), "thinking-only run summary")
         assert.is_truthy(text:find("2 reads, grep", 1, true), "tool breakdown counts repeats")
         assert.is_truthy(text:find("1 failed", 1, true), "failed calls are counted")
         assert.are.equal(3, #h._runs, "prose splits the turn into three runs")
@@ -258,8 +261,10 @@ describe("grouped render: runs", function()
         assert.is_truthy(lines[edit_rows[1] + 1]:find("+4 -2", 1, true), "diffstat counts every replacement")
 
         -- The member blocks are NOT in the buffer while the run is collapsed.
+        -- (bash has a fold prefix; edit is always_expanded so its pinned row
+        -- shares the indent+icon prefix — assert its diff body is absent.)
         assert.are.equal(0, count_prefix(h, block_prefix("bash")))
-        assert.are.equal(0, count_prefix(h, block_prefix("edit")))
+        assert.are.equal(0, #rows_with(h, "+   return next() // safe"), "edit diff body hidden while collapsed")
         assert.are.equal(0, count_prefix(h, "$ "), "no bash block header while collapsed")
 
         h:clear()

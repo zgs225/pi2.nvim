@@ -497,7 +497,16 @@ describe("todo_write renderer", function()
             end
         end
         assert.is_not_nil(header, "missing block header")
-        assert.are.equal(Tools.GLYPHS.FOLD_OPEN, header:sub(1, #Tools.GLYPHS.FOLD_OPEN))
+        assert.are.not_equal(
+            Tools.GLYPHS.FOLD_OPEN,
+            header:sub(1, #Tools.GLYPHS.FOLD_OPEN),
+            "always_expanded header has no fold glyph"
+        )
+        assert.are.equal(
+            Tools.GLYPHS.INDENT,
+            header:sub(1, #Tools.GLYPHS.INDENT),
+            "always_expanded header uses the indent prefix"
+        )
 
         -- Nothing is expandable, so the global toggle must leave it untouched.
         local before = table.concat(lines, "\n")
@@ -546,7 +555,12 @@ describe("todo_write renderer", function()
         assert.is_nil(block.collapsed_inner_lines)
         for _, l in ipairs(lines) do
             if l:find("todo·write", 1, true) then
-                assert.are.equal(Tools.GLYPHS.FOLD_OPEN, l:sub(1, #Tools.GLYPHS.FOLD_OPEN))
+                assert.are.not_equal(
+                    Tools.GLYPHS.FOLD_OPEN,
+                    l:sub(1, #Tools.GLYPHS.FOLD_OPEN),
+                    "always_expanded header has no fold glyph"
+                )
+                assert.are.equal(Tools.GLYPHS.INDENT, l:sub(1, #Tools.GLYPHS.INDENT))
                 break
             end
         end

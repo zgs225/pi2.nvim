@@ -587,7 +587,9 @@ and closed loops update their existing card with the close reason. The card head
 `● <title> · <phase> · R<n>[/<m>]` (the glyph changes for waiting `○`, paused `⏸`, failed `✗`,
 closed `■` and unknown `◌`), the result row names the latest round's outcome, duration and a
 bounded summary (`✓`, `✗`, `⚠` or `↻`), and a footer hints `<CR> expand` / `collapse` plus
-`ledger truncated` when the ledger cap dropped data. `<CR>` on any row toggles the card in place;
+`ledger truncated` when the ledger cap dropped data. While the active round is running the header
+already shows `running <elapsed>`, so no duplicate `↻ running …` result row is rendered; expanded,
+a result round already in the round list is not repeated standalone. `<CR>` on any row toggles the card in place;
 expanded it lists one row per ledger round (newest first, capped at 20). Long summaries wrap within
 the history width with a two-space continuation indent. `gL` on a card opens the Loop Console at
 that loop. See [Highlight groups → Loop task views](highlight-groups.md#loop-task-views).
@@ -1360,7 +1362,7 @@ A long stretch of tool calls therefore collapses into one giant group. The bundl
 ```
  󰚩 Jul 24, 21:41
 
-▸ 4 steps · 2 bash, edit · 1 thought · 4s · 1 failed
+▸ 2 bash, edit · 1 thought · 4s · 1 failed
    󰆍 bash  bun test tests/auth_spec.lua — rejects an expired token
   󰏫 edit  src/auth.ts  +4 -2
 
@@ -1371,16 +1373,15 @@ Both tests pass now. The middleware rejects expired refresh tokens with a 401.
 
 A **run** is a maximal stretch of consecutive thinking blocks and tool calls — prose ends one, and so do `ask`, `todo_write`, a direct `!` command and the turn itself. A run spans assistant-message boundaries within a turn: consecutive assistant messages carrying only thinking and tool calls merge into one run, and a resumed or replayed session groups them exactly like a live one. In grouped mode parallel tool calls of one assistant message join that one run in emission order (one summary row, each call its own member block), and an end event for an unknown `toolCallId` (its start was never seen) joins the open run — or opens a new run after prose or a sealed run — counts in the summary and expands to its block with output instead of leaving a standalone ghost row (`ask` / `todo_write` stay standalone). Its summary row is built from the parts that have something to say, in this order:
 
-- `N steps` — thinking blocks plus tool calls in the run.
 - The tool breakdown, in first-appearance order with repeats counted: `2 reads, grep`, `2 bash, edit`. Plural forms are `reads`, `writes`, `edits`, `greps`, `finds`, `ls` and `bash`; a tool without one keeps its own name (`2 codemode`).
 - The thought count: `1 thought`, `2 thoughts`. It counts what the model did even with `show_thinking = false`, which only hides the headers.
 - The run's wall time, from its first member to its last finished tool: `320ms`, `1.2s`. This is the machinery's clock, not the turn duration on the completion marker. Live, it measures monotonic wall time; on a resumed or replayed session it is derived from the session's recorded timestamps (first assistant message start to the last finished tool or assistant message end) instead of the replay clock. A legacy record with no timing data omits the duration entirely, while an aborted run shows an explicit `aborted` in the duration's place and no duration (deterministic rendering: `N failed`, pinned failure rows and emission order, no `…ms`), and a sub-millisecond span is never printed as `0ms`. Expanded member tool blocks still show their own `Took …` from recorded `durationMs`.
 - `N failed` — only when something in the run failed.
 
-The summary row itself is the fold glyph plus those parts (`▸ 4 steps · 2 bash, edit · 1 thought · 4s`); it carries no thinking icon. While the run is **open** — the current turn's assistant has not sealed it — an animated spinner is drawn inline right after the fold glyph, and a **live activity row** is drawn just below it (virtual lines on it, display only):
+The summary row itself is the fold glyph plus those parts (`▸ 2 bash, edit · 1 thought · 4s`); it carries no thinking icon. `N steps` appears only as a last-resort fallback when both the breakdown and the thought count are empty. While the run is **open** — the current turn's assistant has not sealed it — an animated spinner is drawn inline right after the fold glyph, and a **live activity row** is drawn just below it (virtual lines on it, display only):
 
 ```
-▸ ⠋ 4 steps · 2 bash, find, dispatch_subagents
+▸ ⠋ 2 bash, find, dispatch_subagents
   󰆍 bash  git status --short --branch · 1.4s
   󰟶 thinking…
 ```
@@ -1388,10 +1389,10 @@ The summary row itself is the fold glyph plus those parts (`▸ 4 steps · 2 bas
 - One row per executing tool call, oldest first, each after a two-space indent with the tool's own icon, its display name and a one-line detail of the call's core parameters (its query, url, claim, pattern, task label or message summary — the RPC tool name is never changed, optional flags such as timeouts are not added, and `read`/`edit`/`write` paths are workspace-relative). The activity rows carry no spinner, so each icon lines up with a pinned row's icon. Past three concurrent calls the rest collapse into ` (+N)` on the last tool row; while a thought is streaming it always keeps the last row, so at most two tool rows show and ` (+N)` counts only the hidden tools.
 - The streaming thought gets its own row, always the last one, after the calls, with the thinking icon (`labels.thinking`) and a rolling tail of the text being generated — or `thinking…` before any text arrives.
 - With the run open but nothing executing — waiting for the model — the row reads `  working…`.
-- The spinner sits inline on the summary row after its fold glyph (`▸ ⠋ 4 steps…`) and advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers; the activity rows themselves carry no spinner. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
+- The spinner sits inline on the summary row after its fold glyph (`▸ ⠋ 2 bash…`) and advances with the `spinner` preset and its `refresh_rate`, the same timer and frames as the statusline and running tool headers; the activity rows themselves carry no spinner. The run's live elapsed time (` · 1.4s`) is appended to the first activity row, so it ticks up while a long call runs; while the run is live the summary row itself omits the duration.
 - Rows are capped to the window width and shortened with `…` — a tool's detail is middle-elided (head and tail kept, tail-heavy), the thinking preview keeps its tail — so a narrow window truncates where it still reads instead of clipping at the edge. The width budget uses `vim.fn.strdisplaywidth` and assumes single-cell glyphs (the default `ambiwidth=single` and a single-width Nerd Font); with `ambiwidth=double` or a double-width icon font a row can be one or more cells wider than the window, and since virtual lines do not wrap its tail (elapsed time / ` (+N)`) may clip.
 
-Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and the summary spinner and restores the static summary (`▸ 3 steps · 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row or a thinking icon on the summary row. Reattaching a live view (for example switching to a sub-session view and back while a run is in flight) rebuilds the chat from the transcript without losing the in-flight run: an unfinished tail run is revived from the replayed transcript, so its spinner, activity row and elapsed clock continue and the call's later end lands on that same run. The activity row is drawn as virtual lines and the spinner as inline virtual text, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
+Sealing the run — the turn ending, a following user message, prose/system/error/compaction content, abort, or a breaker tool — removes the activity row and the summary spinner and restores the static summary (`▸ 2 bash · 1 thought · 8.4s`) with the duration back in its usual place. A replayed or historical session never shows the activity row or a thinking icon on the summary row. Reattaching a live view (for example switching to a sub-session view and back while a run is in flight) rebuilds the chat from the transcript without losing the in-flight run: an unfinished tail run is revived from the replayed transcript, so its spinner, activity row and elapsed clock continue and the call's later end lands on that same run. The activity row is drawn as virtual lines and the spinner as inline virtual text, so the buffer keeps the static summary: copying a message and `:PiCopy` still return the source text, and the turn's undo/`changelist` is untouched.
 
 ### Pinned rows
 
@@ -1404,12 +1405,12 @@ What a reader can act on is never folded away. While the run is collapsed its in
 - `assistant_files_max` (default `10`) caps the file rows; the rest collapse into one `  ⋯ +N more files` row (also width-fitted). `0` shows every file; failure rows are never capped.
 - `gf` on a file row opens that file — the row keeps the real path internally, so shortening or elision cannot break it. On the directory header, the cap row and failure rows `gf` does nothing: they are not files.
 
-When a failed call is expanded inside the run, its block footer shows the same failure reason as a single width-fitted line (`  <reason>`, reason stripped of a duplicate leading failure mark, falling back to `error` / `rejected` / `aborted`), with the failure glyph in `PiToolError`, the reason in `PiToolCall` and the block background in `PiToolBody`. `assistant_render = "classic"` (and standalone breaker tools such as `ask` / `todo_write`) keep the classic `  <status>` footer. `<Tab>` on any pinned row still expands the run; replay/resume, abort and the live activity row are unchanged. File rows use `PiToolHeader` / `PiToolCall`, and the directory header and cap row use `PiToolStatus` — no new groups.
+When a failed call is expanded inside the run, its block footer shows the same failure reason as a single width-fitted line (`  <reason>`, reason stripped of a duplicate leading failure mark, falling back to `error` / `rejected` / `aborted`) — but only when the block body does not already contain that reason (a rejected `edit` whose body is the diff is the canonical case). When the body already shows the reason, the footer degrades to the classic whole-row status line (`  <status>`), with the whole row in `PiToolError` and no duplicated reason. `assistant_render = "classic"` (and standalone breaker tools such as `ask` / `todo_write`) keep the classic `  <status>` footer. `<Tab>` on any pinned row still expands the run; replay/resume, abort and the live activity row are unchanged. File rows use `PiToolHeader` / `PiToolCall`, and the directory header and cap row use `PiToolStatus` — no new groups.
 
 A run of 20 calls across 8 files collapses to:
 
 ```
-▸ 20 steps · 8 writes, 12 edits · 614ms
+▸ 8 writes, 12 edits · 614ms
   󰉋 apps/web-antd/src/views/intelligent-qa/utils/qa-tool-renderers/
     󰏫 write, 2 edits  types.ts  +80 -10
     󰏫 write, 3 edits  format.ts  +358 -18
@@ -1427,7 +1428,7 @@ A successful `read`, a passing `bash` and a thought get no row at all: the summa
 
 `<Tab>` on the summary row — or on any pinned row — expands the run into the original member blocks in emission order: thinking one-liners and tool blocks with their own thresholds (a `bash` block inside an expanded run is still collapsed to its first line by its own threshold, and `<Tab>` on its header toggles that block). `<Tab>` on the summary row collapses it again, restoring the pinned view exactly. Expanded state is snapshotted coherently: live member updates and member `<Tab>` toggles survive collapse → re-expand losslessly, and a late tool/thinking end on a sealed run updates only that run's member rows — never consuming or deleting prose or user content rendered after the run. Runs are also included in [`pi.toggle_history_blocks()`](api.md) (expand/collapse everything at once), and the copy key (`gy`) on a run copies the members' source text, never the summary line.
 
-While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the spinner on the summary row and the activity row below it, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — steps and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
+While a run is collapsed its member rows take no live updates: streaming thinking previews and partial tool output — including concurrent updates from parallel calls — stay hidden, with each member's updates confined to its own member block, and the finished content is there the moment you expand it. What stays live is the spinner on the summary row and the activity row below it, which names the executing calls and carries the rolling thought tail. The summary itself keeps counting — the breakdown and failures, with the duration ticking on the activity row — so a long turn shows one row that ticks rather than a wall of blocks. Collapsing and expanding leave the activity row in place: it always sits below the summary row, so `<Tab>` swaps only the member rows.
 
 ### Classic layout
 
@@ -1494,7 +1495,7 @@ Every full-block tool has two collapse thresholds:
 
 When a tool's input or output exceeds its threshold, the block is auto-collapsed on first render (the fold indicator changes from `▾` to `▸`). You can toggle between the collapsed and fully-expanded view with `<Tab>` while the cursor is on the block in the history buffer. The same `<Tab>` also toggles a [grouped run](#grouped-assistant-rendering), the [startup block](#startup-block) and [thinking blocks](#thinking) when the cursor is on one of those instead — pi2.nvim dispatches based on what you're hovering over. In the prompt buffer `<Tab>` is not this toggle: it cycles the current model's thinking level (see [Prompt](#prompt)).
 
-A few renderers opt out with `always_expanded`. It bypasses the auto-collapse path entirely — window-width elision included — so the block keeps the `▾` fold indicator and `<Tab>` has nothing to toggle on it. `edit` and `write` use it because the rendered diff is the content you came to read (a collapsed block used to replace exactly that diff with a `…N lines` marker), and `todo_write` uses it so the checklist is always whole. `dispatch_subagents` simply declares no thresholds, so it never folds by line count but is still elided when a line is too wide for the window, and `<Tab>` expands it back.
+A few renderers opt out with `always_expanded`. It bypasses the auto-collapse path entirely — window-width elision included — so the block header carries a plain two-space indent instead of a `▾` fold glyph and `<Tab>` has nothing to toggle on it. `edit` and `write` use it because the rendered diff is the content you came to read (a collapsed block used to replace exactly that diff with a `…N lines` marker), and `todo_write` uses it so the checklist is always whole. `dispatch_subagents` simply declares no thresholds, so it never folds by line count but is still elided when a line is too wide for the window, and `<Tab>` expands it back.
 
 A collapsed line that is still wider than the window is elided in the **middle** (`apps/web-antd/src/views…/ReportMetricsFormDrawer.vue`) rather than cut off at the right edge, so the file name of a path — or the end of a command — stays readable. Expanding the block (`<Tab>`) always shows the full line.
 
@@ -1706,7 +1707,7 @@ Hiding thinking doesn't change anything on the backend or affect how the agent w
 
 ### Presentation
 
-When visible, each thinking block renders as a **single header line** with an inline preview of the content (truncated to fit the window width). During streaming the preview rolls with the latest text; once finished it freezes to a head summary. Press `<Tab>` on the header to expand the full multi-line thinking text, and `<Tab>` again to collapse it back. In the default [grouped layout](#grouped-assistant-rendering) a thinking block is a run member: while its run is collapsed it costs one `· 1 thought` in the summary row and shows no header, and it appears (still one line) when you expand the run. `pi.toggle_history_blocks()` (`<C-o>` in the example keymaps) expands/collapses every expandable block — grouped runs, tool, thinking and startup blocks — at once; blocks that never fold (like `todo_write`, or the always-expanded `edit`/`write`) are skipped.
+When visible, each thinking block renders as a **single header line** with an inline preview of the content (truncated to fit the window width). During streaming the preview rolls with the latest text; once finished it freezes to a head summary. A live-measured block under one second shows a bare `Thought` (no fabricated `0s`); `1..59s` shows `Thought for Ns` and a minute or more shows `Thought for Nm NNs`. In classic mode an empty (signature-only) thinking block leaves no header row or blank line behind at all. Press `<Tab>` on the header to expand the full multi-line thinking text, and `<Tab>` again to collapse it back. In the default [grouped layout](#grouped-assistant-rendering) a thinking block is a run member: while its run is collapsed it costs one `· 1 thought` in the summary row and shows no header, and it appears (still one line) when you expand the run. `pi.toggle_history_blocks()` (`<C-o>` in the example keymaps) expands/collapses every expandable block — grouped runs, tool, thinking and startup blocks — at once; blocks that never fold (like `todo_write`, or the always-expanded `edit`/`write`) are skipped.
 
 ### Thinking levels
 
@@ -1773,7 +1774,7 @@ Same-tick calls coalesce: when several `edit`/`write` tools finish in the same e
 
 At the top of every π chat history, pi2.nvim renders a **startup block** — a summary of what the agent has available in the current session. It lives just above the first message and is always in the history buffer.
 
-By default the block is fully expanded. Set `expand_startup_details = false` to have it start collapsed, and toggle it at any time with either:
+By default the block starts collapsed (`expand_startup_details = false`): one row, `▸ Loaded resources: …`. Set `expand_startup_details = true` to start expanded (`▾ Loaded resources:` followed by the sections). Before the startup data arrives only a `Loading resources…` row shows, and a session with no sections to report renders no startup block at all. Toggle it at any time with either:
 
 - `<Tab>` on the block in the history buffer (the same `<Tab>` that expands/collapses tool blocks under the cursor).
 - `:PiToggleStartupDetails` / `pi.toggle_startup_details()`.

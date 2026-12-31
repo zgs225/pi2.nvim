@@ -58,9 +58,14 @@ end
 local function header_rows(h, tool_name)
     local open_prefix = Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
     local close_prefix = Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name)
+    local indent_prefix = Tools.GLYPHS.INDENT .. Tools.get_tool_icon(tool_name)
     local out = {}
     for i, line in ipairs(lines_of(h)) do
-        if vim.startswith(line, open_prefix) or vim.startswith(line, close_prefix) then
+        if
+            vim.startswith(line, open_prefix)
+            or vim.startswith(line, close_prefix)
+            or vim.startswith(line, indent_prefix)
+        then
             out[#out + 1] = i - 1
         end
     end
@@ -669,7 +674,7 @@ describe("grouped render: per-file pinned ledger", function()
         local summary_row = h:_run_summary_row(run)
         assert.is_truthy(summary_row, "summary row present")
         assert.are.equal(
-            Tools.GLYPHS.FOLD_CLOSE .. "4 steps · 2 writes, 2 edits · 12s",
+            Tools.GLYPHS.FOLD_CLOSE .. "2 writes, 2 edits · 12s",
             lines_of(h)[summary_row + 1],
             "replayed summary freezes the derived duration"
         )

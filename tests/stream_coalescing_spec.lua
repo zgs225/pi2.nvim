@@ -157,7 +157,7 @@ describe("stream coalescing", function()
         h:on_thinking_end()
         pump(80)
         local buf = h:buf()
-        assert.are.equal(1, #rows_with(buf, "Thought for"), "thinking block frozen")
+        assert.are.equal(1, #rows_with(buf, "Thought"), "thinking block frozen")
         -- all deltas merged into the stored accum lines
         local block = h._thinking_blocks[#h._thinking_blocks]
         local joined = table.concat(block.lines, "\n")
@@ -179,7 +179,7 @@ describe("stream coalescing", function()
         h:on_thinking_end()
         pump(80)
         local buf = h:buf()
-        assert.are.equal(1, #rows_with(buf, "Thought for"), "block created and frozen")
+        assert.are.equal(1, #rows_with(buf, "Thought"), "block created and frozen")
         local block = h._thinking_blocks[#h._thinking_blocks]
         assert.is_true(table.concat(block.lines, "\n"):find("early thinking", 1, true) ~= nil)
         Config.options.show_thinking = false

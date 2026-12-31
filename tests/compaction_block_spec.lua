@@ -1,10 +1,9 @@
 -- Compaction summary block: the header reports what pi did (reason,
 -- before → after tokens, duration) and the expanded body adds the metadata
--- rows (kept-from id, file counts, summarisation usage, retry / abort / error).
+-- rows (file counts, summarisation usage, retry / abort / error).
 --
 -- A block without a `pi.CompactionRecord` (older sessions, replayed messages)
--- must keep rendering exactly the line it always did, so every rich form is
--- asserted next to its legacy counterpart.
+-- renders the same compacted header without the rich segments.
 
 local Config = require("pi.config")
 local History = require("pi.ui.chat.history")
@@ -45,9 +44,10 @@ describe("history compaction block", function()
 
     --- Header row for the given pieces.
     ---@param text string
+    ---@param expanded? boolean
     ---@return string
-    local function header(text)
-        return "────── " .. icon() .. " " .. text .. " ──────"
+    local function header(text, expanded)
+        return (expanded and "▾ " or "▸ ") .. icon() .. " " .. text
     end
 
     --- 0-indexed row of the block's blank margin row.
@@ -93,7 +93,7 @@ describe("history compaction block", function()
             })
             assert.are.equal("", lines[1], "row 0 stays the blank margin")
             assert.are.equal(header("compacted · 150k → 42k (est.) · threshold · 1m 03s"), lines[2])
-            assert.are.equal(3, #lines)
+            assert.are.equal(2, #lines, "collapsed: blank margin + header, no Tab hint")
         end)
 
         it("marks an estimate only when `estimated` is set", function()
@@ -134,10 +134,10 @@ describe("history compaction block", function()
             assert.are.equal(header("compacted · 150k tokens · manual · 12s"), lines[2])
         end)
 
-        it("renders a legacy block (no record) exactly as before", function()
+        it("renders a legacy block (no record) with the fold prefix and no segments", function()
             local lines = build({ summary = "", tokens_before = 150000, expanded = false })
             assert.are.equal(header("compacted · 150,000 tokens"), lines[2])
-            assert.are.equal(3, #lines)
+            assert.are.equal(2, #lines, "legacy collapsed: blank margin + header only")
         end)
     end)
 
@@ -160,14 +160,14 @@ describe("history compaction block", function()
                     usage = { input = 8200, output = 1100, cost = { total = 0.003 } },
                 },
             })
-            assert.are.equal(header("compacted · 150k → 42k (est.) · threshold · 12s"), lines[2])
+            assert.are.equal(header("compacted · 150k → 42k (est.) · threshold · 12s", true), lines[2])
             assert.are.equal("  line one", lines[3])
             assert.are.equal("  line two", lines[4])
             assert.are.equal("", lines[5], "one blank line separates the summary from the metadata")
-            assert.are.equal("  kept from: e1", lines[6])
-            assert.are.equal("  files: 12 read · 4 modified · 18 omitted", lines[7])
-            assert.are.equal("  summary: 8.2k in / 1.1k out · $0.003", lines[8])
-            assert.are.equal(8, #lines)
+            assert.are_not.equal("  kept from: e1", lines[6], "kept-from row is no longer rendered")
+            assert.are.equal("  files: 12 read · 4 modified · 18 omitted", lines[6])
+            assert.are.equal("  summary: 8.2k in / 1.1k out · $0.003", lines[7])
+            assert.are.equal(7, #lines)
         end)
 
         it("drops omitted counts at zero and absent usage segments", function()
@@ -193,7 +193,7 @@ describe("history compaction block", function()
                 expanded = true,
                 meta = { reason = "manual", usage = {} },
             })
-            assert.are.same({ "", header("compacted · 90k tokens · manual"), "  sum" }, lines)
+            assert.are.same({ "", header("compacted · 90k tokens · manual", true), "  sum" }, lines)
         end)
 
         it("reports a retry, an abort and the error as warn rows", function()
@@ -253,17 +253,17 @@ describe("history compaction block", function()
             local start = block_row(block)
             assert.are.equal("PiCompactionText", row_hl(start + 1), "header")
             assert.are.equal("PiCompactionText", row_hl(start + 2), "summary line")
-            assert.are.equal("PiCompactionMeta", row_hl(start + 4), "kept from")
-            assert.are.equal("PiCompactionMeta", row_hl(start + 5), "files")
-            assert.are.equal("PiCompactionMeta", row_hl(start + 6), "usage")
-            assert.are.equal("PiCompactionWarn", row_hl(start + 7), "will retry")
-            assert.are.equal("PiCompactionWarn", row_hl(start + 8), "aborted")
-            assert.are.equal("PiCompactionWarn", row_hl(start + 9), "error")
+            assert.are.equal("PiCompactionMeta", row_hl(start + 4), "files (kept-from row removed)")
+            assert.are.equal("PiCompactionMeta", row_hl(start + 5), "usage")
+            assert.are.equal("PiCompactionWarn", row_hl(start + 6), "will retry")
+            assert.are.equal("PiCompactionWarn", row_hl(start + 7), "aborted")
+            assert.are.equal("PiCompactionWarn", row_hl(start + 8), "error")
+            assert.is_nil(line_at(start + 9), "no extra row after the error")
         end)
     end)
 
     describe("collapsing", function()
-        it("shows the hint when collapsed and expands in place, keeping the anchor", function()
+        it("collapsed shows only margin + header (no Tab hint) and expands in place, keeping the anchor", function()
             h:_append_compaction_summary("first\nsecond", 150000, {
                 reason = "manual",
                 tokens_after = 1000,
@@ -271,13 +271,19 @@ describe("history compaction block", function()
             })
             local block = h:compaction_blocks()[1]
             local start = block_row(block)
-            assert.are.equal("  Tab to expand", line_at(start + 2))
-            assert.are.equal("PiCompactionHint", row_hl(start + 2))
-
+            assert.are.equal("", line_at(start), "blank margin row")
+            assert.are.equal(1, start + 1, "header row")
+            assert.are.equal("▸ " .. icon() .. " compacted · 150k → 1.0k (est.) · manual", line_at(start + 1))
+            -- cursor on the header toggles expansion
             vim.api.nvim_win_set_cursor(0, { start + 2, 0 })
             assert.is_true(h:toggle_compaction_block())
             assert.is_true(block.expanded)
             assert.are.equal(start, block_row(block), "the anchor survives the re-render")
+            assert.are.equal(
+                "▾ " .. icon() .. " compacted · 150k → 1.0k (est.) · manual",
+                line_at(start + 1),
+                "expanded header uses the open fold"
+            )
             assert.are.equal("  first", line_at(start + 2))
             assert.are.equal("  second", line_at(start + 3))
             local lines = buffer_lines()
@@ -286,7 +292,12 @@ describe("history compaction block", function()
             vim.api.nvim_win_set_cursor(0, { start + 2, 0 })
             assert.is_true(h:toggle_compaction_block())
             assert.is_false(block.expanded)
-            assert.are.equal("  Tab to expand", line_at(start + 2))
+            assert.are.equal(
+                "▸ " .. icon() .. " compacted · 150k → 1.0k (est.) · manual",
+                line_at(start + 1),
+                "collapsed header uses the closed fold"
+            )
+            assert.is_nil(line_at(start + 2), "no Tab hint row when collapsed")
         end)
     end)
 

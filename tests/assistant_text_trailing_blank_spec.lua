@@ -116,11 +116,11 @@ describe("assistant text trailing blank trimming", function()
             h:on_tool_start("bash", "b" .. i, { command = "echo " .. i })
         end
         wait_for(function()
-            return find_row(h, "3 steps") ~= nil
-        end, "3-step summary rendered")
+            return find_row(h, "3 bash") ~= nil
+        end, "3-tool summary rendered")
 
         local text_row = find_row(h, "修复")
-        local summary_row = find_row(h, "3 steps")
+        local summary_row = find_row(h, "3 bash")
         assert.is_not_nil(text_row, "assistant text row present")
         assert.is_not_nil(summary_row, "summary row present")
         assert.are.equal(1, count_blank_between(h, text_row, summary_row), "exactly one blank line before the run")
@@ -146,9 +146,9 @@ describe("assistant text trailing blank trimming", function()
 
         h:on_tool_start("bash", "t1", { command = "echo internal" })
         wait_for(function()
-            return find_row(h, "1 step") ~= nil
+            return find_row(h, "bash") ~= nil
         end, "group summary rendered")
-        local summary = find_row(h, "1 step")
+        local summary = find_row(h, "bash")
         assert.are.equal(1, count_blank_between(h, p2, summary), "exactly one blank line before the group summary")
         assert.are.equal(p2 + 2, summary, "summary row is two rows below the second paragraph")
     end)

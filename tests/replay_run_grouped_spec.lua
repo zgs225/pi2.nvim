@@ -6,7 +6,7 @@
 -- Before replay carried timing/`seal_run = false`, each replayed assistant
 -- message sealed its own run at the mid-turn `on_agent_end()` boundary, so two
 -- adjacent thinking+bash assistant messages rendered as two undated runs
--- instead of one `4 steps · 2 bash · 2 thoughts · 35.4s` run.
+-- instead of one `2 bash · 2 thoughts · 35.4s` run.
 --
 -- Fixture: direct History replay calls mirroring manager.replay_messages:
 -- `on_thinking_start({ unmeasured = true, replay = true, started_at,
@@ -55,9 +55,10 @@ end
 local function header_rows(h, tool_name)
     local open_prefix = Tools.GLYPHS.FOLD_OPEN .. Tools.get_tool_icon(tool_name)
     local close_prefix = Tools.GLYPHS.FOLD_CLOSE .. Tools.get_tool_icon(tool_name)
+    local indent_prefix = Tools.GLYPHS.INDENT .. Tools.get_tool_icon(tool_name)
     local out = {}
     for i, l in ipairs(lines_of(h)) do
-        if vim.startswith(l, open_prefix) or vim.startswith(l, close_prefix) then
+        if vim.startswith(l, open_prefix) or vim.startswith(l, close_prefix) or vim.startswith(l, indent_prefix) then
             out[#out + 1] = i - 1
         end
     end
@@ -184,7 +185,7 @@ describe("grouped render: replayed runs", function()
         assert.are.equal(1, #h._runs, "adjacent replayed assistant messages form ONE run")
         local text = text_of(h)
         assert.is_truthy(
-            text:find("4 steps · 2 bash · 2 thoughts · 35.4s", 1, true),
+            text:find("2 bash · 2 thoughts · 35.4s", 1, true),
             "merged summary carries stats and derived duration, got:\n" .. text
         )
         assert.is_nil(text:find("0ms", 1, true), "derived duration never renders 0ms")
@@ -198,8 +199,8 @@ describe("grouped render: replayed runs", function()
         replay_two_messages(h, false, "first command --one", "second command --two")
 
         assert.are.equal(1, #h._runs, "legacy replay still merges into one run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. "4 steps · 2 bash · 2 thoughts"
-        local line = summary_line(h, "4 steps")
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "2 bash · 2 thoughts"
+        local line = summary_line(h, "2 bash")
         assert.are.equal(expected, line, "legacy replay summary has no duration part")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
         assert.is_nil(line:find("35.4s", 1, true), "no fabricated replay duration")
@@ -271,7 +272,7 @@ describe("grouped render: replayed runs", function()
         local text = text_of(h)
         assert.is_truthy(text:find("first task", 1, true), "todo_write checklist is visible while runs are collapsed")
         assert.is_truthy(
-            text:find("echo after todo", 1, true) or #rows_with(h, "1 step") >= 1,
+            text:find("echo after todo", 1, true) or #rows_with(h, "▸ bash") >= 1,
             "bash run summary present"
         )
         assert.is_truthy(text:find("Here is some prose between runs.", 1, true), "prose stays rendered")
@@ -298,8 +299,8 @@ describe("grouped render: replayed runs", function()
         pump(200)
 
         assert.are.equal(1, #h._runs, "one thinking-only run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought · 7.2s"
-        assert.are.equal(expected, summary_line(h, "1 step"))
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 thought · 7.2s"
+        assert.are.equal(expected, summary_line(h, "1 thought"))
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
         h:clear()
@@ -324,8 +325,8 @@ describe("grouped render: replayed runs", function()
         pump(200)
 
         assert.are.equal(1, #h._runs, "one thinking-only run")
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought"
-        assert.are.equal(expected, summary_line(h, "1 step"), "zero span renders no duration token")
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 thought"
+        assert.are.equal(expected, summary_line(h, "1 thought"), "zero span renders no duration token")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
         h:clear()
@@ -355,8 +356,8 @@ describe("grouped render: replayed runs", function()
             elapsed > 0 and elapsed < 1,
             "sub-ms elapsed is recorded as a positive number, got " .. tostring(elapsed)
         )
-        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 step · 1 thought"
-        assert.are.equal(expected, summary_line(h, "1 step"), "sub-ms span renders no duration token")
+        local expected = Tools.GLYPHS.FOLD_CLOSE .. "1 thought"
+        assert.are.equal(expected, summary_line(h, "1 thought"), "sub-ms span renders no duration token")
         assert.is_nil(text_of(h):find("0ms", 1, true), "never renders 0ms")
 
         h:clear()
@@ -368,7 +369,7 @@ describe("grouped render: replayed runs", function()
         replay_two_messages(h, true, "first command --one", "second command --two")
 
         local collapsed = lines_of(h)
-        local summary_row = rows_with(h, "4 steps")[1]
+        local summary_row = rows_with(h, "▸ 2 bash")[1]
         assert.is_truthy(summary_row, "merged summary row present")
 
         -- Copy target on the summary includes both member commands.

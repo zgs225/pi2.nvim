@@ -30,8 +30,9 @@ end
 
 --- Number of consecutive blank lines immediately after the thinking header.
 local function blanks_after_thinking(h)
-    local hdr = find_line(h, "Thought for")
+    local hdr = find_line(h, "Thought")
     assert.is_not_nil(hdr, "thinking header rendered")
+    assert.is_nil(find_line(h, "Thought for 0s"), "sub-second measured thinking shows no 0s duration")
     local lines = lines_of(h)
     local n = 0
     local i = hdr + 1
@@ -137,7 +138,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
 
         -- Gap after the FIRST thinking header (i.e. between the two headers).
         local lines = lines_of(h)
-        local first = find_line(h, "Thought for")
+        local first = find_line(h, "Thought")
         assert.is_not_nil(first)
         local blanks = 0
         local i = first + 1
@@ -146,7 +147,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
             i = i + 1
         end
         assert.are.equal(1, blanks, "exactly one blank between consecutive thinking blocks")
-        assert.is_not_nil(lines[i]:find("Thought for", 1, true), "second thinking header follows")
+        assert.is_not_nil(lines[i]:find("Thought", 1, true), "second thinking header follows")
     end)
 
     it("renders nothing for hidden thinking and does not error", function()
@@ -158,7 +159,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
         h:on_text_delta("Visible answer.")
         pump(200)
 
-        assert.is_nil(find_line(h, "Thought for"), "no thinking header when hidden")
+        assert.is_nil(find_line(h, "Thought"), "no thinking header when hidden")
         assert.is_not_nil(find_line(h, "Visible answer."), "text still renders")
     end)
 
@@ -182,7 +183,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
         -- Collapse back: single-line header restored, still followed by text.
         h:set_blocks_expanded(false)
         assert.is_false(block.expanded)
-        assert.is_not_nil(find_line(h, "Thought for"), "header restored after collapse")
+        assert.is_not_nil(find_line(h, "Thought"), "header restored after collapse")
         assert.is_not_nil(find_line(h, "After."), "following text intact")
     end)
 
@@ -205,7 +206,7 @@ describe("thinking block spacing rhythm (issue #48)", function()
             local lines = lines_of(h)
             local hdr
             for i, l in ipairs(lines) do
-                if l:find("Thought for", 1, true) then
+                if l:find("Thought", 1, true) then
                     hdr = i
                     break
                 end
@@ -276,6 +277,70 @@ describe("thinking block spacing rhythm (issue #48)", function()
         end
 
         assert.are.equal(turn_gap_after_text(), turn_gap_after_thinking(), "turn gap must match")
+    end)
+
+    it("formats measured headers by elapsed whole seconds (backdated start)", function()
+        -- thinking_header is local to history.lua; drive it through a live
+        -- block whose accumulator start_time is backdated before end.
+        local function header_for_age(age_s)
+            local h = History.new(951)
+            h:on_agent_start(os.time())
+            pump()
+            h:on_thinking_start()
+            pump()
+            h:on_thinking_delta("timed thought")
+            pump(20)
+            if h._thinking_accum then
+                h._thinking_accum.start_time = vim.uv.hrtime() / 1e9 - age_s
+            end
+            h:on_thinking_end()
+            pump(100)
+            local block = h._thinking_blocks[#h._thinking_blocks]
+            return block and block.header or nil
+        end
+        assert.are.equal("Thought", header_for_age(0), "sub-second measured header is bare Thought")
+        assert.are.equal("Thought for 3s", header_for_age(3), "1..59s measured header shows seconds")
+        assert.are.equal("Thought for 1m 5s", header_for_age(65), ">=60s measured header shows minutes")
+    end)
+
+    it("leaves no row, blank or block record for an empty classic thinking block", function()
+        local h = History.new(952)
+        h:on_agent_start(os.time())
+        pump()
+        h:on_text_delta("before")
+        pump(100)
+        local before_blocks = #h._thinking_blocks
+        local before_lines = lines_of(h)
+        h:on_thinking_start()
+        pump(50)
+        h:on_thinking_end()
+        pump(150)
+        assert.are.equal(before_blocks, #h._thinking_blocks, "empty thinking registers no block")
+        local after_lines = lines_of(h)
+        assert.is_nil(find_line(h, "Thought"), "empty thinking shows no header")
+        assert.are.same(before_lines, after_lines, "empty thinking leaves the buffer unchanged")
+        h:on_text_delta("after")
+        pump(100)
+        assert.is_not_nil(find_line(h, "after"), "following text still renders")
+    end)
+
+    it("restores the exact buffer after an empty classic thinking block on non-blank content", function()
+        local h = History.new(953)
+        h:on_agent_start(os.time())
+        pump()
+        h:on_tool_start("read", "r1", { path = "foo.lua" })
+        pump(100)
+        local before = lines_of(h)
+        assert.is_not_nil(find_line(h, "foo.lua"), "inline tool row present")
+        h:on_thinking_start()
+        pump(50)
+        h:on_thinking_end()
+        pump(150)
+        assert.are.same(before, lines_of(h), "empty thinking leaves no row or blank after non-blank content")
+        assert.are.equal(0, #h._thinking_blocks, "empty thinking registers no block")
+        h:on_text_delta("after")
+        pump(100)
+        assert.is_not_nil(find_line(h, "after"), "following text still renders")
     end)
 
     it("renders thinking blocks during session replay", function()

@@ -276,7 +276,7 @@ describe("loop event cards", function()
         end
     end)
 
-    it("clears the loading placeholder and welcome startup header on empty history", function()
+    it("clears the loading placeholder and loading startup row on empty history", function()
         h:show_loading_placeholder({ { { "Hi! Ask me anything", "PiWelcome" } } })
         assert.is_false(h:has_conversation_content())
         h:add_loop_event({
@@ -295,7 +295,8 @@ describe("loop event cards", function()
 
         h:clear()
         h:show_loading_startup()
-        assert.is_truthy(text_of(h):find("Hi! Ask me anything", 1, true))
+        assert.is_truthy(text_of(h):find("Loading resources…", 1, true), "loading startup shows only the loading row")
+        assert.is_nil(text_of(h):find("Hi! Ask me anything", 1, true), "no welcome text in the loading startup row")
         h:add_loop_event({
             at = 2,
             loop_id = "abcd1234",
@@ -306,6 +307,67 @@ describe("loop event cards", function()
         pump()
         assert.is_nil(text_of(h):find("Hi! Ask me anything", 1, true))
         assert.is_not_nil(row_with(h, "Loop second"))
+    end)
+
+    it("renders the startup block as one compact row, loading row, or nothing", function()
+        local saved_expand = Config.options.expand_startup_details
+        local function fresh()
+            Config.options.expand_startup_details = false
+            local hh = History.new(TAB + 77)
+            return hh
+        end
+        -- loading: only the loading row, no welcome text
+        local h1 = fresh()
+        h1:show_loading_startup()
+        pump()
+        local txt1 = text_of(h1)
+        assert.is_nil(txt1:find("Hi! Ask me anything", 1, true), "no welcome text while loading")
+        assert.is_truthy(txt1:find("Loading resources…", 1, true), "loading row shown")
+        assert.is_false(txt1:find("PiToggleStartupDetails", 1, true) ~= nil, "no long toggle hint")
+
+        -- loaded compact: exactly one summary row for the block
+        local h2 = fresh()
+        h2:show_startup_block({
+            sections = {
+                { header = "[Skills]", items = { "alpha", "beta" } },
+                { header = "[Prompts]", items = { "p1" } },
+            },
+        })
+        pump()
+        local lines2 = lines_of(h2)
+        local nonblank = {}
+        for _, l in ipairs(lines2) do
+            if l ~= "" then
+                nonblank[#nonblank + 1] = l
+            end
+        end
+        assert.are.equal(1, #nonblank, "compact startup is a single row: " .. table.concat(lines2, "|"))
+        assert.are.equal("▸ Loaded resources: 2 skills, 1 prompts", nonblank[1])
+        assert.is_nil(text_of(h2):find("Hi! Ask me anything or describe", 1, true), "no welcome sentence")
+        assert.is_nil(text_of(h2):find("PiToggleStartupDetails to expand", 1, true), "no long toggle hint")
+        local groups2, _ = marks_at(h2, row_with(h2, "Loaded resources"))
+        assert.is_true(has_group(groups2, "PiStartupDetail"), "compact row uses PiStartupDetail")
+
+        -- expanded: first row is the open fold, sections follow
+        assert.is_true(h2:toggle_startup_block(false), "startup toggles to expanded")
+        pump()
+        local lines2e = lines_of(h2)
+        assert.are.equal("▾ Loaded resources:", lines2e[1])
+        assert.is_truthy(text_of(h2):find("[Skills]", 1, true), "expanded shows sections")
+        assert.is_truthy(text_of(h2):find("alpha", 1, true), "expanded shows items")
+
+        -- loaded with no sections: block clears (no empty rows left behind)
+        local h3 = fresh()
+        h3:show_startup_block({ sections = {} })
+        pump()
+        for _, l in ipairs(lines_of(h3)) do
+            assert.are.equal("", l, "loaded-without-sections renders no startup row")
+        end
+        assert.is_false(h3:toggle_startup_block(false), "nothing to toggle when no sections")
+        Config.options.expand_startup_details = saved_expand
+        for _, hh in ipairs({ h1, h2, h3 }) do
+            pcall(vim.api.nvim_buf_delete, hh:buf(), { force = true })
+        end
     end)
 
     it("binds gL on the chat history buffer and opens the loop console", function()

@@ -114,6 +114,6 @@ describe("agent label spacing rhythm", function()
 
         local blanks, next = blanks_after_label(h)
         assert.are.equal(1, blanks, "exactly one blank before a thinking block")
-        assert.is_not_nil(next:find("Thought for", 1, true), "thinking header follows")
+        assert.is_not_nil(next:find("Thought", 1, true), "thinking header follows")
     end)
 end)

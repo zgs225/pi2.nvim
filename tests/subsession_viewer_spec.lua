@@ -214,7 +214,7 @@ describe("pi.ui.subsession_viewer", function()
         assert.are.equal(1, #h._runs, "viewer replay merges the two assistant messages into one run")
         local text = table.concat(vim.api.nvim_buf_get_lines(h:buf(), 0, -1, false), "\n")
         assert.is_truthy(
-            text:find("4 steps · 2 bash · 2 thoughts · 35.4s", 1, true),
+            text:find("2 bash · 2 thoughts · 35.4s", 1, true),
             "viewer replay derives the run duration, got:\n" .. text
         )
         assert.is_nil(text:find("0ms", 1, true), "viewer replay never renders 0ms")

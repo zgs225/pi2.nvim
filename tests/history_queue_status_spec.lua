@@ -146,6 +146,8 @@ describe("history queue status rendering", function()
         pump(50)
         assert.is_true(models[#models].thinking)
 
+        h:on_thinking_delta("pondering")
+        pump(20)
         h:on_thinking_end()
         pump(50)
         assert.is_false(models[#models].thinking)
