@@ -588,7 +588,11 @@ a view setting only, nothing changes on the engine side.
 In the grouped layout a thinking block is a member of a [run](#assistant-runs): while the run is
 collapsed it costs one `· 1 thought` and no row of its own, and its header appears only when the run
 is expanded (still one line, still `<Tab>`-expandable). `show_thinking = false` hides the header;
-the run's thought count stays, because the model did think.
+the run's thought count stays, because the model did think. An empty thinking block (no text —
+e.g. a signature-only tail) is the exception: it creates no run and no count at all. A thinking
+block that trails the final-answer text of the same message likewise never opens a run after the
+prose — when empty it vanishes, and when non-empty it only adds to the just-sealed run's thought
+count without rendering a member block.
 
 ### Tool blocks
 
